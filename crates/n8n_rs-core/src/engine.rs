@@ -1,8 +1,11 @@
+use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
 use crate::error::EngineError;
-use crate::expr::{evaluate_value, value_to_f64, ExprContext};
+use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext};
 use crate::http_client::RecordedHttpRequest;
-use crate::nodes::execute_builtin_node_with_limit;
-use crate::workflow::{unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
+use crate::nodes::execute_builtin_node_with_options;
+use crate::nodes_ext::WebhookResponseSpec;
+use crate::storage::CredentialRecord;
+use crate::workflow::{parse_workflow, unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -17,6 +20,11 @@ pub struct ExecutionOptions {
     pub max_node_runs: usize,
     pub max_items: usize,
     pub max_value_nodes: usize,
+    pub max_code_instructions: usize,
+    pub max_subworkflow_depth: usize,
+    pub current_subworkflow_depth: usize,
+    pub sub_workflows: BTreeMap<String, Workflow>,
+    pub credentials: BTreeMap<String, CredentialRecord>,
 }
 
 impl Default for ExecutionOptions {
@@ -26,6 +34,11 @@ impl Default for ExecutionOptions {
             max_node_runs: 1_000,
             max_items: 100_000,
             max_value_nodes: 2_000_000,
+            max_code_instructions: DEFAULT_CODE_MAX_INSTRUCTIONS,
+            max_subworkflow_depth: 10,
+            current_subworkflow_depth: 0,
+            sub_workflows: BTreeMap::new(),
+            credentials: BTreeMap::new(),
         }
     }
 }
@@ -148,6 +161,7 @@ fn is_guard_error(err: &EngineError) -> bool {
             | EngineError::MaxItemsExceeded { .. }
             | EngineError::MaxPayloadExceeded { .. }
             | EngineError::CycleDetected(_)
+            | EngineError::SubworkflowDepthExceeded { .. }
     )
 }
 
@@ -181,6 +195,8 @@ pub struct ExecutionResult {
     pub trace: Vec<NodeExecutionTrace>,
     pub errors: Vec<ExecutionErrorRecord>,
     pub http_requests: Vec<RecordedHttpRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_response: Option<WebhookResponseSpec>,
     pub total_duration_us: u64,
 }
 
@@ -224,6 +240,7 @@ pub fn execute_workflow_with_options(
     let mut trace: Vec<NodeExecutionTrace> = Vec::new();
     let mut errors: Vec<ExecutionErrorRecord> = Vec::new();
     let mut http_requests: Vec<RecordedHttpRequest> = Vec::new();
+    let mut webhook_response: Option<WebhookResponseSpec> = None;
 
     let mut pending_inputs: BTreeMap<String, BTreeMap<usize, Vec<Value>>> = BTreeMap::new();
     let mut ready_queue: VecDeque<String> = VecDeque::new();
@@ -414,9 +431,125 @@ pub fn execute_workflow_with_options(
             continue;
         }
 
-        // 4. Execute built-in node
-        let exec_res =
-            execute_builtin_node_with_limit(node, &inputs, &node_outputs, options.max_items);
+        // 4. Execute sub-workflow node (`n8n-nodes-base.executeWorkflow`) with cycle depth guard
+        if node.node_type == "n8n-nodes-base.executeWorkflow" {
+            let primary = inputs.get(&0).cloned().unwrap_or_default();
+            let sub_res = exec_subworkflow_node(node, &primary, &node_outputs, options);
+            let duration_us = node_t0.elapsed().as_micros() as u64;
+            match sub_res {
+                Ok((produced_items, sub_http, sub_errs)) => {
+                    budget.check_item_limit(produced_items.len(), &node.name)?;
+                    http_requests.extend(sub_http);
+                    errors.extend(sub_errs);
+                    let produced = vec![produced_items];
+                    let output_counts = produced.iter().map(Vec::len).collect();
+                    trace.push(NodeExecutionTrace {
+                        node_name: node.name.clone(),
+                        node_type: node.node_type.clone(),
+                        run_index,
+                        duration_us,
+                        input_count,
+                        output_counts,
+                        disabled: false,
+                        pinned: false,
+                        error: None,
+                    });
+                    node_outputs.insert(node.name.clone(), produced.clone());
+                    enqueue_downstream(
+                        wf,
+                        &nodes_by_name,
+                        &node.name,
+                        &produced,
+                        &mut pending_inputs,
+                        &mut ready_queue,
+                        &mut queued_set,
+                        &mut deferred_merges,
+                        &mut budget,
+                    )?;
+                    continue;
+                }
+                Err(err) if is_guard_error(&err) => return Err(err),
+                Err(err) => {
+                    let msg = err.to_string();
+                    match node.effective_on_error() {
+                        OnErrorMode::StopWorkflow => return Err(err),
+                        OnErrorMode::ContinueRegularOutput => {
+                            let mut m = Map::new();
+                            m.insert("error".to_string(), Value::String(msg.clone()));
+                            let produced = vec![vec![Value::Object(m)]];
+                            errors.push(ExecutionErrorRecord {
+                                node_name: node.name.clone(),
+                                item_index: None,
+                                message: msg.clone(),
+                                continued: true,
+                            });
+                            trace.push(NodeExecutionTrace {
+                                node_name: node.name.clone(),
+                                node_type: node.node_type.clone(),
+                                run_index,
+                                duration_us,
+                                input_count,
+                                output_counts: vec![1],
+                                disabled: false,
+                                pinned: false,
+                                error: Some(msg),
+                            });
+                            node_outputs.insert(node.name.clone(), produced.clone());
+                            enqueue_downstream(
+                                wf,
+                                &nodes_by_name,
+                                &node.name,
+                                &produced,
+                                &mut pending_inputs,
+                                &mut ready_queue,
+                                &mut queued_set,
+                                &mut deferred_merges,
+                                &mut budget,
+                            )?;
+                            continue;
+                        }
+                        OnErrorMode::ContinueErrorOutput => {
+                            let mut m = Map::new();
+                            m.insert("error".to_string(), Value::String(msg.clone()));
+                            let produced = vec![Vec::new(), vec![Value::Object(m)]];
+                            errors.push(ExecutionErrorRecord {
+                                node_name: node.name.clone(),
+                                item_index: None,
+                                message: msg.clone(),
+                                continued: true,
+                            });
+                            trace.push(NodeExecutionTrace {
+                                node_name: node.name.clone(),
+                                node_type: node.node_type.clone(),
+                                run_index,
+                                duration_us,
+                                input_count,
+                                output_counts: vec![0, 1],
+                                disabled: false,
+                                pinned: false,
+                                error: Some(msg),
+                            });
+                            node_outputs.insert(node.name.clone(), produced.clone());
+                            enqueue_downstream(
+                                wf,
+                                &nodes_by_name,
+                                &node.name,
+                                &produced,
+                                &mut pending_inputs,
+                                &mut ready_queue,
+                                &mut queued_set,
+                                &mut deferred_merges,
+                                &mut budget,
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Execute built-in node
+        let exec_res = execute_builtin_node_with_options(node, &inputs, &node_outputs, options);
         let duration_us = node_t0.elapsed().as_micros() as u64;
 
         match exec_res {
@@ -437,6 +570,9 @@ pub fn execute_workflow_with_options(
                     });
                 }
                 http_requests.extend(outcome.http_requests);
+                if outcome.webhook_response.is_some() {
+                    webhook_response = outcome.webhook_response;
+                }
 
                 let output_counts = outcome.outputs.iter().map(Vec::len).collect();
                 trace.push(NodeExecutionTrace {
@@ -550,8 +686,103 @@ pub fn execute_workflow_with_options(
         trace,
         errors,
         http_requests,
+        webhook_response,
         total_duration_us: total_t0.elapsed().as_micros() as u64,
     })
+}
+
+type SubworkflowOutcome = (
+    Vec<Value>,
+    Vec<RecordedHttpRequest>,
+    Vec<ExecutionErrorRecord>,
+);
+
+fn exec_subworkflow_node(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    options: &ExecutionOptions,
+) -> Result<SubworkflowOutcome, EngineError> {
+    if options.current_subworkflow_depth >= options.max_subworkflow_depth {
+        return Err(EngineError::SubworkflowDepthExceeded {
+            node: node.name.clone(),
+            max_depth: options.max_subworkflow_depth,
+        });
+    }
+
+    let params = &node.parameters;
+    let empty = Value::Null;
+    let ctx = ExprContext {
+        item: items.first().unwrap_or(&empty),
+        items,
+        item_index: 0,
+        node_outputs,
+    };
+
+    let sub_wf: Workflow = if let Some(inline) = params.get("workflowJson") {
+        match inline {
+            Value::String(s) => parse_workflow(s)?,
+            other => serde_json::from_value(other.clone())?,
+        }
+    } else if let Some(path_val) = params.get("workflowPath") {
+        let path_str = value_to_string(&evaluate_value(path_val, &ctx)?);
+        let raw =
+            std::fs::read_to_string(&path_str).map_err(|e| EngineError::NodeExecutionFailed {
+                node: node.name.clone(),
+                message: format!("failed reading sub-workflow file '{path_str}': {e}"),
+            })?;
+        parse_workflow(&raw)?
+    } else {
+        let raw_id = params
+            .get("workflowId")
+            .and_then(|v| v.get("value").or(Some(v)))
+            .unwrap_or(&Value::Null);
+        let wf_id = value_to_string(&evaluate_value(raw_id, &ctx)?);
+        options.sub_workflows.get(&wf_id).cloned().ok_or_else(|| {
+            EngineError::NodeExecutionFailed {
+                node: node.name.clone(),
+                message: format!("sub-workflow '{wf_id}' not found in registry"),
+            }
+        })?
+    };
+
+    let mut child_opts = options.clone();
+    child_opts.current_subworkflow_depth = options.current_subworkflow_depth.saturating_add(1);
+
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("once");
+    let mut all_out = Vec::new();
+    let mut all_http = Vec::new();
+    let mut all_errs = Vec::new();
+
+    if mode == "each" {
+        for item in items {
+            let child_res =
+                execute_workflow_with_options(&sub_wf, vec![item.clone()], &child_opts)?;
+            all_http.extend(child_res.http_requests.clone());
+            all_errs.extend(child_res.errors.clone());
+            all_out.extend(extract_terminal_output(&child_res));
+        }
+    } else {
+        let child_res = execute_workflow_with_options(&sub_wf, items.to_vec(), &child_opts)?;
+        all_http.extend(child_res.http_requests.clone());
+        all_errs.extend(child_res.errors.clone());
+        all_out.extend(extract_terminal_output(&child_res));
+    }
+
+    Ok((all_out, all_http, all_errs))
+}
+
+fn extract_terminal_output(res: &ExecutionResult) -> Vec<Value> {
+    for step in res.trace.iter().rev() {
+        if let Some(branches) = res.node_outputs.get(&step.node_name) {
+            if let Some(first_branch) = branches.first() {
+                if !first_branch.is_empty() {
+                    return first_branch.clone();
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn exec_split_in_batches_step(
@@ -670,7 +901,9 @@ fn enqueue_downstream(
                 .or_default()
                 .extend(branch_items.iter().cloned());
 
-            if target_node.node_type == "n8n-nodes-base.merge" {
+            if target_node.node_type == "n8n-nodes-base.merge"
+                || target_node.node_type == "n8n-nodes-base.compareDatasets"
+            {
                 deferred_merges.insert(target.node.clone());
             } else if queued_set.insert(target.node.clone()) {
                 ready_queue.push_back(target.node.clone());

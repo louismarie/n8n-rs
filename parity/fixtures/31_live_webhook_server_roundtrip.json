@@ -1,0 +1,71 @@
+{
+  "workflow": {
+    "id": "wf-live-webhook-demo",
+    "name": "Live Webhook -> Code -> RespondToWebhook Server Round-Trip",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "OrderHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "v2/orders",
+          "responseMode": "responseNode"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ComputeTotal",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "const b = $input.item.json.body;\nconst total = b.items.reduce((s, it) => s + it.price * it.qty, 0);\nreturn { json: { orderId: b.orderId, itemCount: b.items.length, total, currency: 'EUR' } };"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ReplyCreated",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "firstIncomingItem",
+          "options": {
+            "responseCode": 201,
+            "responseHeaders": {
+              "entries": [
+                {"name": "X-Engine", "value": "n8n-rs"}
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "connections": {
+      "OrderHook": {"main": [[{"node": "ComputeTotal", "type": "main", "index": 0}]]},
+      "ComputeTotal": {"main": [[{"node": "ReplyCreated", "type": "main", "index": 0}]]}
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/v2/orders",
+      "body": {
+        "orderId": "ORD-777",
+        "items": [
+          {"price": 12, "qty": 3},
+          {"price": 20, "qty": 2}
+        ]
+      },
+      "expected_status": 201,
+      "expected_headers": {
+        "X-Engine": "n8n-rs"
+      },
+      "expected_body": {
+        "currency": "EUR",
+        "itemCount": 2,
+        "orderId": "ORD-777",
+        "total": 76
+      }
+    }
+  ]
+}

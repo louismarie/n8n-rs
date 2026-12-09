@@ -1,0 +1,65 @@
+{
+  "workflow": {
+    "name": "Webhook -> Set -> RespondToWebhook",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "IncomingOrder",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {"httpMethod": "POST", "path": "orders/ack", "responseMode": "responseNode"}
+      },
+      {
+        "id": "2",
+        "name": "PrepareAck",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {"id": "1", "name": "accepted", "value": true, "type": "boolean"},
+              {"id": "2", "name": "orderRef", "value": "=ORD-{{ $json.body.id }}", "type": "string"},
+              {"id": "3", "name": "totalCents", "value": "={{ $json.body.amount * 100 }}", "type": "number"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "RespondCreated",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "firstIncomingItem",
+          "options": {
+            "responseCode": 201,
+            "responseHeaders": {
+              "entries": [
+                {"name": "X-Workflow-Ack", "value": "n8n-rs-v2"},
+                {"name": "X-Order-Ref", "value": "={{ $json.orderRef }}"}
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "connections": {
+      "IncomingOrder": {"main": [[{"node": "PrepareAck", "type": "main", "index": 0}]]},
+      "PrepareAck": {"main": [[{"node": "RespondCreated", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"body": {"id": 501, "amount": 42}}
+  ],
+  "expected": {
+    "node_outputs": {
+      "RespondCreated": [[{"accepted": true, "orderRef": "ORD-501", "totalCents": 4200}]]
+    },
+    "webhook_response": {
+      "status_code": 201,
+      "headers": {
+        "X-Workflow-Ack": "n8n-rs-v2",
+        "X-Order-Ref": "ORD-501"
+      },
+      "body_json": {"accepted": true, "orderRef": "ORD-501", "totalCents": 4200}
+    }
+  }
+}

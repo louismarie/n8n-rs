@@ -1,0 +1,37 @@
+{
+  "workflow": {
+    "name": "Code Node — runOnceForAllItems",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "AggregateOrdersJS",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "const rows = $input.all().map(i => i.json);\nconst paid = rows.filter(r => r.paid);\nconst total = paid.reduce((acc, r) => acc + r.amount * r.qty, 0);\nconst skus = paid.map(r => r.sku.trim().toUpperCase());\nreturn [{ json: { count: paid.length, total, skus, summary: `paid=${paid.length}:total=${total}` } }];"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "AggregateOrdersJS", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"sku": " a-1 ", "amount": 25, "qty": 2, "paid": true},
+    {"sku": " b-2 ", "amount": 100, "qty": 1, "paid": false},
+    {"sku": " c-3 ", "amount": 15, "qty": 4, "paid": true}
+  ],
+  "expected": {
+    "node_outputs": {
+      "AggregateOrdersJS": [[
+        {
+          "count": 2,
+          "skus": ["A-1", "C-3"],
+          "summary": "paid=2:total=110",
+          "total": 110
+        }
+      ]]
+    }
+  }
+}

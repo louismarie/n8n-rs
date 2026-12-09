@@ -1,0 +1,78 @@
+{
+  "workflow": {
+    "name": "DateTime Operations (Format, Add, Subtract, Timezone, Diff)",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "Add7Days",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addToDate",
+          "magnitude": "={{ $json.createdAt }}",
+          "duration": 7,
+          "timeUnit": "days",
+          "outputFieldName": "dueDate"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Sub2Hours",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "subtractFromDate",
+          "magnitude": "={{ $json.dueDate }}",
+          "duration": 2,
+          "timeUnit": "hours",
+          "outputFieldName": "reminderAt"
+        }
+      },
+      {
+        "id": "4",
+        "name": "FormatParis",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "formatDate",
+          "date": "={{ $json.reminderAt }}",
+          "toTimezone": "+02:00",
+          "customFormat": "yyyy-MM-dd HH:mm:ss",
+          "outputFieldName": "localLabel"
+        }
+      },
+      {
+        "id": "5",
+        "name": "DiffDays",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "getTimeBetweenDates",
+          "startDate": "={{ $json.createdAt }}",
+          "endDate": "={{ $json.dueDate }}",
+          "units": "days",
+          "outputFieldName": "span"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "Add7Days", "type": "main", "index": 0}]]},
+      "Add7Days": {"main": [[{"node": "Sub2Hours", "type": "main", "index": 0}]]},
+      "Sub2Hours": {"main": [[{"node": "FormatParis", "type": "main", "index": 0}]]},
+      "FormatParis": {"main": [[{"node": "DiffDays", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"createdAt": "2026-07-01T10:30:00Z"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "DiffDays": [[
+        {
+          "createdAt": "2026-07-01T10:30:00Z",
+          "dueDate": "2026-07-08T10:30:00.000Z",
+          "localLabel": "2026-07-08 10:30:00",
+          "reminderAt": "2026-07-08T08:30:00.000Z",
+          "span": {"days": 7}
+        }
+      ]]
+    }
+  }
+}

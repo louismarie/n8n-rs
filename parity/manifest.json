@@ -98,6 +98,102 @@
       "category": "http-io",
       "description": "Live local TCP/HTTP mock server verifying httpRequest GET/POST headers, query, body, response mapping, and 500 continueOnFail",
       "fixture": "fixtures/16_http_request_mock_server.json"
+    },
+    {
+      "id": "17_code_node_all_items",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node (runOnceForAllItems): $input.all(), .map/.filter/.reduce, template literals",
+      "fixture": "fixtures/17_code_node_all_items.json"
+    },
+    {
+      "id": "18_code_node_each_item",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node (runOnceForEachItem): $input.item, for..of, JSON.parse/stringify, Math, Date, string methods",
+      "fixture": "fixtures/18_code_node_each_item.json"
+    },
+    {
+      "id": "19_code_node_sandbox_timeout",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node terminates infinite loop at hard instruction budget and routes via continueErrorOutput",
+      "fixture": "fixtures/19_code_node_sandbox_timeout.json"
+    },
+    {
+      "id": "20_schedule_trigger_cron",
+      "category": "triggers",
+      "description": "ScheduleTrigger 5-field cron matcher (*/15 9-17 * * MON-FRI) across weekday/weekend timestamps",
+      "fixture": "fixtures/20_schedule_trigger_cron.json"
+    },
+    {
+      "id": "21_respond_to_webhook",
+      "category": "http-io",
+      "description": "Webhook -> Set -> RespondToWebhook custom 201 status, headers, and JSON response payload",
+      "fixture": "fixtures/21_respond_to_webhook.json"
+    },
+    {
+      "id": "22_execute_workflow_subworkflow",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow invoking a registered child sub-workflow and merging terminal outputs",
+      "fixture": "fixtures/22_execute_workflow_subworkflow.json"
+    },
+    {
+      "id": "23_execute_workflow_cycle_guard",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow recursion depth guard halts self-invoking sub-workflow cycles cleanly",
+      "fixture": "fixtures/23_execute_workflow_cycle_guard.json"
+    },
+    {
+      "id": "24_datetime_operations",
+      "category": "datetime",
+      "description": "DateTime node: addToDate, subtractFromDate, timezone-shifted formatDate, and getTimeBetweenDates",
+      "fixture": "fixtures/24_datetime_operations.json"
+    },
+    {
+      "id": "25_crypto_hmac_webhook_sig",
+      "category": "crypto",
+      "description": "Crypto node: HMAC-SHA256 webhook signature verification, SHA-256, MD5, Base64 encode",
+      "fixture": "fixtures/25_crypto_hmac_webhook_sig.json"
+    },
+    {
+      "id": "26_html_extraction",
+      "category": "parsing",
+      "description": "HTML node: CSS selector extraction (id, class, attribute, array) and convertToHtmlTable",
+      "fixture": "fixtures/26_html_extraction.json"
+    },
+    {
+      "id": "27_xml_roundtrip",
+      "category": "parsing",
+      "description": "XML node: XML -> JSON parsing with attributes/repeated elements/entities -> JSON -> XML",
+      "fixture": "fixtures/27_xml_roundtrip.json"
+    },
+    {
+      "id": "28_csv_extract_and_build",
+      "category": "parsing",
+      "description": "ExtractFromFile (RFC 4180 CSV with quoted commas/escapes) -> Filter -> SpreadsheetFile CSV output",
+      "fixture": "fixtures/28_csv_extract_and_build.json"
+    },
+    {
+      "id": "29_compare_datasets_4way",
+      "category": "merge",
+      "description": "CompareDatasets 4-way split: inAOnly (0), same (1), different (2), inBOnly (3)",
+      "fixture": "fixtures/29_compare_datasets_4way.json"
+    },
+    {
+      "id": "30_encrypted_credentials_http_mock",
+      "category": "security",
+      "description": "AES-256-GCM encrypted credentials injected into live mock HTTP server while redacted as [REDACTED] in logs",
+      "fixture": "fixtures/30_encrypted_credentials_http_mock.json"
+    },
+    {
+      "id": "31_live_webhook_server_roundtrip",
+      "category": "server",
+      "description": "Live WebhookServer round-trip: POST JSON -> Code -> RespondToWebhook 201 + SQLite /api/v1/executions persistence",
+      "fixture": "fixtures/31_live_webhook_server_roundtrip.json"
+    },
+    {
+      "id": "32_wait_node_pipeline",
+      "category": "flow",
+      "description": "Wait node bounded timeInterval pause preserving items through pipeline",
+      "fixture": "fixtures/32_wait_node_pipeline.json"
     }
   ]
 }

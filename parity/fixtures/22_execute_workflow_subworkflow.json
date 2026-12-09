@@ -1,0 +1,66 @@
+{
+  "sub_workflows": {
+    "wf-tax-calc": {
+      "id": "wf-tax-calc",
+      "name": "Tax Calculator Sub-Workflow",
+      "nodes": [
+        {"id": "1", "name": "SubStart", "type": "n8n-nodes-base.executeWorkflowTrigger", "parameters": {}},
+        {
+          "id": "2",
+          "name": "ComputeTax",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "assignments": {
+              "assignments": [
+                {"id": "t1", "name": "tax", "value": "={{ $json.subtotal * 0.2 }}", "type": "number"},
+                {"id": "t2", "name": "grandTotal", "value": "={{ $json.subtotal * 1.2 }}", "type": "number"}
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "SubStart": {"main": [[{"node": "ComputeTax", "type": "main", "index": 0}]]}
+      }
+    }
+  },
+  "workflow": {
+    "name": "Parent Workflow Invoking Sub-Workflow",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "CallTaxEngine",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": {
+          "workflowId": {"value": "wf-tax-calc"},
+          "mode": "once"
+        }
+      },
+      {
+        "id": "3",
+        "name": "TagParent",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {"processedBy": "parent"}
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "CallTaxEngine", "type": "main", "index": 0}]]},
+      "CallTaxEngine": {"main": [[{"node": "TagParent", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"order": "A", "subtotal": 100},
+    {"order": "B", "subtotal": 250}
+  ],
+  "expected": {
+    "node_outputs": {
+      "TagParent": [[
+        {"grandTotal": 120, "order": "A", "processedBy": "parent", "subtotal": 100, "tax": 20},
+        {"grandTotal": 300, "order": "B", "processedBy": "parent", "subtotal": 250, "tax": 50}
+      ]]
+    }
+  }
+}

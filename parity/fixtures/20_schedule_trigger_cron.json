@@ -1,0 +1,87 @@
+{
+  "workflow": {
+    "name": "ScheduleTrigger 5-Field Cron Expression Matching",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "WeekdayMorningCron",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "parameters": {
+          "rule": {
+            "interval": [
+              {"field": "cronExpression", "expression": "*/15 9-17 * * MON-FRI"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "2",
+        "name": "MatchedOnly",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.matched }}", "rightValue": true, "operator": {"type": "boolean", "operation": "equals"}}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "WeekdayMorningCron": {"main": [[{"node": "MatchedOnly", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"label": "wed-0915", "timestamp": "2026-12-09T09:15:00Z"},
+    {"label": "wed-0917", "timestamp": "2026-12-09T09:17:00Z"},
+    {"label": "sat-1000", "timestamp": "2026-12-12T10:00:00Z"},
+    {"label": "fri-1745", "timestamp": "2026-12-11T17:45:00Z"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "MatchedOnly": [
+        [
+          {
+            "Day of week": "Wednesday",
+            "Month": "12",
+            "Year": "2026",
+            "cronExpression": "*/15 9-17 * * MON-FRI",
+            "label": "wed-0915",
+            "matched": true,
+            "timestamp": "2026-12-09T09:15:00Z"
+          },
+          {
+            "Day of week": "Friday",
+            "Month": "12",
+            "Year": "2026",
+            "cronExpression": "*/15 9-17 * * MON-FRI",
+            "label": "fri-1745",
+            "matched": true,
+            "timestamp": "2026-12-11T17:45:00Z"
+          }
+        ],
+        [
+          {
+            "Day of week": "Wednesday",
+            "Month": "12",
+            "Year": "2026",
+            "cronExpression": "*/15 9-17 * * MON-FRI",
+            "label": "wed-0917",
+            "matched": false,
+            "timestamp": "2026-12-09T09:17:00Z"
+          },
+          {
+            "Day of week": "Saturday",
+            "Month": "12",
+            "Year": "2026",
+            "cronExpression": "*/15 9-17 * * MON-FRI",
+            "label": "sat-1000",
+            "matched": false,
+            "timestamp": "2026-12-12T10:00:00Z"
+          }
+        ]
+      ]
+    }
+  }
+}

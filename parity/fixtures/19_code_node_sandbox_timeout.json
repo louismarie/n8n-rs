@@ -1,0 +1,40 @@
+{
+  "options": {
+    "max_code_instructions": 500
+  },
+  "workflow": {
+    "name": "Code Node Sandbox Instruction Budget Guard",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "RunawayJS",
+        "type": "n8n-nodes-base.code",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "let x = 0; while (true) { x++; } return [{ json: { x } }];"
+        }
+      },
+      {"id": "3", "name": "SuccessOut", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "4", "name": "SandboxErrorHandler", "type": "n8n-nodes-base.noOp", "parameters": {}}
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "RunawayJS", "type": "main", "index": 0}]]},
+      "RunawayJS": {
+        "main": [
+          [{"node": "SuccessOut", "type": "main", "index": 0}],
+          [{"node": "SandboxErrorHandler", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "input_items": [{"id": 1}],
+  "expected": {
+    "node_outputs": {
+      "SandboxErrorHandler": [[{"error": "code sandbox instruction budget (500) exceeded at node 'RunawayJS'"}]]
+    },
+    "errors_count": 1,
+    "error_substrings": ["instruction budget (500) exceeded"]
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "workflow": {
+    "name": "Wait Node Pipeline Passthrough",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "BriefPause",
+        "type": "n8n-nodes-base.wait",
+        "parameters": {
+          "resume": "timeInterval",
+          "amount": 1,
+          "unit": "milliseconds"
+        }
+      },
+      {
+        "id": "3",
+        "name": "AfterWait",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {"resumed": true}
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "BriefPause", "type": "main", "index": 0}]]},
+      "BriefPause": {"main": [[{"node": "AfterWait", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"job": "sync-1"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "AfterWait": [[{"job": "sync-1", "resumed": true}]]
+    }
+  }
+}

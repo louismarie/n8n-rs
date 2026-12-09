@@ -820,6 +820,7 @@ fn cyclic_aggregate_nesting_hits_payload_guard_fast() {
         max_node_runs: 50,
         max_items: 5_000,
         max_value_nodes: 20_000,
+        ..ExecutionOptions::default()
     };
     let err = execute_workflow_with_options(&wf, vec![json!({"a": 1})], &opts);
     assert!(matches!(err, Err(EngineError::MaxPayloadExceeded { .. })));
@@ -852,6 +853,7 @@ fn merge_combine_all_respects_max_items_even_with_continue_on_fail() {
         max_node_runs: 10,
         max_items: 500,
         max_value_nodes: 100_000,
+        ..ExecutionOptions::default()
     };
     // 50 * 50 = 2500 > 500 -> must fail immediately with MaxItemsExceeded
     let err = execute_workflow_with_options(&wf, items, &opts);
@@ -1403,6 +1405,7 @@ proptest! {
             max_node_runs: 30,
             max_items: 2_000,
             max_value_nodes: 20_000,
+            ..ExecutionOptions::default()
         };
         let _ = validate_workflow(&wf);
         let _ = execute_workflow_with_options(

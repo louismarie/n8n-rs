@@ -1,0 +1,64 @@
+{
+  "workflow": {
+    "name": "CompareDatasets 4-Way Branching (inAOnly / same / different / inBOnly)",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {"id": "2", "name": "SplitA", "type": "n8n-nodes-base.splitOut", "parameters": {"fieldToSplitOut": "datasetA"}},
+      {"id": "3", "name": "SplitB", "type": "n8n-nodes-base.splitOut", "parameters": {"fieldToSplitOut": "datasetB"}},
+      {
+        "id": "4",
+        "name": "Compare",
+        "type": "n8n-nodes-base.compareDatasets",
+        "parameters": {
+          "mergeByFields": {"values": [{"field1": "sku", "field2": "sku"}]},
+          "resolve": "includeBoth"
+        }
+      },
+      {"id": "5", "name": "OnlyA", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "6", "name": "Same", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "7", "name": "Diff", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "8", "name": "OnlyB", "type": "n8n-nodes-base.noOp", "parameters": {}}
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "SplitA", "type": "main", "index": 0}, {"node": "SplitB", "type": "main", "index": 0}]]},
+      "SplitA": {"main": [[{"node": "Compare", "type": "main", "index": 0}]]},
+      "SplitB": {"main": [[{"node": "Compare", "type": "main", "index": 1}]]},
+      "Compare": {
+        "main": [
+          [{"node": "OnlyA", "type": "main", "index": 0}],
+          [{"node": "Same", "type": "main", "index": 0}],
+          [{"node": "Diff", "type": "main", "index": 0}],
+          [{"node": "OnlyB", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "datasetA": [
+        {"sku": "A1", "price": 10},
+        {"sku": "S1", "price": 20},
+        {"sku": "D1", "price": 30}
+      ],
+      "datasetB": [
+        {"sku": "S1", "price": 20},
+        {"sku": "D1", "price": 35},
+        {"sku": "B1", "price": 40}
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "OnlyA": [[{"sku": "A1", "price": 10}]],
+      "Same": [[{"sku": "S1", "price": 20}]],
+      "Diff": [[
+        {
+          "different": {"price": {"inputA": 30, "inputB": 35}},
+          "inputA": {"sku": "D1", "price": 30},
+          "inputB": {"sku": "D1", "price": 35}
+        }
+      ]],
+      "OnlyB": [[{"sku": "B1", "price": 40}]]
+    }
+  }
+}

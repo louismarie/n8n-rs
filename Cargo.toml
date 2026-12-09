@@ -13,9 +13,18 @@ license = "MIT"
 repository = "https://github.com/louismarie/n8n-rs"
 
 [workspace.dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+md-5 = "0.10"
 proptest = "1"
+rand = "0.8"
 regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"

@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
-use n8n_rs_core::{execute_workflow, validate_workflow, ExecutionResult, Workflow};
+use n8n_rs_core::{
+    execute_http_request, execute_workflow_with_options, validate_workflow, CredentialCipher,
+    ExecutionOptions, ExecutionResult, HttpRequestSpec, ServerConfig, Storage, WebhookServer,
+    Workflow,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -66,11 +70,63 @@ fn default_status_text() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+struct FixtureCredentialSpec {
+    id: String,
+    name: String,
+    cred_type: String,
+    data: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct FixtureEncryptedCredentials {
+    encryption_key: String,
+    items: Vec<FixtureCredentialSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FixtureOptions {
+    #[serde(default)]
+    max_code_instructions: Option<usize>,
+    #[serde(default)]
+    max_subworkflow_depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveWebhookRequestSpec {
+    method: String,
+    path: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query: BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<Value>,
+    expected_status: u16,
+    #[serde(default)]
+    expected_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    expected_body: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedWebhookResponse {
+    status_code: u16,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body_json: Option<Value>,
+    #[serde(default)]
+    body_contains: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ExpectedHttpCheck {
     method: String,
     url_contains: String,
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    #[serde(default)]
+    wire_headers: BTreeMap<String, String>,
     #[serde(default)]
     query: BTreeMap<String, String>,
     #[serde(default)]
@@ -101,6 +157,10 @@ struct ExpectedAssertions {
     http_requests: Vec<ExpectedHttpCheck>,
     #[serde(default)]
     trace: ExpectedTraceChecks,
+    #[serde(default)]
+    webhook_response: Option<ExpectedWebhookResponse>,
+    #[serde(default)]
+    expect_error_contains: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,7 +215,6 @@ fn spawn_mock_http_server(
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
 
-            // Read headers first, then exact Content-Length bytes
             let mut header_end = None;
             let mut content_length = 0usize;
             while let Ok(n) = stream.read(&mut buf) {
@@ -325,7 +384,45 @@ fn verify_assertions(
         }
     }
 
-    // 4. Recorded HTTP request checks + server-side side-effect verification
+    // 4. RespondToWebhook assertions
+    if let Some(ref exp_wh) = expected.webhook_response {
+        let act_wh = res
+            .webhook_response
+            .as_ref()
+            .ok_or_else(|| "expected webhook_response to be populated".to_string())?;
+        if act_wh.status_code != exp_wh.status_code {
+            return Err(format!(
+                "webhook_response status mismatch: expected {}, got {}",
+                exp_wh.status_code, act_wh.status_code
+            ));
+        }
+        for (hk, hv) in &exp_wh.headers {
+            if act_wh.headers.get(hk) != Some(hv) {
+                return Err(format!(
+                    "webhook_response header '{hk}' mismatch: expected '{hv}', got {:?}",
+                    act_wh.headers.get(hk)
+                ));
+            }
+        }
+        if let Some(ref exp_json) = exp_wh.body_json {
+            if act_wh.body_json.as_ref() != Some(exp_json) {
+                return Err(format!(
+                    "webhook_response JSON body mismatch: expected {exp_json}, got {:?}",
+                    act_wh.body_json
+                ));
+            }
+        }
+        if let Some(ref needle) = exp_wh.body_contains {
+            if !act_wh.body.contains(needle) {
+                return Err(format!(
+                    "webhook_response body '{}' did not contain '{needle}'",
+                    act_wh.body
+                ));
+            }
+        }
+    }
+
+    // 5. Recorded HTTP request checks + server-side wire verification
     if !expected.http_requests.is_empty() {
         if res.http_requests.len() != expected.http_requests.len() {
             return Err(format!(
@@ -388,7 +485,6 @@ fn verify_assertions(
                 }
             }
 
-            // Also verify the live TCP mock server actually received this request over the wire
             if let Some(captured) = server_captured {
                 let srv = captured
                     .get(i)
@@ -402,7 +498,12 @@ fn verify_assertions(
                         exp_req.method
                     ));
                 }
-                for (hk, hv) in &exp_req.headers {
+                let wire_checks = if exp_req.wire_headers.is_empty() {
+                    &exp_req.headers
+                } else {
+                    &exp_req.wire_headers
+                };
+                for (hk, hv) in wire_checks {
                     let needle = format!("{hk}: {hv}");
                     if !srv
                         .raw_head
@@ -431,7 +532,130 @@ fn verify_assertions(
     Ok(())
 }
 
+fn eval_live_server_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let requests: Vec<LiveWebhookRequestSpec> =
+        serde_json::from_value(fixture["live_webhook_requests"].clone())?;
+
+    let server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        workflows_dir: None,
+        inline_workflows: vec![wf],
+        db_path: None,
+        encryption_key: None,
+    })?;
+    let base = server.base_url();
+
+    for (idx, req_spec) in requests.iter().enumerate() {
+        let mut headers = req_spec.headers.clone();
+        let body_str = req_spec
+            .body
+            .as_ref()
+            .map(|b| serde_json::to_string(b).unwrap_or_default());
+        if body_str.is_some()
+            && !headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.insert("Content-Type".into(), "application/json".into());
+        }
+        let spec = HttpRequestSpec {
+            method: req_spec.method.clone(),
+            url: format!("{base}{}", req_spec.path),
+            headers,
+            query: req_spec.query.clone(),
+            body: body_str,
+            body_json: req_spec.body.clone(),
+            timeout_ms: 5_000,
+        };
+        let resp = execute_http_request(&spec)?;
+        if resp.status != req_spec.expected_status {
+            server.shutdown();
+            return Ok((
+                false,
+                idx,
+                format!(
+                    "live webhook req {idx} status mismatch: expected {}, got {}",
+                    req_spec.expected_status, resp.status
+                ),
+            ));
+        }
+        for (hk, hv) in &req_spec.expected_headers {
+            let found = resp.headers.get(&hk.to_ascii_lowercase());
+            if found != Some(hv) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} header '{hk}' mismatch: expected '{hv}', got {found:?}"
+                    ),
+                ));
+            }
+        }
+        if let Some(ref exp_body) = req_spec.expected_body {
+            if &resp.body_json != exp_body {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} body mismatch: expected {exp_body}, got {}",
+                        resp.body_json
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Verify SQLite execution history via /api/v1/executions
+    let execs_resp = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{base}/api/v1/executions"),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let persisted_count = execs_resp
+        .body_json
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    server.shutdown();
+
+    if persisted_count < requests.len() {
+        return Ok((
+            false,
+            persisted_count,
+            format!(
+                "expected at least {} persisted SQLite executions, got {persisted_count}",
+                requests.len()
+            ),
+        ));
+    }
+
+    Ok((
+        true,
+        requests.len(),
+        format!(
+            "{} live webhook round-trip(s) + {} SQLite execution(s) verified",
+            requests.len(),
+            persisted_count
+        ),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("live_webhook_requests").is_some() {
+        return eval_live_server_fixture(fixture);
+    }
+
     let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
         let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
         let expected_reqs = fixture
@@ -459,8 +683,46 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         ));
     }
 
+    let mut opts = ExecutionOptions::default();
+
+    if let Some(sub_val) = fixture.get("sub_workflows") {
+        let subs: BTreeMap<String, Workflow> = serde_json::from_value(sub_val.clone())?;
+        opts.sub_workflows = subs;
+    }
+
+    if let Some(opts_val) = fixture.get("options") {
+        let fopts: FixtureOptions = serde_json::from_value(opts_val.clone())?;
+        if let Some(max_ins) = fopts.max_code_instructions {
+            opts.max_code_instructions = max_ins;
+        }
+        if let Some(max_depth) = fopts.max_subworkflow_depth {
+            opts.max_subworkflow_depth = max_depth;
+        }
+    }
+
+    if let Some(cred_val) = fixture.get("encrypted_credentials") {
+        let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
+        let cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
+        let storage = Storage::open_in_memory()?;
+        for item in &spec.items {
+            storage.save_credential(&cipher, &item.id, &item.name, &item.cred_type, &item.data)?;
+            // Confirm plaintext secret is NOT stored in raw SQLite ciphertext
+            if let Some(ct) = storage.raw_credential_ciphertext(&item.id)? {
+                let raw_json = serde_json::to_string(&item.data)?;
+                if ct.windows(raw_json.len()).any(|w| w == raw_json.as_bytes()) {
+                    return Ok((
+                        false,
+                        0,
+                        "encrypted credential leaked plaintext in SQLite ciphertext".into(),
+                    ));
+                }
+            }
+        }
+        opts.credentials = storage.load_all_credentials(&cipher)?;
+    }
+
     let items: Vec<Value> = serde_json::from_value(fixture["input_items"].clone())?;
-    let res = execute_workflow(&wf, items)?;
+    let exec_res = execute_workflow_with_options(&wf, items, &opts);
 
     let server_reqs = if let Some((captured, handle)) = mock_server {
         let _ = handle.join();
@@ -480,36 +742,59 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         None
     };
 
-    if let Some(exp_val) = fixture.get("expected") {
-        let expected: ExpectedAssertions = serde_json::from_value(exp_val.clone())?;
-        match verify_assertions(&res, &expected, server_reqs.as_deref()) {
-            Ok(()) => {
-                let extra = if !res.http_requests.is_empty() {
-                    format!(
-                        "{} nodes, {} HTTP req(s) verified",
-                        res.trace.len(),
-                        res.http_requests.len()
-                    )
-                } else if !res.errors.is_empty() {
-                    format!(
-                        "{} nodes, {} error(s) routed",
-                        res.trace.len(),
-                        res.errors.len()
-                    )
-                } else {
-                    format!("{} node run(s), exact output match", res.trace.len())
-                };
-                return Ok((true, res.trace.len(), extra));
-            }
-            Err(msg) => return Ok((false, res.trace.len(), msg)),
-        }
+    let Some(exp_val) = fixture.get("expected") else {
+        return Ok((
+            false,
+            0,
+            "fixture missing 'expected' assertion block".into(),
+        ));
+    };
+    let expected: ExpectedAssertions = serde_json::from_value(exp_val.clone())?;
+
+    if let Some(ref exp_err_sub) = expected.expect_error_contains {
+        return match exec_res {
+            Err(e) if e.to_string().contains(exp_err_sub) => Ok((
+                true,
+                1,
+                format!("guard/error matched expected '{exp_err_sub}'"),
+            )),
+            Err(e) => Ok((
+                false,
+                0,
+                format!("error mismatch: expected '{exp_err_sub}', got '{e}'"),
+            )),
+            Ok(_) => Ok((
+                false,
+                0,
+                format!("expected execution error containing '{exp_err_sub}', but succeeded"),
+            )),
+        };
     }
 
-    Ok((
-        false,
-        res.trace.len(),
-        "fixture missing 'expected' assertion block".to_string(),
-    ))
+    let res = exec_res?;
+    match verify_assertions(&res, &expected, server_reqs.as_deref()) {
+        Ok(()) => {
+            let extra = if !res.http_requests.is_empty() {
+                format!(
+                    "{} nodes, {} HTTP req(s) verified",
+                    res.trace.len(),
+                    res.http_requests.len()
+                )
+            } else if res.webhook_response.is_some() {
+                format!("{} nodes, webhook response verified", res.trace.len())
+            } else if !res.errors.is_empty() {
+                format!(
+                    "{} nodes, {} error(s) routed",
+                    res.trace.len(),
+                    res.errors.len()
+                )
+            } else {
+                format!("{} node run(s), exact output match", res.trace.len())
+            };
+            Ok((true, res.trace.len(), extra))
+        }
+        Err(msg) => Ok((false, res.trace.len(), msg)),
+    }
 }
 
 fn run_verify(
@@ -596,10 +881,9 @@ fn run_verify(
     Ok(report)
 }
 
-fn run_etl_10k_benchmark() -> Result<(), Box<dyn std::error::Error>> {
-    const ITEM_COUNT: usize = 10_000;
+fn run_etl_benchmark(item_count: usize, label: &str) -> Result<(), Box<dyn std::error::Error>> {
     let wf: Workflow = serde_json::from_value(json!({
-        "name": "10k ETL Throughput Benchmark",
+        "name": format!("{label} ETL Throughput Benchmark"),
         "active": true,
         "nodes": [
             {
@@ -677,8 +961,8 @@ fn run_etl_10k_benchmark() -> Result<(), Box<dyn std::error::Error>> {
         }
     }))?;
 
-    let mut items = Vec::with_capacity(ITEM_COUNT);
-    for i in 0..ITEM_COUNT {
+    let mut items = Vec::with_capacity(item_count);
+    for i in 0..item_count {
         items.push(json!({
             "id": i,
             "sku": format!("  sku-{:05}  ", i % 250),
@@ -688,11 +972,17 @@ fn run_etl_10k_benchmark() -> Result<(), Box<dyn std::error::Error>> {
         }));
     }
 
+    let opts = ExecutionOptions {
+        max_items: item_count.saturating_mul(10).max(100_000),
+        max_value_nodes: item_count.saturating_mul(200).max(2_000_000),
+        ..ExecutionOptions::default()
+    };
+
     let t0 = Instant::now();
-    let res = execute_workflow(&wf, items)?;
+    let res = execute_workflow_with_options(&wf, items, &opts)?;
     let elapsed = t0.elapsed();
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-    let items_per_sec = (ITEM_COUNT as f64) / elapsed.as_secs_f64();
+    let items_per_sec = (item_count as f64) / elapsed.as_secs_f64();
 
     let agg_len = res
         .node_outputs
@@ -705,12 +995,12 @@ fn run_etl_10k_benchmark() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(0);
     if agg_len != 500 {
         return Err(
-            format!("10k ETL benchmark expected 500 aggregated orders, got {agg_len}").into(),
+            format!("{label} ETL benchmark expected 500 aggregated orders, got {agg_len}").into(),
         );
     }
 
     println!(
-        "10,000-item ETL benchmark (Set+Expr -> Filter -> Sort -> Limit -> Aggregate): {:.2} ms ({:.0} items/sec, {} top orders verified)",
+        "{label} ETL benchmark (Set+Expr -> Filter -> Sort -> Limit -> Aggregate): {:.2} ms ({:.0} items/sec, {} top orders verified)",
         elapsed_ms, items_per_sec, agg_len
     );
     Ok(())
@@ -727,16 +1017,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Bench => {
-            run_etl_10k_benchmark()?;
+            run_etl_benchmark(10_000, "10,000-item")?;
+            run_etl_benchmark(100_000, "100,000-item")?;
 
             let t0 = Instant::now();
-            const ITERS: usize = 25;
+            const ITERS: usize = 10;
+            let mut total_cases = 0usize;
             for _ in 0..ITERS {
-                let _ = run_verify(true, false, false)?;
+                let rep = run_verify(true, false, false)?;
+                total_cases = rep.total;
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             println!(
-                "{ITERS} full parity suite iterations (16 fixtures incl. live HTTP mock) completed in {:.2} ms ({:.2} ms/iter)",
+                "{ITERS} full parity suite iterations ({total_cases} fixtures incl. live HTTP mock + live webhook server) completed in {:.2} ms ({:.2} ms/iter)",
                 elapsed_ms,
                 elapsed_ms / (ITERS as f64)
             );

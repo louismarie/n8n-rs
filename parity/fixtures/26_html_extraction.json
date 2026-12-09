@@ -1,0 +1,57 @@
+{
+  "workflow": {
+    "name": "HTML CSS Selector Extraction and Table Conversion",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ExtractCatalog",
+        "type": "n8n-nodes-base.html",
+        "parameters": {
+          "operation": "extractHtmlContent",
+          "dataPropertyName": "html",
+          "extractionValues": {
+            "values": [
+              {"key": "heading", "cssSelector": "h1#title", "returnValue": "text"},
+              {"key": "products", "cssSelector": "div.card a.item", "returnValue": "text", "returnArray": true},
+              {"key": "links", "cssSelector": "div.card a.item", "returnValue": "attribute", "attribute": "href", "returnArray": true}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "BuildTable",
+        "type": "n8n-nodes-base.html",
+        "parameters": {
+          "operation": "convertToHtmlTable"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ExtractCatalog", "type": "main", "index": 0}]]},
+      "ExtractCatalog": {"main": [[{"node": "BuildTable", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "html": "<html><body><h1 id=\"title\">  Rust Catalog  </h1><div class=\"card\"><a class=\"item\" href=\"/p/1\">Widget A</a><a class=\"item\" href=\"/p/2\">Widget B &amp; Co</a></div></body></html>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ExtractCatalog": [[
+        {
+          "heading": "Rust Catalog",
+          "links": ["/p/1", "/p/2"],
+          "products": ["Widget A", "Widget B & Co"]
+        }
+      ]],
+      "BuildTable": [[
+        {
+          "table": "<table><thead><tr><th>heading</th><th>links</th><th>products</th></tr></thead><tbody><tr><td>Rust Catalog</td><td>[&quot;/p/1&quot;,&quot;/p/2&quot;]</td><td>[&quot;Widget A&quot;,&quot;Widget B &amp; Co&quot;]</td></tr></tbody></table>"
+        }
+      ]]
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "workflow": {
+    "name": "Code Node — runOnceForEachItem",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "EnrichEachJS",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "const raw = $input.item.json;\nconst parsed = JSON.parse(raw.meta);\nlet scoreSum = 0;\nfor (const n of parsed.scores) { scoreSum += n; }\nconst avg = Math.round(scoreSum / parsed.scores.length);\nconst dt = new Date(raw.ts);\nreturn { json: { id: raw.id, tag: raw.name.trim().toLowerCase().replaceAll(' ', '-'), avg, year: dt.getUTCFullYear(), encoded: JSON.stringify({ id: raw.id, avg }) } };"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "EnrichEachJS", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"id": 1, "name": "  Alpha Team  ", "meta": "{\"scores\":[80,90,100]}", "ts": "2026-06-15T12:00:00Z"},
+    {"id": 2, "name": "  Beta Squad ", "meta": "{\"scores\":[60,70]}", "ts": "2025-01-10T00:00:00Z"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "EnrichEachJS": [[
+        {"avg": 90, "encoded": "{\"avg\":90,\"id\":1}", "id": 1, "tag": "alpha-team", "year": 2026},
+        {"avg": 65, "encoded": "{\"avg\":65,\"id\":2}", "id": 2, "tag": "beta-squad", "year": 2025}
+      ]]
+    }
+  }
+}

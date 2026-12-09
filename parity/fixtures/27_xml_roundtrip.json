@@ -1,0 +1,54 @@
+{
+  "workflow": {
+    "name": "XML <-> JSON Round-Trip Conversion",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ParseXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SerializeXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "xmlOut",
+          "options": {"headless": true}
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ParseXml", "type": "main", "index": 0}]]},
+      "ParseXml": {"main": [[{"node": "SerializeXml", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><order id=\"42\"><customer>Alice &amp; Bob</customer><item>Book</item><item>Pen</item></order>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ParseXml": [[
+        {
+          "order": {
+            "$": {"id": "42"},
+            "customer": "Alice & Bob",
+            "item": ["Book", "Pen"]
+          }
+        }
+      ]],
+      "SerializeXml": [[
+        {
+          "xmlOut": "<order id=\"42\"><customer>Alice &amp; Bob</customer><item>Book</item><item>Pen</item></order>"
+        }
+      ]]
+    }
+  }
+}

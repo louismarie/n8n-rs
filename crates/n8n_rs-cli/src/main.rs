@@ -2,7 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    execute_workflow_with_options, parse_workflow, validate_workflow, ExecutionOptions,
+    execute_workflow_with_options, parse_workflow, validate_workflow, CredentialCipher,
+    ExecutionOptions, ServerConfig, Storage, WebhookServer,
 };
 use serde_json::{Map, Value};
 use std::fs;
@@ -58,6 +59,72 @@ enum Command {
         /// Emit validation report as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Start the live webhook & REST API server with SQLite execution persistence
+    Serve {
+        /// Directory containing n8n workflow JSON files to load
+        #[arg(long)]
+        workflows: PathBuf,
+
+        /// Path to SQLite database file (use ":memory:" for ephemeral storage)
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// TCP port to listen on (0 binds an ephemeral port)
+        #[arg(long, default_value_t = 5678)]
+        port: u16,
+
+        /// Bind host address
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Optional encryption key (defaults to N8N_ENCRYPTION_KEY env var)
+        #[arg(long)]
+        encryption_key: Option<String>,
+    },
+
+    /// Manage AES-256-GCM encrypted credentials in SQLite
+    Credentials {
+        #[command(subcommand)]
+        action: CredentialAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CredentialAction {
+    /// Encrypt and store a credential in SQLite using N8N_ENCRYPTION_KEY
+    Set {
+        /// Path to SQLite database file
+        #[arg(long)]
+        db: PathBuf,
+
+        /// Unique credential ID
+        #[arg(long)]
+        id: String,
+
+        /// Human-readable credential name
+        #[arg(long)]
+        name: String,
+
+        /// Credential type (httpBearerAuth | httpBasicAuth | httpHeaderAuth)
+        #[arg(long = "type")]
+        cred_type: String,
+
+        /// JSON credential payload (e.g. '{"token":"secret"}')
+        #[arg(long)]
+        data: String,
+
+        /// Optional encryption key (defaults to N8N_ENCRYPTION_KEY env var)
+        #[arg(long)]
+        encryption_key: Option<String>,
+    },
+
+    /// List stored credential metadata (never prints secret payloads)
+    List {
+        /// Path to SQLite database file
+        #[arg(long)]
+        db: PathBuf,
     },
 }
 
@@ -216,12 +283,79 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Serve {
+            workflows,
+            db,
+            port,
+            host,
+            encryption_key,
+        }) => {
+            let cfg = ServerConfig {
+                host,
+                port,
+                workflows_dir: Some(workflows),
+                inline_workflows: Vec::new(),
+                db_path: Some(db),
+                encryption_key,
+            };
+            match WebhookServer::run_blocking(cfg) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Command::Credentials { action }) => match run_credentials(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute --file <workflow.json>` or `n8n-rs validate --file <workflow.json>`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, or `n8n-rs credentials`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_credentials(action: CredentialAction) -> Result<(), String> {
+    match action {
+        CredentialAction::Set {
+            db,
+            id,
+            name,
+            cred_type,
+            data,
+            encryption_key,
+        } => {
+            let cipher = match encryption_key {
+                Some(k) => CredentialCipher::from_passphrase(&k),
+                None => CredentialCipher::from_env(),
+            }
+            .map_err(|e| e.to_string())?;
+            let payload: Value = serde_json::from_str(&data)
+                .map_err(|e| format!("invalid credential JSON payload: {e}"))?;
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            storage
+                .save_credential(&cipher, &id, &name, &cred_type, &payload)
+                .map_err(|e| e.to_string())?;
+            println!("Stored encrypted credential '{name}' (id={id}, type={cred_type})");
+            Ok(())
+        }
+        CredentialAction::List { db } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let list = storage
+                .list_credential_summaries()
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::to_string_pretty(&list)
+                .map_err(|e| format!("failed serializing credential list: {e}"))?;
+            println!("{out}");
+            Ok(())
         }
     }
 }

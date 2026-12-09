@@ -1,0 +1,113 @@
+{
+  "workflow": {
+    "name": "Crypto HMAC-SHA256 Webhook Signature Verification + Hash + Base64",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ComputeHmac",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA256",
+          "value": "={{ $json.rawBody }}",
+          "secret": "whsec_test_key_99",
+          "encoding": "hex",
+          "dataPropertyName": "computedSig"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ComputeSha256",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hash",
+          "type": "SHA256",
+          "value": "={{ $json.rawBody }}",
+          "dataPropertyName": "sha256"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ComputeMd5",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hash",
+          "type": "MD5",
+          "value": "={{ $json.rawBody }}",
+          "dataPropertyName": "md5"
+        }
+      },
+      {
+        "id": "5",
+        "name": "EncodeB64",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "base64Encode",
+          "value": "n8n-rs:ready",
+          "dataPropertyName": "b64"
+        }
+      },
+      {
+        "id": "6",
+        "name": "VerifySig",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.computedSig }}", "rightValue": "={{ $json.headerSig }}", "operator": {"type": "string", "operation": "equals"}}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ComputeHmac", "type": "main", "index": 0}]]},
+      "ComputeHmac": {"main": [[{"node": "ComputeSha256", "type": "main", "index": 0}]]},
+      "ComputeSha256": {"main": [[{"node": "ComputeMd5", "type": "main", "index": 0}]]},
+      "ComputeMd5": {"main": [[{"node": "EncodeB64", "type": "main", "index": 0}]]},
+      "EncodeB64": {"main": [[{"node": "VerifySig", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "id": "valid",
+      "rawBody": "{\"event\":\"invoice.paid\",\"id\":42}",
+      "headerSig": "17a1e349426e2301663b7fa72695b36bf14c8e2485e5e9b25b8b216433feaf21"
+    },
+    {
+      "id": "tampered",
+      "rawBody": "{\"event\":\"invoice.paid\",\"id\":42}",
+      "headerSig": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "VerifySig": [
+        [
+          {
+            "b64": "bjhuLXJzOnJlYWR5",
+            "computedSig": "17a1e349426e2301663b7fa72695b36bf14c8e2485e5e9b25b8b216433feaf21",
+            "headerSig": "17a1e349426e2301663b7fa72695b36bf14c8e2485e5e9b25b8b216433feaf21",
+            "id": "valid",
+            "md5": "5e961690880fdf1e3d00eb88148783ef",
+            "rawBody": "{\"event\":\"invoice.paid\",\"id\":42}",
+            "sha256": "7d1e007c9e2c34c1e9b438ad4288a00d7cd5a3796ff6ad40f7e9b904d62e427d"
+          }
+        ],
+        [
+          {
+            "b64": "bjhuLXJzOnJlYWR5",
+            "computedSig": "17a1e349426e2301663b7fa72695b36bf14c8e2485e5e9b25b8b216433feaf21",
+            "headerSig": "0000000000000000000000000000000000000000000000000000000000000000",
+            "id": "tampered",
+            "md5": "5e961690880fdf1e3d00eb88148783ef",
+            "rawBody": "{\"event\":\"invoice.paid\",\"id\":42}",
+            "sha256": "7d1e007c9e2c34c1e9b438ad4288a00d7cd5a3796ff6ad40f7e9b904d62e427d"
+          }
+        ]
+      ]
+    }
+  }
+}

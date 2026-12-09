@@ -1,8 +1,8 @@
 {
   "repo": "n8n-rs",
   "upstream": "n8n-io/n8n (TypeScript/Node.js)",
-  "passed": 16,
-  "total": 16,
+  "passed": 32,
+  "total": 32,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
@@ -11,7 +11,7 @@
       "category": "branching",
       "description": "Manual trigger -> Set (ternary expression) -> IF splitting true/false outputs",
       "passed": true,
-      "elapsed_us": 348,
+      "elapsed_us": 532,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -20,7 +20,7 @@
       "category": "merge",
       "description": "Parallel branches merged in deterministic input-index order (append mode)",
       "passed": true,
-      "elapsed_us": 136,
+      "elapsed_us": 159,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -29,7 +29,7 @@
       "category": "branching",
       "description": "IF v2 conditions: AND/OR combinators, regex, numeric gte/lt, contains, exists",
       "passed": true,
-      "elapsed_us": 4179,
+      "elapsed_us": 4572,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -38,7 +38,7 @@
       "category": "branching",
       "description": "Switch v3 multi-output routing across 3 rules plus extra fallback output",
       "passed": true,
-      "elapsed_us": 324,
+      "elapsed_us": 342,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -47,7 +47,7 @@
       "category": "expressions",
       "description": "Nested JSON paths, $node refs, $itemIndex, $items.length, arithmetic, ternary, string methods",
       "passed": true,
-      "elapsed_us": 435,
+      "elapsed_us": 452,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -56,7 +56,7 @@
       "category": "transform",
       "description": "Set v3 assignments with dot-notation + keepOnlySet and legacy typed values",
       "passed": true,
-      "elapsed_us": 180,
+      "elapsed_us": 216,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -65,7 +65,7 @@
       "category": "merge",
       "description": "Merge combine mode by matching key (keepMatches inner join and enrichInput1 left join)",
       "passed": true,
-      "elapsed_us": 216,
+      "elapsed_us": 229,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -74,7 +74,7 @@
       "category": "merge",
       "description": "Merge chooseBranch mode selecting input1 vs input2 deterministically",
       "passed": true,
-      "elapsed_us": 148,
+      "elapsed_us": 159,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -83,7 +83,7 @@
       "category": "etl",
       "description": "End-to-end ETL: SplitOut -> Filter -> Sort (multi-field) -> Limit -> Aggregate",
       "passed": true,
-      "elapsed_us": 420,
+      "elapsed_us": 458,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -92,7 +92,7 @@
       "category": "etl",
       "description": "RemoveDuplicates by selectedFields preserving first occurrence and routing duplicates",
       "passed": true,
-      "elapsed_us": 134,
+      "elapsed_us": 153,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -101,7 +101,7 @@
       "category": "loop",
       "description": "SplitInBatches looping 7 items in batches of 3 with loop-back and done output",
       "passed": true,
-      "elapsed_us": 363,
+      "elapsed_us": 387,
       "nodes_executed": 9,
       "detail": "9 node run(s), exact output match"
     },
@@ -110,7 +110,7 @@
       "category": "workflow-meta",
       "description": "Disabled node transparently passes items through without mutating payload",
       "passed": true,
-      "elapsed_us": 97,
+      "elapsed_us": 127,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -119,7 +119,7 @@
       "category": "workflow-meta",
       "description": "Workflow pinData overrides trigger input with deterministic pinned n8n items",
       "passed": true,
-      "elapsed_us": 124,
+      "elapsed_us": 127,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -128,7 +128,7 @@
       "category": "error-handling",
       "description": "stopAndError with continueOnFail and onError=continueErrorOutput error routing",
       "passed": true,
-      "elapsed_us": 150,
+      "elapsed_us": 199,
       "nodes_executed": 5,
       "detail": "5 nodes, 2 error(s) routed"
     },
@@ -137,7 +137,7 @@
       "category": "triggers",
       "description": "Webhook trigger -> NoOp -> Set -> Filter pipeline",
       "passed": true,
-      "elapsed_us": 178,
+      "elapsed_us": 266,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -146,9 +146,153 @@
       "category": "http-io",
       "description": "Live local TCP/HTTP mock server verifying httpRequest GET/POST headers, query, body, response mapping, and 500 continueOnFail",
       "passed": true,
-      "elapsed_us": 1165,
+      "elapsed_us": 1072,
       "nodes_executed": 4,
       "detail": "4 nodes, 3 HTTP req(s) verified"
+    },
+    {
+      "id": "17_code_node_all_items",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node (runOnceForAllItems): $input.all(), .map/.filter/.reduce, template literals",
+      "passed": true,
+      "elapsed_us": 1281,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "18_code_node_each_item",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node (runOnceForEachItem): $input.item, for..of, JSON.parse/stringify, Math, Date, string methods",
+      "passed": true,
+      "elapsed_us": 473,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "19_code_node_sandbox_timeout",
+      "category": "code-sandbox",
+      "description": "Sandboxed JS Code node terminates infinite loop at hard instruction budget and routes via continueErrorOutput",
+      "passed": true,
+      "elapsed_us": 295,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 1 error(s) routed"
+    },
+    {
+      "id": "20_schedule_trigger_cron",
+      "category": "triggers",
+      "description": "ScheduleTrigger 5-field cron matcher (*/15 9-17 * * MON-FRI) across weekday/weekend timestamps",
+      "passed": true,
+      "elapsed_us": 366,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "21_respond_to_webhook",
+      "category": "http-io",
+      "description": "Webhook -> Set -> RespondToWebhook custom 201 status, headers, and JSON response payload",
+      "passed": true,
+      "elapsed_us": 206,
+      "nodes_executed": 3,
+      "detail": "3 nodes, webhook response verified"
+    },
+    {
+      "id": "22_execute_workflow_subworkflow",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow invoking a registered child sub-workflow and merging terminal outputs",
+      "passed": true,
+      "elapsed_us": 327,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "23_execute_workflow_cycle_guard",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow recursion depth guard halts self-invoking sub-workflow cycles cleanly",
+      "passed": true,
+      "elapsed_us": 176,
+      "nodes_executed": 1,
+      "detail": "guard/error matched expected 'sub-workflow recursion depth limit (3) exceeded'"
+    },
+    {
+      "id": "24_datetime_operations",
+      "category": "datetime",
+      "description": "DateTime node: addToDate, subtractFromDate, timezone-shifted formatDate, and getTimeBetweenDates",
+      "passed": true,
+      "elapsed_us": 262,
+      "nodes_executed": 5,
+      "detail": "5 node run(s), exact output match"
+    },
+    {
+      "id": "25_crypto_hmac_webhook_sig",
+      "category": "crypto",
+      "description": "Crypto node: HMAC-SHA256 webhook signature verification, SHA-256, MD5, Base64 encode",
+      "passed": true,
+      "elapsed_us": 473,
+      "nodes_executed": 6,
+      "detail": "6 node run(s), exact output match"
+    },
+    {
+      "id": "26_html_extraction",
+      "category": "parsing",
+      "description": "HTML node: CSS selector extraction (id, class, attribute, array) and convertToHtmlTable",
+      "passed": true,
+      "elapsed_us": 263,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "27_xml_roundtrip",
+      "category": "parsing",
+      "description": "XML node: XML -> JSON parsing with attributes/repeated elements/entities -> JSON -> XML",
+      "passed": true,
+      "elapsed_us": 164,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "28_csv_extract_and_build",
+      "category": "parsing",
+      "description": "ExtractFromFile (RFC 4180 CSV with quoted commas/escapes) -> Filter -> SpreadsheetFile CSV output",
+      "passed": true,
+      "elapsed_us": 235,
+      "nodes_executed": 4,
+      "detail": "4 node run(s), exact output match"
+    },
+    {
+      "id": "29_compare_datasets_4way",
+      "category": "merge",
+      "description": "CompareDatasets 4-way split: inAOnly (0), same (1), different (2), inBOnly (3)",
+      "passed": true,
+      "elapsed_us": 329,
+      "nodes_executed": 8,
+      "detail": "8 node run(s), exact output match"
+    },
+    {
+      "id": "30_encrypted_credentials_http_mock",
+      "category": "security",
+      "description": "AES-256-GCM encrypted credentials injected into live mock HTTP server while redacted as [REDACTED] in logs",
+      "passed": true,
+      "elapsed_us": 1840,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 2 HTTP req(s) verified"
+    },
+    {
+      "id": "31_live_webhook_server_roundtrip",
+      "category": "server",
+      "description": "Live WebhookServer round-trip: POST JSON -> Code -> RespondToWebhook 201 + SQLite /api/v1/executions persistence",
+      "passed": true,
+      "elapsed_us": 3076,
+      "nodes_executed": 1,
+      "detail": "1 live webhook round-trip(s) + 1 SQLite execution(s) verified"
+    },
+    {
+      "id": "32_wait_node_pipeline",
+      "category": "flow",
+      "description": "Wait node bounded timeInterval pause preserving items through pipeline",
+      "passed": true,
+      "elapsed_us": 1237,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
     }
   ]
 }

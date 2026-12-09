@@ -35,4 +35,25 @@ pub enum EngineError {
         max_value_nodes: usize,
         node: String,
     },
+
+    #[error("code sandbox error at node '{node}': {message}")]
+    CodeSandbox { node: String, message: String },
+
+    #[error("code sandbox instruction budget ({max_instructions}) exceeded at node '{node}'")]
+    CodeSandboxBudgetExceeded {
+        node: String,
+        max_instructions: usize,
+    },
+
+    #[error("sub-workflow recursion depth limit ({max_depth}) exceeded at node '{node}'")]
+    SubworkflowDepthExceeded { node: String, max_depth: usize },
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("credential crypto error: {0}")]
+    Crypto(String),
+
+    #[error("server error: {0}")]
+    Server(String),
 }

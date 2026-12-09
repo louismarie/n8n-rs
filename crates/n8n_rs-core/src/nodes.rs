@@ -1,4 +1,6 @@
+use crate::code_node::{execute_code_node, DEFAULT_CODE_MAX_INSTRUCTIONS};
 use crate::conditions::{eval_single_op, evaluate_condition_block, evaluate_node_conditions};
+use crate::engine::ExecutionOptions;
 use crate::error::EngineError;
 use crate::expr::{
     compare_values, evaluate_string, evaluate_value, get_dot_path, is_truthy, number_to_value,
@@ -7,7 +9,13 @@ use crate::expr::{
 use crate::http_client::{
     execute_http_request, percent_encode, HttpRequestSpec, RecordedHttpRequest,
 };
+use crate::nodes_ext::{
+    exec_compare_datasets, exec_crypto, exec_csv_node, exec_date_time, exec_html,
+    exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WebhookResponseSpec,
+};
+use crate::storage::CredentialRecord;
 use crate::workflow::{OnErrorMode, WorkflowNode};
+use base64::Engine as _;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,33 +24,41 @@ pub struct NodeExecOutcome {
     pub outputs: Vec<Vec<Value>>,
     pub errors: Vec<(Option<usize>, String)>,
     pub http_requests: Vec<RecordedHttpRequest>,
+    pub webhook_response: Option<WebhookResponseSpec>,
 }
 
 impl NodeExecOutcome {
-    fn single(items: Vec<Value>) -> Self {
+    pub(crate) fn single(items: Vec<Value>) -> Self {
         Self {
             outputs: vec![items],
             errors: Vec::new(),
             http_requests: Vec::new(),
+            webhook_response: None,
         }
     }
 
-    fn branches(outputs: Vec<Vec<Value>>) -> Self {
+    pub(crate) fn branches(outputs: Vec<Vec<Value>>) -> Self {
         Self {
             outputs,
             errors: Vec::new(),
             http_requests: Vec::new(),
+            webhook_response: None,
         }
     }
 }
 
-/// Executes a built-in node (excluding `splitInBatches` loop orchestration, handled by the engine).
+/// Executes a built-in node (excluding `splitInBatches` and `executeWorkflow`, handled by the engine).
 pub fn execute_builtin_node(
     node: &WorkflowNode,
     inputs: &BTreeMap<usize, Vec<Value>>,
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
 ) -> Result<NodeExecOutcome, EngineError> {
-    execute_builtin_node_with_limit(node, inputs, node_outputs, usize::MAX)
+    let opts = ExecutionOptions {
+        max_items: usize::MAX,
+        max_code_instructions: DEFAULT_CODE_MAX_INSTRUCTIONS,
+        ..ExecutionOptions::default()
+    };
+    execute_builtin_node_with_options(node, inputs, node_outputs, &opts)
 }
 
 /// Executes a built-in node with an explicit hard upper bound on output items produced.
@@ -52,12 +68,52 @@ pub fn execute_builtin_node_with_limit(
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     max_items: usize,
 ) -> Result<NodeExecOutcome, EngineError> {
+    let opts = ExecutionOptions {
+        max_items,
+        ..ExecutionOptions::default()
+    };
+    execute_builtin_node_with_options(node, inputs, node_outputs, &opts)
+}
+
+/// Executes a built-in node with full [`ExecutionOptions`] (limits, sandbox budget, credentials).
+pub fn execute_builtin_node_with_options(
+    node: &WorkflowNode,
+    inputs: &BTreeMap<usize, Vec<Value>>,
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    options: &ExecutionOptions,
+) -> Result<NodeExecOutcome, EngineError> {
     let primary_items = inputs.get(&0).cloned().unwrap_or_default();
+    let max_items = options.max_items;
 
     match node.node_type.as_str() {
-        "n8n-nodes-base.manualTrigger" | "n8n-nodes-base.webhook" | "n8n-nodes-base.noOp" => {
-            Ok(NodeExecOutcome::single(primary_items))
+        "n8n-nodes-base.manualTrigger"
+        | "n8n-nodes-base.webhook"
+        | "n8n-nodes-base.executeWorkflowTrigger"
+        | "n8n-nodes-base.noOp" => Ok(NodeExecOutcome::single(primary_items)),
+
+        "n8n-nodes-base.scheduleTrigger" => exec_schedule_trigger(node, &primary_items),
+        "n8n-nodes-base.respondToWebhook" => {
+            exec_respond_to_webhook(node, &primary_items, node_outputs)
         }
+        "n8n-nodes-base.code" | "n8n-nodes-base.function" | "n8n-nodes-base.functionItem" => {
+            let items = execute_code_node(
+                node,
+                &primary_items,
+                node_outputs,
+                max_items,
+                options.max_code_instructions,
+            )?;
+            Ok(NodeExecOutcome::single(items))
+        }
+        "n8n-nodes-base.dateTime" => exec_date_time(node, &primary_items, node_outputs),
+        "n8n-nodes-base.crypto" => exec_crypto(node, &primary_items, node_outputs),
+        "n8n-nodes-base.html" => exec_html(node, &primary_items, node_outputs),
+        "n8n-nodes-base.xml" => exec_xml(node, &primary_items),
+        "n8n-nodes-base.spreadsheetFile"
+        | "n8n-nodes-base.extractFromFile"
+        | "n8n-nodes-base.convertToFile" => exec_csv_node(node, &primary_items, max_items),
+        "n8n-nodes-base.wait" => exec_wait(node, &primary_items, node_outputs),
+        "n8n-nodes-base.compareDatasets" => exec_compare_datasets(node, inputs),
 
         "n8n-nodes-base.set" => exec_set(node, &primary_items, node_outputs),
         "n8n-nodes-base.if" => exec_if(node, &primary_items, node_outputs),
@@ -69,7 +125,9 @@ pub fn execute_builtin_node_with_limit(
         "n8n-nodes-base.splitOut" => exec_split_out(node, &primary_items, max_items),
         "n8n-nodes-base.aggregate" => exec_aggregate(node, &primary_items),
         "n8n-nodes-base.merge" => exec_merge(node, inputs, max_items),
-        "n8n-nodes-base.httpRequest" => exec_http_request(node, &primary_items, node_outputs),
+        "n8n-nodes-base.httpRequest" => {
+            exec_http_request(node, &primary_items, node_outputs, &options.credentials)
+        }
         "n8n-nodes-base.stopAndError" => exec_stop_and_error(node, &primary_items, node_outputs),
 
         // Any other trigger or unknown passthrough node
@@ -1132,6 +1190,7 @@ fn exec_http_request(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    credentials: &BTreeMap<String, CredentialRecord>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
@@ -1140,6 +1199,9 @@ fn exec_http_request(
     let mut error_out = Vec::new();
     let mut errors = Vec::new();
     let mut recorded = Vec::new();
+
+    // Resolve credential headers (decrypted in memory, redacted in recorded logs)
+    let injected_auth_headers = resolve_http_credential_headers(node, credentials);
 
     for (idx, item) in items.iter().enumerate() {
         let ctx = ExprContext {
@@ -1254,10 +1316,17 @@ fn exec_http_request(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let mut wire_headers = headers.clone();
+        let mut logged_headers = headers;
+        for (hk, hv) in &injected_auth_headers {
+            wire_headers.insert(hk.clone(), hv.clone());
+            logged_headers.insert(hk.clone(), "[REDACTED]".to_string());
+        }
+
         let spec = HttpRequestSpec {
             method: method.to_ascii_uppercase(),
             url: url.clone(),
-            headers: headers.clone(),
+            headers: wire_headers,
             query: query.clone(),
             body: body_str,
             body_json: body_json.clone(),
@@ -1271,7 +1340,7 @@ fn exec_http_request(
                     item_index: idx,
                     method: spec.method,
                     url: spec.url,
-                    headers: spec.headers,
+                    headers: logged_headers,
                     query: spec.query,
                     body: spec.body_json,
                     status: Some(resp.status),
@@ -1305,7 +1374,7 @@ fn exec_http_request(
                     item_index: idx,
                     method: spec.method,
                     url: spec.url,
-                    headers: spec.headers,
+                    headers: logged_headers,
                     query: spec.query,
                     body: spec.body_json,
                     status: Some(resp.status),
@@ -1329,7 +1398,7 @@ fn exec_http_request(
                     item_index: idx,
                     method: spec.method,
                     url: spec.url,
-                    headers: spec.headers,
+                    headers: logged_headers,
                     query: spec.query,
                     body: spec.body_json,
                     status: None,
@@ -1359,7 +1428,74 @@ fn exec_http_request(
         outputs,
         errors,
         http_requests: recorded,
+        webhook_response: None,
     })
+}
+
+fn resolve_http_credential_headers(
+    node: &WorkflowNode,
+    credentials: &BTreeMap<String, CredentialRecord>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(cred_obj) = node.credentials.as_ref().and_then(Value::as_object) else {
+        return out;
+    };
+
+    for (cred_type_key, ref_val) in cred_obj {
+        let lookup_id = ref_val.get("id").and_then(Value::as_str);
+        let lookup_name = ref_val.get("name").and_then(Value::as_str);
+        let record = lookup_id
+            .and_then(|id| credentials.get(id))
+            .or_else(|| lookup_name.and_then(|name| credentials.get(name)));
+
+        let Some(cred) = record else {
+            continue;
+        };
+
+        let effective_type = if cred.cred_type.is_empty() {
+            cred_type_key.as_str()
+        } else {
+            cred.cred_type.as_str()
+        };
+
+        match effective_type {
+            "httpBearerAuth" => {
+                if let Some(tok) = cred.data.get("token").and_then(Value::as_str) {
+                    out.push(("Authorization".to_string(), format!("Bearer {tok}")));
+                }
+            }
+            "httpBasicAuth" => {
+                let user = cred
+                    .data
+                    .get("user")
+                    .or_else(|| cred.data.get("username"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let pass = cred
+                    .data
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+                out.push(("Authorization".to_string(), format!("Basic {encoded}")));
+            }
+            "httpHeaderAuth" => {
+                let header_name = cred
+                    .data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("X-Api-Key");
+                let header_val = cred.data.get("value").and_then(Value::as_str).unwrap_or("");
+                if !header_name.is_empty() {
+                    out.push((header_name.to_string(), header_val.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
 }
 
 fn build_http_body(
@@ -1543,6 +1679,7 @@ fn exec_stop_and_error(
         outputs,
         errors,
         http_requests: Vec::new(),
+        webhook_response: None,
     })
 }
 

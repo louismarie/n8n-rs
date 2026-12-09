@@ -1,0 +1,67 @@
+{
+  "workflow": {
+    "name": "CSV Extract -> Filter -> Build CSV (SpreadsheetFile)",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ParseCsv",
+        "type": "n8n-nodes-base.extractFromFile",
+        "parameters": {
+          "operation": "csv",
+          "dataPropertyName": "csv"
+        }
+      },
+      {
+        "id": "3",
+        "name": "OnlyActive",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.status }}", "rightValue": "active", "operator": {"type": "string", "operation": "equals"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "BuildCsv",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "dataPropertyName": "csvOut"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ParseCsv", "type": "main", "index": 0}]]},
+      "ParseCsv": {"main": [[{"node": "OnlyActive", "type": "main", "index": 0}]]},
+      "OnlyActive": {"main": [[{"node": "BuildCsv", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "csv": "id,name,status\n1,\"Acme, Inc.\",active\n2,Legacy Co,inactive\n3,\"Quote \"\"Pro\"\"\",active\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "OnlyActive": [
+        [
+          {"id": "1", "name": "Acme, Inc.", "status": "active"},
+          {"id": "3", "name": "Quote \"Pro\"", "status": "active"}
+        ],
+        [
+          {"id": "2", "name": "Legacy Co", "status": "inactive"}
+        ]
+      ],
+      "BuildCsv": [[
+        {
+          "csvOut": "id,name,status\n1,\"Acme, Inc.\",active\n3,\"Quote \"\"Pro\"\"\",active"
+        }
+      ]]
+    }
+  }
+}
