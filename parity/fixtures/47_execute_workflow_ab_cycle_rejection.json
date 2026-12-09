@@ -1,0 +1,40 @@
+{
+  "sub_workflows": {
+    "wf-b": {
+      "id": "wf-b",
+      "name": "Workflow B",
+      "nodes": [
+        { "id": "1", "name": "SubStart", "type": "n8n-nodes-base.executeWorkflowTrigger", "parameters": {} },
+        {
+          "id": "2",
+          "name": "CallBackToA",
+          "type": "n8n-nodes-base.executeWorkflow",
+          "parameters": { "workflowId": "wf-a" }
+        }
+      ],
+      "connections": {
+        "SubStart": { "main": [[{ "node": "CallBackToA", "type": "main", "index": 0 }]] }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-a",
+    "name": "Workflow A",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "CallB",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": { "workflowId": "wf-b" }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "CallB", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [{ "id": 1 }],
+  "expected": {
+    "expect_error_contains": "sub-workflow cycle detected at node 'CallBackToA': wf-a -> wf-b -> wf-a"
+  }
+}

@@ -13,6 +13,7 @@ flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true
 md-5.workspace = true
+postgres.workspace = true
 rand.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

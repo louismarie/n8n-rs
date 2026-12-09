@@ -1,0 +1,72 @@
+{
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true,
+      "allowed_hosts": [],
+      "max_response_bytes": 1048576,
+      "follow_redirects": true,
+      "max_redirects": 3
+    }
+  },
+  "workflow": {
+    "name": "SSRF Blocklist Private, Loopback & Cloud Metadata",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "TryCloudMetadata",
+        "type": "n8n-nodes-base.httpRequest",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "method": "GET",
+          "url": "={{ $json.targetUrl }}"
+        }
+      },
+      {
+        "id": "3",
+        "name": "TryGraphqlLoopback",
+        "type": "n8n-nodes-base.graphql",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "endpoint": "http://127.0.0.1:8080/graphql",
+          "query": "{ __typename }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          { "node": "TryCloudMetadata", "type": "main", "index": 0 },
+          { "node": "TryGraphqlLoopback", "type": "main", "index": 0 }
+        ]]
+      }
+    }
+  },
+  "input_items": [
+    { "targetUrl": "http://169.254.169.254/latest/meta-data/" },
+    { "targetUrl": "http://10.0.0.1/admin" },
+    { "targetUrl": "http://192.168.1.1/config" },
+    { "targetUrl": "http://[::1]:5678/healthz" }
+  ],
+  "expected": {
+    "node_outputs": {
+      "TryCloudMetadata": [
+        [],
+        [
+          { "error": "SSRF blocked request to 'http://169.254.169.254/latest/meta-data/': link-local / cloud metadata network (169.254.0.0/16) (169.254.169.254)" },
+          { "error": "SSRF blocked request to 'http://10.0.0.1/admin': RFC1918 private network (10.0.0.0/8) (10.0.0.1)" },
+          { "error": "SSRF blocked request to 'http://192.168.1.1/config': RFC1918 private network (192.168.0.0/16) (192.168.1.1)" },
+          { "error": "SSRF blocked request to 'http://[::1]:5678/healthz': loopback IPv6 address (::1) (::1)" }
+        ]
+      ]
+    },
+    "errors_count": 8,
+    "error_substrings": [
+      "169.254.169.254",
+      "10.0.0.1",
+      "192.168.1.1",
+      "loopback IPv6 address",
+      "loopback IPv4 network"
+    ]
+  }
+}

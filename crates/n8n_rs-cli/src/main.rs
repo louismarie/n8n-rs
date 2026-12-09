@@ -126,6 +126,21 @@ enum CredentialAction {
         #[arg(long)]
         db: PathBuf,
     },
+
+    /// Atomically re-encrypt all stored SQLite credentials from an old key to a new key
+    RotateKey {
+        /// Path to SQLite database file
+        #[arg(long)]
+        db: PathBuf,
+
+        /// Previous encryption key (defaults to N8N_OLD_ENCRYPTION_KEY env var)
+        #[arg(long)]
+        old_key: Option<String>,
+
+        /// New encryption key (defaults to N8N_ENCRYPTION_KEY env var)
+        #[arg(long)]
+        new_key: Option<String>,
+    },
 }
 
 fn load_input_items(path: Option<&PathBuf>) -> Result<Vec<Value>, String> {
@@ -356,6 +371,34 @@ fn run_credentials(action: CredentialAction) -> Result<(), String> {
             let out = serde_json::to_string_pretty(&list)
                 .map_err(|e| format!("failed serializing credential list: {e}"))?;
             println!("{out}");
+            Ok(())
+        }
+        CredentialAction::RotateKey {
+            db,
+            old_key,
+            new_key,
+        } => {
+            let old_cipher = match old_key {
+                Some(k) => CredentialCipher::from_passphrase(&k),
+                None => {
+                    let env_old = std::env::var("N8N_OLD_ENCRYPTION_KEY").map_err(|_| {
+                        "missing --old-key and environment variable N8N_OLD_ENCRYPTION_KEY is not set"
+                            .to_string()
+                    })?;
+                    CredentialCipher::from_passphrase(&env_old)
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            let new_cipher = match new_key {
+                Some(k) => CredentialCipher::from_passphrase(&k),
+                None => CredentialCipher::from_env(),
+            }
+            .map_err(|e| e.to_string())?;
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let rotated = storage
+                .rotate_credential_key(&old_cipher, &new_cipher)
+                .map_err(|e| e.to_string())?;
+            println!("Rotated encryption key for {rotated} credential(s)");
             Ok(())
         }
     }

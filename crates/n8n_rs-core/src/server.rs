@@ -1,8 +1,9 @@
-use crate::engine::{execute_workflow_with_options, ExecutionOptions};
+use crate::engine::{execute_workflow_from_node, execute_workflow_with_options, ExecutionOptions};
 use crate::error::EngineError;
+use crate::http_client::HttpSecurityPolicy;
 use crate::nodes_ext::{cron_matches, extract_schedule_cron};
 use crate::nodes_pass3::constant_time_eq;
-use crate::storage::{CredentialCipher, CredentialRecord, Storage};
+use crate::storage::{redact_credential_secrets, CredentialCipher, CredentialRecord, Storage};
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
 use chrono::{DateTime, Timelike, Utc};
@@ -34,6 +35,7 @@ pub struct ServerConfig {
     pub enable_cron_runner: bool,
     pub cron_poll_interval_ms: u64,
     pub cron_dry_run: bool,
+    pub http_security_policy: HttpSecurityPolicy,
 }
 
 impl Default for ServerConfig {
@@ -48,6 +50,7 @@ impl Default for ServerConfig {
             enable_cron_runner: true,
             cron_poll_interval_ms: 1_000,
             cron_dry_run: false,
+            http_security_policy: HttpSecurityPolicy::default(),
         }
     }
 }
@@ -88,6 +91,15 @@ pub struct CronTickReport {
     pub dry_run: bool,
 }
 
+struct PendingWaitRecord {
+    workflow_id: String,
+    workflow_name: String,
+    node_name: String,
+    execution_id: String,
+    prior_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+    paused_items: Vec<Value>,
+}
+
 struct ServerState {
     workflows: BTreeMap<String, Workflow>,
     sub_workflows: BTreeMap<String, Workflow>,
@@ -97,6 +109,8 @@ struct ServerState {
     cipher: Option<CredentialCipher>,
     listen_addr: SocketAddr,
     cron_fired_minutes: Mutex<BTreeSet<(String, String)>>,
+    waiting_executions: Mutex<BTreeMap<String, PendingWaitRecord>>,
+    http_security_policy: HttpSecurityPolicy,
 }
 
 /// Handle to a running background [`WebhookServer`] (ideal for tests and embedded use).
@@ -374,6 +388,8 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         cipher,
         listen_addr,
         cron_fired_minutes: Mutex::new(BTreeSet::new()),
+        waiting_executions: Mutex::new(BTreeMap::new()),
+        http_security_policy: config.http_security_policy,
     });
 
     Ok((listener, state))
@@ -896,6 +912,138 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     }
 
+    // 5b. Wait Resume-Webhook endpoint: `/webhook-waiting/:token` (or `/webhook-waiting/:token/...`)
+    if let Some(rest) = req.path.strip_prefix("/webhook-waiting/") {
+        let token = rest.split('/').next().unwrap_or("").trim();
+        let pending_opt = state
+            .waiting_executions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(token));
+        let Some(pending) = pending_opt else {
+            let body = json!({"error": "waiting execution token not found or already resumed"})
+                .to_string();
+            write_http_response(
+                &mut stream,
+                404,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
+            return;
+        };
+        let Some(wf) = state.workflows.get(&pending.workflow_id) else {
+            let body = json!({"error": "registered workflow missing"}).to_string();
+            write_http_response(
+                &mut stream,
+                500,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
+            return;
+        };
+        let body_text = String::from_utf8_lossy(&req.body_bytes).to_string();
+        let parsed_body = if body_text.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_str::<Value>(&body_text)
+                .unwrap_or_else(|_| Value::String(body_text.clone()))
+        };
+        let credentials = load_server_credentials(state);
+        let opts = ExecutionOptions {
+            sub_workflows: state.sub_workflows.clone(),
+            error_workflows: state.sub_workflows.clone(),
+            credentials: credentials.clone(),
+            execution_id: Some(pending.execution_id.clone()),
+            execution_mode: "webhook-resume".to_string(),
+            http_security_policy: state.http_security_policy.clone(),
+            resume_webhook_token: Some(token.to_string()),
+            resume_webhook_payload: Some(parsed_body),
+            ..ExecutionOptions::default()
+        };
+        let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let t0 = Instant::now();
+        let exec_res = execute_workflow_from_node(
+            wf,
+            &pending.node_name,
+            pending.prior_outputs,
+            pending.paused_items,
+            &opts,
+        );
+        let duration_us = t0.elapsed().as_micros() as u64;
+        let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        match exec_res {
+            Ok(res) => {
+                let exec_id = match state.storage.lock() {
+                    Ok(guard) => guard
+                        .record_execution(
+                            &pending.workflow_id,
+                            &pending.workflow_name,
+                            "webhook-resume",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Ok(&res),
+                        )
+                        .unwrap_or_else(|_| "unpersisted".to_string()),
+                    Err(_) => "unpersisted".to_string(),
+                };
+                if let Some(resp_spec) = res.webhook_response {
+                    let mut hdrs = resp_spec.headers;
+                    hdrs.insert("X-Execution-Id".to_string(), exec_id);
+                    write_http_response(
+                        &mut stream,
+                        resp_spec.status_code,
+                        &resp_spec.content_type,
+                        &hdrs,
+                        &resp_spec.body,
+                    );
+                } else {
+                    let last_val = res
+                        .trace
+                        .last()
+                        .and_then(|t| res.node_outputs.get(&t.node_name))
+                        .and_then(|b| b.first())
+                        .and_then(|items| {
+                            if items.len() == 1 {
+                                items.first().cloned()
+                            } else {
+                                Some(Value::Array(items.clone()))
+                            }
+                        })
+                        .unwrap_or_else(|| json!({"status": "resumed", "executionId": exec_id}));
+                    let mut hdrs = BTreeMap::new();
+                    hdrs.insert("X-Execution-Id".to_string(), exec_id);
+                    let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
+                    write_http_response(&mut stream, 200, "application/json", &hdrs, &body);
+                }
+            }
+            Err(err) => {
+                let safe_err = redact_credential_secrets(&err.to_string(), &credentials);
+                let exec_id = match state.storage.lock() {
+                    Ok(guard) => guard
+                        .record_execution(
+                            &pending.workflow_id,
+                            &pending.workflow_name,
+                            "webhook-resume",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Err(&safe_err),
+                        )
+                        .unwrap_or_else(|_| "unpersisted".to_string()),
+                    Err(_) => "unpersisted".to_string(),
+                };
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+                let body = json!({"error": safe_err, "executionId": exec_id}).to_string();
+                write_http_response(&mut stream, 500, "application/json", &hdrs, &body);
+            }
+        }
+        return;
+    }
+
     // 6. Live webhook matching (`/webhook/<path>`, `/webhook-test/<path>`, or `/<path>`)
     let norm_req_path = req
         .path
@@ -983,8 +1131,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     let opts = ExecutionOptions {
         sub_workflows: state.sub_workflows.clone(),
         error_workflows: state.sub_workflows.clone(),
-        credentials,
+        credentials: credentials.clone(),
         execution_mode: "webhook".to_string(),
+        http_security_policy: state.http_security_policy.clone(),
         ..ExecutionOptions::default()
     };
 
@@ -1011,7 +1160,31 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 Err(_) => "unpersisted".to_string(),
             };
 
-            if let Some(resp_spec) = res.webhook_response {
+            if let Some(wait_tok) = res.pending_resume {
+                if let Ok(mut map) = state.waiting_executions.lock() {
+                    map.insert(
+                        wait_tok.token.clone(),
+                        PendingWaitRecord {
+                            workflow_id: wh.workflow_id.clone(),
+                            workflow_name: wh.workflow_name.clone(),
+                            node_name: wait_tok.node_name.clone(),
+                            execution_id: wait_tok.execution_id.clone(),
+                            prior_outputs: res.node_outputs.clone(),
+                            paused_items: wait_tok.paused_items.clone(),
+                        },
+                    );
+                }
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+                let body = json!({
+                    "status": "waiting",
+                    "executionId": exec_id,
+                    "resumeToken": wait_tok.token,
+                    "resumeUrl": wait_tok.resume_url,
+                })
+                .to_string();
+                write_http_response(&mut stream, 202, "application/json", &hdrs, &body);
+            } else if let Some(resp_spec) = res.webhook_response {
                 let mut hdrs = resp_spec.headers;
                 hdrs.insert("X-Execution-Id".to_string(), exec_id);
                 write_http_response(
@@ -1042,7 +1215,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             }
         }
         Err(err) => {
-            let err_str = err.to_string();
+            let err_str = redact_credential_secrets(&err.to_string(), &credentials);
             let exec_id = match state.storage.lock() {
                 Ok(guard) => guard
                     .record_execution(

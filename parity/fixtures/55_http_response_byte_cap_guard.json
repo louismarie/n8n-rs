@@ -1,0 +1,43 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/oversized",
+      "status": 200,
+      "status_text": "OK",
+      "raw_body_repeat_bytes": 4096
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true,
+      "allowed_hosts": ["127.0.0.1"],
+      "max_response_bytes": 512,
+      "follow_redirects": true,
+      "max_redirects": 3
+    }
+  },
+  "workflow": {
+    "name": "HTTP Response Byte Cap Guard",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "FetchOversized",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/oversized"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "FetchOversized", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "expect_error_contains": "http response exceeded maximum allowed size (512 bytes)"
+  }
+}

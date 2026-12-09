@@ -3,8 +3,8 @@
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
     execute_http_request, execute_workflow_with_options, validate_workflow, CredentialCipher,
-    ExecutionOptions, ExecutionResult, HttpRequestSpec, ServerConfig, Storage, WebhookServer,
-    Workflow,
+    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
+    QueueConfig, ServerConfig, Storage, WebhookServer, Workflow,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -13,9 +13,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Parser)]
 #[command(name = "n8n_rs-parity")]
@@ -72,7 +73,11 @@ struct MockHttpRoute {
     #[serde(default = "default_status_text")]
     status_text: String,
     #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
     body: Value,
+    #[serde(default)]
+    raw_body_repeat_bytes: Option<usize>,
     #[serde(default)]
     sequence: Vec<MockHttpStep>,
 }
@@ -96,6 +101,10 @@ struct FixtureCredentialSpec {
 #[derive(Debug, Deserialize)]
 struct FixtureEncryptedCredentials {
     encryption_key: String,
+    #[serde(default)]
+    rotate_to_key: Option<String>,
+    #[serde(default)]
+    assert_zero_leak_secrets: Vec<String>,
     items: Vec<FixtureCredentialSpec>,
 }
 
@@ -105,6 +114,16 @@ struct FixtureOptions {
     max_code_instructions: Option<usize>,
     #[serde(default)]
     max_subworkflow_depth: Option<usize>,
+    #[serde(default)]
+    strict_subworkflow_cycle_guard: Option<bool>,
+    #[serde(default)]
+    live_postgres: Option<bool>,
+    #[serde(default)]
+    http_security_policy: Option<HttpSecurityPolicy>,
+    #[serde(default)]
+    resume_webhook_token: Option<String>,
+    #[serde(default)]
+    resume_webhook_payload: Option<Value>,
     #[serde(default)]
     now_override: Option<String>,
     #[serde(default)]
@@ -120,7 +139,10 @@ struct FixtureOptions {
 #[derive(Debug, Deserialize)]
 struct LiveWebhookRequestSpec {
     method: String,
+    #[serde(default)]
     path: String,
+    #[serde(default)]
+    use_prev_resume_url: bool,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -132,6 +154,8 @@ struct LiveWebhookRequestSpec {
     expected_headers: BTreeMap<String, String>,
     #[serde(default)]
     expected_body: Option<Value>,
+    #[serde(default)]
+    expected_body_contains: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,7 +344,7 @@ fn spawn_mock_http_server(
                 r.method.eq_ignore_ascii_case(req_method) && req_target.starts_with(&r.path_prefix)
             });
 
-            let (status, status_text, body_str) = match matched_idx {
+            let (status, status_text, extra_headers, body_str) = match matched_idx {
                 Some(ridx) => {
                     let r = &routes[ridx];
                     let hit = route_hits[ridx];
@@ -330,12 +354,21 @@ fn spawn_mock_http_server(
                         (
                             step.status,
                             step.status_text.as_str(),
+                            r.headers.clone(),
                             serde_json::to_string(&step.body).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    } else if let Some(repeat_n) = r.raw_body_repeat_bytes {
+                        (
+                            r.status,
+                            r.status_text.as_str(),
+                            r.headers.clone(),
+                            "X".repeat(repeat_n),
                         )
                     } else {
                         (
                             r.status,
                             r.status_text.as_str(),
+                            r.headers.clone(),
                             serde_json::to_string(&r.body).unwrap_or_else(|_| "{}".to_string()),
                         )
                     }
@@ -343,14 +376,20 @@ fn spawn_mock_http_server(
                 None => (
                     404,
                     "Not Found",
+                    BTreeMap::new(),
                     r#"{"error":"route not found"}"#.to_string(),
                 ),
             };
 
-            let resp = format!(
-                "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+            let mut resp = format!(
+                "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
                 body_str.len()
             );
+            for (hk, hv) in &extra_headers {
+                resp.push_str(&format!("{hk}: {hv}\r\n"));
+            }
+            resp.push_str("\r\n");
+            resp.push_str(&body_str);
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
         }
@@ -747,6 +786,8 @@ fn eval_live_server_fixture(
     })?;
     let base = server.base_url();
 
+    let mut prev_resume_url: Option<String> = None;
+
     for (idx, req_spec) in requests.iter().enumerate() {
         let mut headers = req_spec.headers.clone();
         let body_str = req_spec
@@ -760,9 +801,24 @@ fn eval_live_server_fixture(
         {
             headers.insert("Content-Type".into(), "application/json".into());
         }
+        let target_path = if req_spec.use_prev_resume_url {
+            match prev_resume_url.as_deref() {
+                Some(p) => p.to_string(),
+                None => {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!("live webhook req {idx} requested prev resumeUrl, but none was returned"),
+                    ));
+                }
+            }
+        } else {
+            req_spec.path.clone()
+        };
         let spec = HttpRequestSpec {
             method: req_spec.method.clone(),
-            url: format!("{base}{}", req_spec.path),
+            url: format!("{base}{target_path}"),
             headers,
             query: req_spec.query.clone(),
             body: body_str,
@@ -806,6 +862,22 @@ fn eval_live_server_fixture(
                     ),
                 ));
             }
+        }
+        for needle in &req_spec.expected_body_contains {
+            if !resp.body_text.contains(needle) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} body '{}' did not contain '{needle}'",
+                        resp.body_text
+                    ),
+                ));
+            }
+        }
+        if let Some(ru) = resp.body_json.get("resumeUrl").and_then(Value::as_str) {
+            prev_resume_url = Some(ru.to_string());
         }
     }
 
@@ -950,7 +1022,180 @@ fn eval_cron_scheduler_fixture(
     ))
 }
 
+fn eval_queue_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let wf_id = wf
+        .id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wf-queue".to_string());
+    let concurrency = fixture["queue_scenario"]
+        .get("max_concurrency")
+        .and_then(Value::as_u64)
+        .unwrap_or(2) as usize;
+
+    let storage = Arc::new(Mutex::new(Storage::open_in_memory()?));
+    let mut workflows = BTreeMap::new();
+    workflows.insert(wf_id.clone(), wf);
+    let queue = ExecutionQueue::start(
+        Arc::clone(&storage),
+        workflows,
+        QueueConfig {
+            max_concurrency: concurrency,
+            max_queue_depth: 64,
+        },
+    )?;
+
+    // 1. Run a batch of concurrent jobs that succeed
+    let mut ok_ids = Vec::new();
+    for i in 0..4usize {
+        let mut opts = ExecutionOptions::default();
+        opts.vars.insert("fail_step".into(), Value::Bool(false));
+        let eid = queue.enqueue(
+            &wf_id,
+            "queue",
+            vec![json!({"id": i, "amount": 100 + i})],
+            opts,
+        )?;
+        ok_ids.push(eid);
+    }
+    for eid in &ok_ids {
+        let rec = queue.wait_for_execution(eid, Duration::from_secs(5))?;
+        if rec.status != "success" {
+            return Ok((
+                false,
+                0,
+                format!(
+                    "queue job {eid} expected status 'success', got '{}'",
+                    rec.status
+                ),
+            ));
+        }
+    }
+
+    // 2. Run a job that fails at a middle node (`CheckGate`), then retry from failed node!
+    let mut fail_opts = ExecutionOptions::default();
+    fail_opts.vars.insert("fail_step".into(), Value::Bool(true));
+    let failed_id = queue.enqueue(
+        &wf_id,
+        "queue",
+        vec![json!({"id": 99, "amount": 500})],
+        fail_opts,
+    )?;
+    let failed_rec = queue.wait_for_execution(&failed_id, Duration::from_secs(5))?;
+    if failed_rec.status != "error" {
+        return Ok((
+            false,
+            0,
+            format!(
+                "expected failing job status 'error', got '{}'",
+                failed_rec.status
+            ),
+        ));
+    }
+    let expected_failed_node = fixture["queue_scenario"]
+        .get("expected_failed_node")
+        .and_then(Value::as_str)
+        .unwrap_or("GateStep");
+    if failed_rec.failed_node.as_deref() != Some(expected_failed_node) {
+        return Ok((
+            false,
+            0,
+            format!(
+                "expected failed_node '{expected_failed_node}', got {:?}",
+                failed_rec.failed_node
+            ),
+        ));
+    }
+
+    // Retry from failed node with the transient flag cleared
+    let mut retry_opts = ExecutionOptions::default();
+    retry_opts
+        .vars
+        .insert("fail_step".into(), Value::Bool(false));
+    let retry_id = queue.retry(&failed_id, Some(retry_opts))?;
+    let retry_rec = queue.wait_for_execution(&retry_id, Duration::from_secs(5))?;
+    if retry_rec.status != "success" {
+        return Ok((
+            false,
+            0,
+            format!(
+                "retry job expected 'success', got '{}' (err={:?})",
+                retry_rec.status, retry_rec.error_message
+            ),
+        ));
+    }
+    if retry_rec.parent_execution_id.as_deref() != Some(failed_id.as_str()) {
+        return Ok((
+            false,
+            0,
+            format!(
+                "retry parent_execution_id mismatch: expected '{failed_id}', got {:?}",
+                retry_rec.parent_execution_id
+            ),
+        ));
+    }
+
+    // Verify retry did NOT re-execute the upstream Prepare node (not in retry trace)
+    let retry_trace_nodes: Vec<&str> = retry_rec
+        .trace
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("node_name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if retry_trace_nodes.contains(&"Prepare") || retry_trace_nodes.contains(&"Start") {
+        return Ok((
+            false,
+            0,
+            format!("retry unexpectedly re-executed upstream nodes: {retry_trace_nodes:?}"),
+        ));
+    }
+    if !retry_trace_nodes.contains(&expected_failed_node) {
+        return Ok((
+            false,
+            0,
+            format!(
+                "retry trace missing failed node '{expected_failed_node}': {retry_trace_nodes:?}"
+            ),
+        ));
+    }
+
+    // Verify final node output matches expected JSON
+    if let Some(exp_final) = fixture["queue_scenario"].get("expected_retry_final_output") {
+        let actual_final = retry_rec
+            .node_outputs
+            .get("Finalize")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if &actual_final != exp_final {
+            return Ok((
+                false,
+                0,
+                format!("retry Finalize output mismatch: expected {exp_final}, got {actual_final}"),
+            ));
+        }
+    }
+
+    queue.shutdown();
+    Ok((
+        true,
+        ok_ids.len() + 2,
+        format!(
+            "{} concurrent jobs + failed-node retry ('{expected_failed_node}') verified",
+            ok_ids.len()
+        ),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("queue_scenario").is_some() {
+        return eval_queue_scenario_fixture(fixture);
+    }
     if fixture.get("cron_scheduler_ticks").is_some() {
         return eval_cron_scheduler_fixture(fixture);
     }
@@ -1011,6 +1256,21 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         if let Some(max_depth) = fopts.max_subworkflow_depth {
             opts.max_subworkflow_depth = max_depth;
         }
+        if let Some(strict_cycle) = fopts.strict_subworkflow_cycle_guard {
+            opts.strict_subworkflow_cycle_guard = strict_cycle;
+        }
+        if let Some(live_pg) = fopts.live_postgres {
+            opts.live_postgres = live_pg;
+        }
+        if let Some(policy) = fopts.http_security_policy {
+            opts.http_security_policy = policy;
+        }
+        if let Some(tok) = fopts.resume_webhook_token {
+            opts.resume_webhook_token = Some(tok);
+        }
+        if let Some(payload) = fopts.resume_webhook_payload {
+            opts.resume_webhook_payload = Some(payload);
+        }
         if let Some(now_str) = fopts.now_override {
             let dt = chrono::DateTime::parse_from_rfc3339(&now_str)?.with_timezone(&chrono::Utc);
             opts.now_override = Some(dt);
@@ -1025,12 +1285,21 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         opts.vars = fopts.vars;
     }
 
+    let mut zero_leak_secrets: Vec<String> = Vec::new();
+    let mut cred_storage: Option<Storage> = None;
+
     if let Some(cred_val) = fixture.get("encrypted_credentials") {
         let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
-        let cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
+        let old_cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
         let storage = Storage::open_in_memory()?;
         for item in &spec.items {
-            storage.save_credential(&cipher, &item.id, &item.name, &item.cred_type, &item.data)?;
+            storage.save_credential(
+                &old_cipher,
+                &item.id,
+                &item.name,
+                &item.cred_type,
+                &item.data,
+            )?;
             // Confirm plaintext secret is NOT stored in raw SQLite ciphertext
             if let Some(ct) = storage.raw_credential_ciphertext(&item.id)? {
                 let raw_json = serde_json::to_string(&item.data)?;
@@ -1043,11 +1312,113 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
                 }
             }
         }
-        opts.credentials = storage.load_all_credentials(&cipher)?;
+        let active_cipher = if let Some(ref new_key) = spec.rotate_to_key {
+            let new_cipher = CredentialCipher::from_passphrase(new_key)?;
+            let rotated = storage.rotate_credential_key(&old_cipher, &new_cipher)?;
+            if rotated != spec.items.len() {
+                return Ok((
+                    false,
+                    0,
+                    format!(
+                        "key rotation count mismatch: expected {}, got {rotated}",
+                        spec.items.len()
+                    ),
+                ));
+            }
+            if storage.load_all_credentials(&old_cipher).is_ok() {
+                return Ok((
+                    false,
+                    0,
+                    "old encryption key unexpectedly succeeded after key rotation".into(),
+                ));
+            }
+            new_cipher
+        } else {
+            old_cipher
+        };
+        opts.credentials = storage.load_all_credentials(&active_cipher)?;
+        zero_leak_secrets = spec.assert_zero_leak_secrets;
+        cred_storage = Some(storage);
     }
 
     let items: Vec<Value> = serde_json::from_value(fixture["input_items"].clone())?;
     let exec_res = execute_workflow_with_options(&wf, items, &opts);
+
+    // Zero-leak verification across error message, ExecutionResult JSON, and persisted SQLite row
+    if !zero_leak_secrets.is_empty() {
+        let now_str = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let serialized_outcome = match &exec_res {
+            Ok(res) => {
+                if let Some(ref st) = cred_storage {
+                    let eid =
+                        st.enqueue_execution("wf-zero-leak", &wf.name, "manual", &[], None)?;
+                    let _ = st.transition_execution_running(&eid)?;
+                    st.complete_execution_success(
+                        &eid,
+                        res.total_duration_us,
+                        res,
+                        &opts.credentials,
+                    )?;
+                    if let Some(rec) = st.get_execution(&eid)? {
+                        let rec_json = serde_json::to_string(&rec)?;
+                        for sec in &zero_leak_secrets {
+                            if rec_json.contains(sec.as_str()) {
+                                return Ok((
+                                    false,
+                                    0,
+                                    "credential secret leaked into persisted SQLite execution row"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                serde_json::to_string(res)?
+            }
+            Err(err) => {
+                let err_s = err.to_string();
+                if let Some(ref st) = cred_storage {
+                    let eid =
+                        st.enqueue_execution("wf-zero-leak", &wf.name, "manual", &[], None)?;
+                    let _ = st.transition_execution_running(&eid)?;
+                    st.complete_execution_error(
+                        &eid,
+                        1,
+                        &BTreeMap::new(),
+                        &[],
+                        &[],
+                        None,
+                        &err_s,
+                        &opts.credentials,
+                    )?;
+                    let _ = now_str;
+                    if let Some(rec) = st.get_execution(&eid)? {
+                        let rec_json = serde_json::to_string(&rec)?;
+                        for sec in &zero_leak_secrets {
+                            if rec_json.contains(sec.as_str()) {
+                                return Ok((
+                                    false,
+                                    0,
+                                    "credential secret leaked into persisted SQLite error row"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                err_s
+            }
+        };
+        for sec in &zero_leak_secrets {
+            if serialized_outcome.contains(sec.as_str()) {
+                return Ok((
+                    false,
+                    0,
+                    "credential secret leaked in workflow execution output/error".into(),
+                ));
+            }
+        }
+    }
 
     let server_reqs = if let Some((captured, handle)) = mock_server {
         let _ = handle.join();
@@ -1195,6 +1566,10 @@ fn run_verify(
         );
     }
 
+    if live_oracle {
+        run_live_pg16_docker_oracle_check()?;
+    }
+
     if strict && passed != total {
         for c in &report.cases {
             if !c.passed {
@@ -1204,6 +1579,142 @@ fn run_verify(
         return Err(format!("parity gate failed: {}/{}", passed, total).into());
     }
     Ok(report)
+}
+
+struct DockerOracleGuard {
+    name: String,
+}
+
+impl Drop for DockerOracleGuard {
+    fn drop(&mut self) {
+        let _ = ProcessCommand::new("docker")
+            .args(["rm", "-f", &self.name])
+            .output();
+    }
+}
+
+fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let container_name = format!("n8n-rs-pg16-parity-{}-{}", std::process::id(), nanos);
+    let pw = "parity_pg16_secret";
+
+    let out = ProcessCommand::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            &container_name,
+            "-e",
+            "POSTGRES_USER=n8n",
+            "-e",
+            &format!("POSTGRES_PASSWORD={pw}"),
+            "-e",
+            "POSTGRES_DB=parity_db",
+            "-p",
+            "127.0.0.1:0:5432",
+            "postgres:16-alpine",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "live PG16 oracle docker run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    let _guard = DockerOracleGuard {
+        name: container_name.clone(),
+    };
+
+    let port_out = ProcessCommand::new("docker")
+        .args(["port", &container_name, "5432/tcp"])
+        .output()?;
+    let port_line = String::from_utf8_lossy(&port_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let port: u16 = port_line
+        .rsplit(':')
+        .next()
+        .ok_or("missing docker port mapping")?
+        .parse()?;
+    let conn_url = format!("postgres://n8n:{pw}@127.0.0.1:{port}/parity_db");
+
+    let probe_wf: Workflow = serde_json::from_value(json!({
+        "name": "PG16 Parity Readiness",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Probe", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "query": "SELECT 1 AS ok"
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "Probe", "type": "main", "index": 0}]]}}
+    }))?;
+    let live_opts = ExecutionOptions {
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if execute_workflow_with_options(&probe_wf, vec![json!({})], &live_opts).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    if !ready {
+        return Err("live PG16 oracle container did not become ready within 30s".into());
+    }
+
+    let diff_wf: Workflow = serde_json::from_value(json!({
+        "name": "PG16 Live Differential Oracle",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Ins", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "insert",
+                "returning": true,
+                "useTransaction": true,
+                "setupQueries": ["DROP TABLE IF EXISTS parity_items", "CREATE TABLE parity_items (id TEXT PRIMARY KEY, label TEXT NOT NULL, score INTEGER NOT NULL)"],
+                "table": "parity_items",
+                "columns": {"value": {"id": "={{ $json.id }}", "label": "={{ $json.label }}", "score": "={{ $json.score }}"}}
+            }},
+            {"id": "3", "name": "Sel", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "select",
+                "options": {"executeOnce": true},
+                "table": "parity_items",
+                "orderBy": "id"
+            }}
+        ],
+        "connections": {
+            "Start": {"main": [[{"node": "Ins", "type": "main", "index": 0}]]},
+            "Ins": {"main": [[{"node": "Sel", "type": "main", "index": 0}]]}
+        }
+    }))?;
+
+    let items = vec![
+        json!({"id": "P-1", "label": "alpha", "score": 90}),
+        json!({"id": "P-2", "label": "'; DROP TABLE parity_items; --", "score": 75}),
+    ];
+    let pg_res = execute_workflow_with_options(&diff_wf, items.clone(), &live_opts)?;
+    let sqlite_res = execute_workflow_with_options(&diff_wf, items, &ExecutionOptions::default())?;
+    if pg_res.node_outputs.get("Ins") != sqlite_res.node_outputs.get("Ins")
+        || pg_res.node_outputs.get("Sel") != sqlite_res.node_outputs.get("Sel")
+    {
+        return Err("live PG16 oracle output differed from embedded SQLite parity model".into());
+    }
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx parity verified, container cleaned up)");
+    Ok(())
 }
 
 fn run_etl_benchmark(item_count: usize, label: &str) -> Result<(), Box<dyn std::error::Error>> {

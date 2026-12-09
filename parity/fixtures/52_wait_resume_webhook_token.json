@@ -1,0 +1,91 @@
+{
+  "workflow": {
+    "id": "wf-wait-approval",
+    "name": "Wait Resume-Webhook Approval Flow",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "StartApproval",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": { "httpMethod": "POST", "path": "approvals/start" }
+      },
+      {
+        "id": "2",
+        "name": "PrepRequest",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              { "name": "ticketId", "value": "={{ $json.body.ticketId }}", "type": "string" },
+              { "name": "requester", "value": "={{ $json.body.requester }}", "type": "string" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "WaitForManager",
+        "type": "n8n-nodes-base.wait",
+        "parameters": {
+          "resume": "webhook",
+          "options": { "webhookSuffix": "manager-decision" }
+        }
+      },
+      {
+        "id": "4",
+        "name": "FinalizeApproval",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              { "name": "ticketId", "value": "={{ $json.ticketId }}", "type": "string" },
+              { "name": "requester", "value": "={{ $json.requester }}", "type": "string" },
+              { "name": "approved", "value": "={{ $json.webhookData.approved }}", "type": "boolean" },
+              { "name": "approver", "value": "={{ $json.webhookData.approver }}", "type": "string" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "RespondFinal",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "firstIncomingItem",
+          "options": { "responseCode": 200 }
+        }
+      }
+    ],
+    "connections": {
+      "StartApproval": { "main": [[{ "node": "PrepRequest", "type": "main", "index": 0 }]] },
+      "PrepRequest": { "main": [[{ "node": "WaitForManager", "type": "main", "index": 0 }]] },
+      "WaitForManager": { "main": [[{ "node": "FinalizeApproval", "type": "main", "index": 0 }]] },
+      "FinalizeApproval": { "main": [[{ "node": "RespondFinal", "type": "main", "index": 0 }]] }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/approvals/start",
+      "body": { "ticketId": "REQ-77", "requester": "alice" },
+      "expected_status": 202,
+      "expected_body_contains": ["\"status\":\"waiting\"", "\"resumeUrl\":\"/webhook-waiting/"]
+    },
+    {
+      "method": "POST",
+      "use_prev_resume_url": true,
+      "body": { "approved": true, "approver": "cto@example.com" },
+      "expected_status": 200,
+      "expected_body": {
+        "ticketId": "REQ-77",
+        "requester": "alice",
+        "approved": true,
+        "approver": "cto@example.com"
+      }
+    }
+  ],
+  "expected_persisted_executions": 2
+}

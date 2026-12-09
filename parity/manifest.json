@@ -278,6 +278,96 @@
       "category": "sql",
       "description": "Postgres connection URI parser + named SQL parameter bindings (:status, :min_amount) -> Summarize revenue report",
       "fixture": "fixtures/46_postgres_url_and_named_bindings.json"
+    },
+    {
+      "id": "47_execute_workflow_ab_cycle_rejection",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow mutual cycle guard (wf-a -> wf-b -> wf-a) returning typed SubworkflowCycleDetected error",
+      "fixture": "fixtures/47_execute_workflow_ab_cycle_rejection.json"
+    },
+    {
+      "id": "48_execute_workflow_each_item_context",
+      "category": "subworkflow",
+      "description": "ExecuteWorkflow mode='each' marshalling items with shared $env/$vars context and sorting merged outputs",
+      "fixture": "fixtures/48_execute_workflow_each_item_context.json"
+    },
+    {
+      "id": "49_compare_datasets_fuzzy_and_mix",
+      "category": "merge",
+      "description": "CompareDatasets 4-way split (inAOnly/same/different/inBOnly) with fuzzyCompare, skipFields, and resolve='mix'",
+      "fixture": "fixtures/49_compare_datasets_fuzzy_and_mix.json"
+    },
+    {
+      "id": "50_html_css_scraping_advanced",
+      "category": "parsing",
+      "description": "HTML extractHtmlContent with :first-child, :nth-child(2), [attr^=prefix], returnArray, and skipSelectors",
+      "fixture": "fixtures/50_html_css_scraping_advanced.json"
+    },
+    {
+      "id": "51_graphql_query_and_mutation",
+      "category": "http-io",
+      "description": "GraphQL node executing query + variables + Bearer credential ([REDACTED] in logs) and routing GraphQL errors via continueErrorOutput",
+      "fixture": "fixtures/51_graphql_query_and_mutation.json"
+    },
+    {
+      "id": "52_wait_resume_webhook_token",
+      "category": "server",
+      "description": "Wait node webhook mode generating deterministic resume token + live WebhookServer /webhook-waiting/:token resume completing downstream flow",
+      "fixture": "fixtures/52_wait_resume_webhook_token.json"
+    },
+    {
+      "id": "53_ssrf_blocklist_private_and_metadata",
+      "category": "security",
+      "description": "SSRF guard blocking 169.254.169.254 cloud metadata, 10.0.0.1, 192.168.1.1, [::1], and 127.0.0.1 across HTTP Request & GraphQL nodes",
+      "fixture": "fixtures/53_ssrf_blocklist_private_and_metadata.json"
+    },
+    {
+      "id": "54_ssrf_redirect_to_metadata_blocked",
+      "category": "security",
+      "description": "SSRF guard with allowlisted 127.0.0.1 blocking 302 redirect bypass to 169.254.169.254 cloud metadata",
+      "fixture": "fixtures/54_ssrf_redirect_to_metadata_blocked.json"
+    },
+    {
+      "id": "55_http_response_byte_cap_guard",
+      "category": "security",
+      "description": "Hard HTTP response byte cap rejecting oversized server response cleanly without unbounded memory allocation",
+      "fixture": "fixtures/55_http_response_byte_cap_guard.json"
+    },
+    {
+      "id": "56_code_node_array_object_helpers",
+      "category": "code-sandbox",
+      "description": "Code node Array.prototype helpers (flatMap, reduce, some, every, find) and Object.entries / Object.fromEntries ETL",
+      "fixture": "fixtures/56_code_node_array_object_helpers.json"
+    },
+    {
+      "id": "57_code_node_prototype_pollution_immune",
+      "category": "security",
+      "description": "Code node sandbox immunity against __proto__, constructor.prototype, JSON.parse, Object.assign, and Object.fromEntries prototype pollution",
+      "fixture": "fixtures/57_code_node_prototype_pollution_immune.json"
+    },
+    {
+      "id": "58_code_node_oom_and_regex_dos_defense",
+      "category": "security",
+      "description": "Code node sandbox defense against giant string doubling OOM, catastrophic regex backtracking, and nested loop DoS",
+      "fixture": "fixtures/58_code_node_oom_and_regex_dos_defense.json"
+    },
+    {
+      "id": "59_credential_key_rotation_and_zero_leak",
+      "category": "security",
+      "description": "AES-256-GCM credential key rotation (old -> new key) + zero-leak guarantee across failed HTTP/Postgres traces and SQLite history",
+      "fixture": "fixtures/59_credential_key_rotation_and_zero_leak.json"
+    },
+    {
+      "id": "60_execution_queue_concurrency_and_retry",
+      "category": "queue",
+      "description": "Bounded worker-pool ExecutionQueue with SQLite status transitions and failed-node retry reusing cached upstream outputs",
+      "fixture": "fixtures/60_execution_queue_concurrency_and_retry.json"
+    },
+    {
+      "id": "61_postgres_crud_returning_and_tx_rollback",
+      "category": "sql",
+      "description": "Postgres CRUD (insert/update/delete/select) with RETURNING * and atomic transaction rollback on CHECK constraint violation",
+      "fixture": "fixtures/61_postgres_crud_returning_and_tx_rollback.json"
     }
   ]
 }

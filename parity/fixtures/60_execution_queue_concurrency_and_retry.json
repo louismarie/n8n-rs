@@ -1,0 +1,61 @@
+{
+  "queue_scenario": {
+    "max_concurrency": 2,
+    "expected_failed_node": "GateStep",
+    "expected_retry_final_output": [[
+      { "id": 99, "prepared": true, "doubled": 1000, "gatePassed": true, "finalized": true }
+    ]]
+  },
+  "workflow": {
+    "id": "wf-queue-retry",
+    "name": "Queue Concurrency & Failed-Node Retry",
+    "active": true,
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "Prepare",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              { "name": "prepared", "value": true, "type": "boolean" },
+              { "name": "doubled", "value": "={{ $json.amount * 2 }}", "type": "number" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "GateStep",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "mode": "raw",
+          "jsonOutput": "={{ $vars.fail_step ? '{transient_failure' : '{\"gatePassed\":true}' }}"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Finalize",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              { "name": "id", "value": "={{ $node[\"Prepare\"].json.id }}", "type": "number" },
+              { "name": "prepared", "value": "={{ $node[\"Prepare\"].json.prepared }}", "type": "boolean" },
+              { "name": "doubled", "value": "={{ $node[\"Prepare\"].json.doubled }}", "type": "number" },
+              { "name": "gatePassed", "value": "={{ $json.gatePassed }}", "type": "boolean" },
+              { "name": "finalized", "value": true, "type": "boolean" }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "Prepare", "type": "main", "index": 0 }]] },
+      "Prepare": { "main": [[{ "node": "GateStep", "type": "main", "index": 0 }]] },
+      "GateStep": { "main": [[{ "node": "Finalize", "type": "main", "index": 0 }]] }
+    }
+  }
+}

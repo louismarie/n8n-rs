@@ -33,12 +33,13 @@ Verified locally via `./scripts/verify-parity.sh` and `./scripts/bench.sh`:
 
 | Metric | Result |
 |---|---|
-| **Recorded Parity Corpus** | **46 / 46 (100.0%)** across branching, expressions (`$env`/`$vars`/`$execution`/`$workflow`/`$binary`/Luxon `$now`/`$today`), transform, merge, ETL (`summarize`, `renameKeys`, `itemLists`), loops, sandboxed JS Code node, sub-workflows, `errorTrigger`/`errorWorkflow`, HTTP retry/backoff, SQL (`postgres`/`sqlite` parameterized queries), binary/gzip/PKZIP compression, Markdown/HTML/XML/CSV parsing, SMTP mock sink, JWT (`HS256`/`HS384`/`HS512`), AES-256-GCM credentials, HMAC-SHA256 webhook auth, and deterministic Cron scheduler — see [PARITY.md](./PARITY.md) |
-| **Unit + Integration + Proptest Suite** | **64 / 64 passed** (~8.21 s), including property-based fuzzing of arbitrary expressions, JS Code scripts, CSV/GZIP/ZIP round-trips, corrupted archives, SQL injection payloads, Markdown/Postgres-URL inputs, 16 MiB zip/gzip decompression-bomb DoS guards, JWT algorithm pinning, and live `n8n-rs serve` CLI HTTP + SQLite integration |
-| **Safety & Guardrails** | `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `n8n_rs-core`, deterministic `BTreeMap`/`BTreeSet` outputs, constant-time HMAC/JWT/auth verification (`hmac::Mac::verify_slice` + `constant_time_eq`), hard 16 MiB decompression cap & 1,024 ZIP entry cap, plus `max_steps` / `max_node_runs` / `max_items` / `max_value_nodes` / `max_code_instructions` / `max_subworkflow_depth` execution guards |
-| **10,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **374.69 ms** (**26,689 items/sec**, 500 top orders verified) |
-| **100,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **3,076.99 ms** (**32,499 items/sec**, 500 top orders verified) |
-| **Full 46-Fixture Parity Suite** (incl. live HTTP mock, retry backoff, live HMAC webhook server, Cron ticks & SQLite) | **10 iterations in 750.17 ms** (**75.02 ms / iteration**) |
+| **Recorded Parity Corpus** | **61 / 61 (100.0%)** across branching, expressions (`$env`/`$vars`/`$execution`/`$workflow`/`$binary`/Luxon `$now`/`$today`), transform, merge, ETL (`summarize`, `renameKeys`, `itemLists`), loops, sandboxed JS Code node (`flatMap`/`reduce`/`some`/`every`/`find`/`Object.entries`/`Object.fromEntries` + prototype-pollution/OOM/regex-DoS defense), sub-workflows (`A -> B -> A` cycle guard), `errorTrigger`/`errorWorkflow`, HTTP retry/backoff, `graphql`, `wait` resume-webhook tokens, real wire-protocol `postgres`/`sqlite` (`select`/`insert`/`upsert`/`update`/`delete`/`executeQuery` with `$1`/named bindings, `RETURNING *`, and transactions), binary/gzip/PKZIP compression, Markdown/HTML/XML/CSV parsing, SMTP mock sink, JWT (`HS256`/`HS384`/`HS512`), SSRF guard + redirect-to-metadata block + HTTP response byte cap, AES-256-GCM key rotation + zero-leak guarantee, HMAC-SHA256 webhook auth, deterministic Cron scheduler, and bounded worker-pool `ExecutionQueue` with failed-node retry — see [PARITY.md](./PARITY.md) |
+| **Live PostgreSQL 16 Docker Oracle** | **PASS** against ephemeral `postgres:16-alpine` (`N8N_RS_LIVE_ORACLE=1` / `--live-oracle`, RAII Drop cleanup with 0 leftover containers): proves parameterized `$1, $2` & `:param` ETL, SQLi immunity, atomic transaction rollback on constraint error, exact `RETURNING *` parity vs embedded SQLite, and credential zero-leak |
+| **Unit + Integration + Proptest Suite** | **74 / 74 passed**, including property-based fuzzing of arbitrary expressions, adversarial JS Code scripts (prototype pollution, giant string OOM, regex bombs), SSRF private/loopback/metadata IP ranges, CSV/GZIP/ZIP round-trips, corrupted archives, SQL injection payloads, Markdown/Postgres-URL inputs, 16 MiB zip/gzip decompression-bomb DoS guards, JWT algorithm pinning, bounded worker-pool queue concurrency/cancel/retry, and live `n8n-rs serve` + `credentials rotate-key` CLI HTTP/SQLite integration |
+| **Safety & Guardrails** | `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `n8n_rs-core`, deterministic `BTreeMap`/`BTreeSet` outputs, configurable SSRF guard (`127.0.0.0/8`, `::1`, RFC1918, `169.254.169.254` metadata, DNS/redirect re-validation) + hard HTTP response byte cap, Code sandbox 1 MiB string / 4 MiB cumulative allocation cap & prototype-pollution immunity, constant-time HMAC/JWT/auth verification (`hmac::Mac::verify_slice` + `constant_time_eq`), hard 16 MiB decompression cap & 1,024 ZIP entry cap, credential secret zero-leak scrubbing, plus `max_steps` / `max_node_runs` / `max_items` / `max_value_nodes` / `max_code_instructions` / `max_subworkflow_depth` / `A -> B -> A` cycle guards |
+| **10,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **254.21 ms** (**39,338 items/sec**, 500 top orders verified) |
+| **100,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **2,713.42 ms** (**36,854 items/sec**, 500 top orders verified) |
+| **Full 61-Fixture Parity Suite** (incl. live HTTP mock, SSRF redirect block, retry backoff, Wait resume-webhook server, Cron ticks, ExecutionQueue & SQLite) | **10 iterations in 949.81 ms** (**94.98 ms / iteration**) |
 
 ## Parity & Stability Verification Harness
 
@@ -46,18 +47,19 @@ Every feature in this repository is gated by a **differential parity harness** (
 
 - **Oracle:** Upstream n8n workflow JSON execution oracle comparing item-by-item output JSON, branching paths, expression resolution (`={{ $json... }}`), sandboxed JS Code outputs, encrypted credential wire delivery + log redaction, and live webhook server responses + SQLite persistence
 - **Modes:**
-  - `cargo run -p n8n_rs-parity -- verify` — runs the Rust engine against all 46 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
-  - `cargo run -p n8n_rs-parity -- verify --live-oracle` — runs both the upstream oracle and the Rust binary side-by-side and diffs outputs/side-effects directly.
+  - `cargo run -p n8n_rs-parity -- verify` — runs the Rust engine against all 61 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
+  - `cargo run -p n8n_rs-parity -- verify --live-oracle` — runs all 61 fixtures plus a live ephemeral PostgreSQL 16 (`postgres:16-alpine`) Docker wire-protocol differential oracle (with automatic RAII container cleanup).
+  - `N8N_RS_LIVE_ORACLE=1 cargo test -p n8n_rs-core --test postgres_live_oracle` — runs the full live PostgreSQL 16 Docker integration test suite (parameterized ETL, SQLi immunity, transaction rollback, `RETURNING *` parity, credential zero-leak).
   - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, unit/integration tests, `proptest` fuzzing, parity harness, release build).
-  - `./scripts/bench.sh` — reproducible latency and throughput benchmark on the 10k-item and 100k-item ETL workflows plus the full 46-fixture parity corpus.
+  - `./scripts/bench.sh` — reproducible latency and throughput benchmark on the 10k-item and 100k-item ETL workflows plus the full 61-fixture parity corpus.
 
 ### Parity Matrix Targets
 
 - [x] n8n workflow JSON schema parsing & validation (`nodes`, `connections`, `settings`, `pinData`, `staticData`, disabled passthrough)
-- [x] **38+ Built-in Core Nodes** (44 node type aliases): `manualTrigger`, `webhook`, `scheduleTrigger` (5-field cron matcher + live scheduler), `executeWorkflowTrigger`, `errorTrigger`, `respondToWebhook`, `code` / `function` / `functionItem` (sandboxed JS `runOnceForAllItems` & `runOnceForEachItem` + hard instruction budget), `executeWorkflow` (sub-workflow invocation + recursion depth guard), `set` / `editFields` (v3 + legacy), `if` (v1/v2), `switch` (v1/v2/v3 + expression + fallback), `filter`, `sort`, `limit`, `removeDuplicates`, `splitOut`, `aggregate`, `summarize` (group-by aggregations), `renameKeys` (dot-path + regex), `itemLists`, `merge` (append/combine/chooseBranch), `compareDatasets` (4-way `inAOnly`/`same`/`different`/`inBOnly`), `splitInBatches`, `httpRequest` (retry/backoff on 429/5xx), `postgres` / `sqlite` (parameterized `$1`/named bindings, CRUD/upsert, URL parser), `convertToFile` (CSV/JSON/NDJSON/Text/Base64), `extractFromFile` / `spreadsheetFile`, `moveBinaryData`, `compression` (GZIP & PKZIP compress/decompress with 16 MiB bomb cap), `markdown` (Markdown <-> HTML), `emailSend` (SMTP mock sink), `jwt` (`HS256`/`HS384`/`HS512` sign/verify/decode + algorithm pinning + exp/nbf checks), `dateTime`, `crypto` (SHA-256/384/512, MD5, HMAC-SHA256, Base64), `html` (CSS selectors + table), `xml` (JSON <-> XML), `wait`, `noOp`, `stopAndError`
+- [x] **39+ Built-in Core Nodes** (45 node type aliases): `manualTrigger`, `webhook`, `scheduleTrigger` (5-field cron matcher + live scheduler), `executeWorkflowTrigger`, `errorTrigger`, `respondToWebhook`, `code` / `function` / `functionItem` (sandboxed JS `runOnceForAllItems` & `runOnceForEachItem`, `flatMap`/`reduce`/`some`/`every`/`find`/`Object.entries`/`Object.fromEntries`, hard instruction & memory caps, prototype-pollution & regex-DoS immunity), `executeWorkflow` (sub-workflow invocation + recursion depth & `A -> B -> A` cycle guards), `set` / `editFields` (v3 + legacy), `if` (v1/v2), `switch` (v1/v2/v3 + expression + fallback), `filter`, `sort`, `limit`, `removeDuplicates`, `splitOut`, `aggregate`, `summarize` (group-by aggregations), `renameKeys` (dot-path + regex), `itemLists`, `merge` (append/combine/chooseBranch), `compareDatasets` (4-way `inAOnly`/`same`/`different`/`inBOnly` + `fuzzyCompare` & `mix`), `splitInBatches`, `httpRequest` (retry/backoff on 429/5xx + SSRF guard & response byte cap), `graphql` (query/mutation/variables + GraphQL error extraction + SSRF guard), `postgres` / `sqlite` (real pure-Rust PostgreSQL wire-protocol client + embedded SQLite fallback, `$1`/named bindings, `select`/`insert`/`upsert`/`update`/`delete`/`executeQuery`, `RETURNING *`, atomic transactions), `convertToFile` (CSV/JSON/NDJSON/Text/Base64), `extractFromFile` / `spreadsheetFile`, `moveBinaryData`, `compression` (GZIP & PKZIP compress/decompress with 16 MiB bomb cap), `markdown` (Markdown <-> HTML), `emailSend` (SMTP mock sink), `jwt` (`HS256`/`HS384`/`HS512` sign/verify/decode + algorithm pinning + exp/nbf checks), `dateTime`, `crypto` (SHA-256/384/512, MD5, HMAC-SHA256, Base64), `html` (CSS selectors incl. `:first-child`/`:nth-child`/`[attr^=]`/`skipSelectors` + table), `xml` (JSON <-> XML), `wait` (deterministic timer + resume-webhook token & `/webhook-waiting/:token`), `noOp`, `stopAndError`
 - [x] Expression evaluator parity (`={{ $json.field }}`, `$node["Name"].json`, `$('Name').item.json`, `$itemIndex`, `$items()`, `$env`, `$vars`, `$execution`, `$workflow`, `$binary`, Luxon-style `$now`/`$today` `.plus()`/`.minus()`/`.toFormat()`/`.toISO()`, `.isEmpty()`, `.parseJson()`, `.toJsonString()`, template interpolation, operators, string/array/Math/Object methods)
-- [x] SQLite execution history persistence (`workflows`, `executions`, `credentials`) + **AES-256-GCM encrypted credentials** (`N8N_ENCRYPTION_KEY`) safely injected into `httpRequest`/SQL/JWT/Webhook auth and redacted (`[REDACTED]`) in logs
-- [x] Live HTTP webhook, Cron scheduler & REST API server (`n8n-rs serve`): auto-registers webhook routes with `basicAuth`/`headerAuth`/`hmacAuth` (GitHub & Stripe-style constant-time HMAC-SHA256), deterministic & background Cron runner, honors `respondToWebhook` status/headers/body, persists executions to SQLite, exposes `/healthz`, `/api/v1/workflows`, `/api/v1/executions`, `/api/v1/schedules`
+- [x] SQLite execution history persistence (`workflows`, `executions`, `credentials`), bounded worker-pool **`ExecutionQueue`** (`queued` -> `running` -> `success` | `error` | `canceled`, retry from failed node), and **AES-256-GCM encrypted credentials** (`N8N_ENCRYPTION_KEY`) with atomic key rotation (`n8n-rs credentials rotate-key`) & zero-leak secret scrubbing across errors, traces, and SQLite rows
+- [x] Live HTTP webhook, Wait resume-webhook (`/webhook-waiting/:token`), Cron scheduler & REST API server (`n8n-rs serve`): auto-registers webhook routes with `basicAuth`/`headerAuth`/`hmacAuth` (GitHub & Stripe-style constant-time HMAC-SHA256), deterministic & background Cron runner, honors `respondToWebhook` status/headers/body, persists executions to SQLite, exposes `/healthz`, `/api/v1/workflows`, `/api/v1/executions`, `/api/v1/schedules`
 - [x] Node error routing (`continueOnFail` / `onError`: `stopWorkflow`, `continueRegularOutput`, `continueErrorOutput`), retry/backoff execution (`retryOnFail`, `maxTries`, `waitBetweenTries`), and dedicated `errorWorkflow` / `errorTrigger` dispatch
 - [ ] Optional Node.js fallback bridge for long-tail third-party community nodes
 
@@ -68,11 +70,11 @@ See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 ```text
 n8n-rs/
 ├── crates/
-│   ├── n8n_rs-core/     # Pure Rust engine, sandboxed JS Code node, 38+ nodes, SQL/Binary/JWT/SMTP/Cron, SQLite + AES-256-GCM storage, live HTTP/HMAC webhook server, unit & proptest suites
-│   ├── n8n_rs-cli/      # Drop-in CLI binary (`n8n-rs execute|validate|serve|credentials`) + live serve integration tests
-│   └── n8n_rs-parity/   # Differential oracle runner, normalizers, PARITY.md generator, 10k/100k ETL benchmarks
+│   ├── n8n_rs-core/     # Pure Rust engine, real PostgreSQL wire client, sandboxed JS Code node, 39+ nodes, SSRF guard, bounded ExecutionQueue, SQLite + AES-256-GCM storage, live HTTP/HMAC/Wait-resume webhook server, unit, live PG16 oracle & proptest suites
+│   ├── n8n_rs-cli/      # Drop-in CLI binary (`n8n-rs execute|validate|serve|credentials`) incl. `credentials rotate-key` + live serve integration tests
+│   └── n8n_rs-parity/   # Differential oracle runner (incl. live PG16 Docker oracle), normalizers, PARITY.md generator, 10k/100k ETL benchmarks
 ├── parity/
-│   ├── manifest.json          # Fixture registry, categories, tolerances (46 cases)
+│   ├── manifest.json          # Fixture registry, categories, tolerances (61 cases)
 │   └── fixtures/              # Real inputs & golden oracle outputs
 ├── scripts/
 │   ├── verify-parity.sh       # Complete verification gate (used by CI & agents)
@@ -95,11 +97,13 @@ cargo test --workspace
 ./target/release/n8n-rs validate --file workflow.json
 ./target/release/n8n-rs execute --file workflow.json --input items.json --json
 
-# Store an AES-256-GCM encrypted credential in SQLite
+# Store and rotate AES-256-GCM encrypted credentials in SQLite
 export N8N_ENCRYPTION_KEY="replace-with-strong-secret"
 ./target/release/n8n-rs credentials set \
   --db n8n-rs.db --id cred-1 --name "API Bearer" \
   --type httpBearerAuth --data '{"token":"my-api-token"}'
+./target/release/n8n-rs credentials rotate-key \
+  --db n8n-rs.db --old-key "$N8N_ENCRYPTION_KEY" --new-key "new-strong-master-secret"
 
 # Boot the live webhook & REST API server
 ./target/release/n8n-rs serve --workflows ./workflows --db n8n-rs.db --port 5678

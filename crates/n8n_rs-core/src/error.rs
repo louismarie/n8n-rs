@@ -17,6 +17,12 @@ pub enum EngineError {
     #[error("http request error: {0}")]
     Http(String),
 
+    #[error("SSRF blocked request to '{url}': {reason}")]
+    SsrfBlocked { url: String, reason: String },
+
+    #[error("http response exceeded maximum allowed size ({max_bytes} bytes)")]
+    HttpResponseLimitExceeded { max_bytes: usize },
+
     #[error("cycle detected at node '{0}'")]
     CycleDetected(String),
 
@@ -45,8 +51,14 @@ pub enum EngineError {
         max_instructions: usize,
     },
 
+    #[error("code sandbox memory limit ({max_bytes} bytes) exceeded at node '{node}'")]
+    CodeSandboxMemoryExceeded { node: String, max_bytes: usize },
+
     #[error("sub-workflow recursion depth limit ({max_depth}) exceeded at node '{node}'")]
     SubworkflowDepthExceeded { node: String, max_depth: usize },
+
+    #[error("sub-workflow cycle detected at node '{node}': {cycle}")]
+    SubworkflowCycleDetected { node: String, cycle: String },
 
     #[error("storage error: {0}")]
     Storage(String),

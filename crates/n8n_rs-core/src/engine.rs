@@ -1,11 +1,11 @@
 use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
 use crate::error::EngineError;
 use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta};
-use crate::http_client::RecordedHttpRequest;
+use crate::http_client::{HttpSecurityPolicy, RecordedHttpRequest};
 use crate::nodes::execute_builtin_node_with_runtime;
-use crate::nodes_ext::WebhookResponseSpec;
+use crate::nodes_ext::{WaitResumeToken, WebhookResponseSpec};
 use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
-use crate::storage::CredentialRecord;
+use crate::storage::{redact_credential_secrets, CredentialRecord};
 use crate::workflow::{parse_workflow, unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ pub struct ExecutionOptions {
     pub max_code_instructions: usize,
     pub max_subworkflow_depth: usize,
     pub current_subworkflow_depth: usize,
+    pub subworkflow_call_stack: Vec<String>,
+    pub strict_subworkflow_cycle_guard: bool,
     pub sub_workflows: BTreeMap<String, Workflow>,
     pub error_workflows: BTreeMap<String, Workflow>,
     pub credentials: BTreeMap<String, CredentialRecord>,
@@ -34,6 +36,10 @@ pub struct ExecutionOptions {
     pub execution_mode: String,
     pub now_override: Option<DateTime<Utc>>,
     pub sql_db_path: Option<String>,
+    pub live_postgres: bool,
+    pub http_security_policy: HttpSecurityPolicy,
+    pub resume_webhook_token: Option<String>,
+    pub resume_webhook_payload: Option<Value>,
 }
 
 impl Default for ExecutionOptions {
@@ -46,6 +52,8 @@ impl Default for ExecutionOptions {
             max_code_instructions: DEFAULT_CODE_MAX_INSTRUCTIONS,
             max_subworkflow_depth: 10,
             current_subworkflow_depth: 0,
+            subworkflow_call_stack: Vec::new(),
+            strict_subworkflow_cycle_guard: false,
             sub_workflows: BTreeMap::new(),
             error_workflows: BTreeMap::new(),
             credentials: BTreeMap::new(),
@@ -55,6 +63,10 @@ impl Default for ExecutionOptions {
             execution_mode: "manual".to_string(),
             now_override: None,
             sql_db_path: None,
+            live_postgres: false,
+            http_security_policy: HttpSecurityPolicy::default(),
+            resume_webhook_token: None,
+            resume_webhook_payload: None,
         }
     }
 }
@@ -178,7 +190,45 @@ fn is_guard_error(err: &EngineError) -> bool {
             | EngineError::MaxPayloadExceeded { .. }
             | EngineError::CycleDetected(_)
             | EngineError::SubworkflowDepthExceeded { .. }
+            | EngineError::SubworkflowCycleDetected { .. }
     )
+}
+
+fn sanitize_engine_error(
+    err: EngineError,
+    credentials: &BTreeMap<String, CredentialRecord>,
+) -> EngineError {
+    if credentials.is_empty() {
+        return err;
+    }
+    match err {
+        EngineError::NodeExecutionFailed { node, message } => EngineError::NodeExecutionFailed {
+            node,
+            message: redact_credential_secrets(&message, credentials),
+        },
+        EngineError::Http(msg) => EngineError::Http(redact_credential_secrets(&msg, credentials)),
+        EngineError::SsrfBlocked { url, reason } => EngineError::SsrfBlocked {
+            url: redact_credential_secrets(&url, credentials),
+            reason: redact_credential_secrets(&reason, credentials),
+        },
+        EngineError::Expression(msg) => {
+            EngineError::Expression(redact_credential_secrets(&msg, credentials))
+        }
+        EngineError::Storage(msg) => {
+            EngineError::Storage(redact_credential_secrets(&msg, credentials))
+        }
+        other => other,
+    }
+}
+
+/// Captured snapshot when a workflow stops on a fatal node error, enabling retry from `failed_node`.
+#[derive(Debug)]
+pub struct FailedExecutionSnapshot {
+    pub error: EngineError,
+    pub failed_node: Option<String>,
+    pub partial_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+    pub trace: Vec<NodeExecutionTrace>,
+    pub errors: Vec<ExecutionErrorRecord>,
 }
 
 /// Per-node execution trace entry.
@@ -216,6 +266,8 @@ pub struct ExecutionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_response: Option<WebhookResponseSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_resume: Option<WaitResumeToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_workflow_result: Option<Box<ExecutionResult>>,
     pub total_duration_us: u64,
 }
@@ -242,26 +294,110 @@ pub fn execute_workflow_with_options(
     input_items: Vec<Value>,
     options: &ExecutionOptions,
 ) -> Result<ExecutionResult, EngineError> {
+    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new())
+        .map_err(|snap| snap.error)
+}
+
+/// Execute an n8n [`Workflow`] and return partial upstream outputs + failing node on fatal error
+/// so a production queue can persist and later retry strictly from `failed_node`.
+pub fn execute_workflow_capturing_failure(
+    wf: &Workflow,
+    input_items: Vec<Value>,
+    options: &ExecutionOptions,
+) -> Result<ExecutionResult, Box<FailedExecutionSnapshot>> {
+    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new())
+}
+
+/// Resume or retry a workflow starting directly at `start_node_name`, reusing `prior_node_outputs`
+/// from already-completed upstream nodes without re-executing them.
+pub fn execute_workflow_from_node(
+    wf: &Workflow,
+    start_node_name: &str,
+    prior_node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+    fallback_items: Vec<Value>,
+    options: &ExecutionOptions,
+) -> Result<ExecutionResult, EngineError> {
+    execute_workflow_internal(
+        wf,
+        fallback_items,
+        options,
+        Some(start_node_name),
+        prior_node_outputs,
+    )
+    .map_err(|snap| snap.error)
+}
+
+/// Resume/retry variant that also captures partial snapshot if the retry itself fails.
+pub fn execute_workflow_from_node_capturing_failure(
+    wf: &Workflow,
+    start_node_name: &str,
+    prior_node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+    fallback_items: Vec<Value>,
+    options: &ExecutionOptions,
+) -> Result<ExecutionResult, Box<FailedExecutionSnapshot>> {
+    execute_workflow_internal(
+        wf,
+        fallback_items,
+        options,
+        Some(start_node_name),
+        prior_node_outputs,
+    )
+}
+
+fn execute_workflow_internal(
+    wf: &Workflow,
+    input_items: Vec<Value>,
+    options: &ExecutionOptions,
+    resume_from_node: Option<&str>,
+    prior_node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<ExecutionResult, Box<FailedExecutionSnapshot>> {
     let total_t0 = Instant::now();
+    let fail = |err: EngineError,
+                failed_node: Option<String>,
+                node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+                trace: Vec<NodeExecutionTrace>,
+                errors: Vec<ExecutionErrorRecord>|
+     -> Box<FailedExecutionSnapshot> {
+        Box::new(FailedExecutionSnapshot {
+            error: sanitize_engine_error(err, &options.credentials),
+            failed_node,
+            partial_outputs: node_outputs,
+            trace,
+            errors,
+        })
+    };
 
     if wf.nodes.is_empty() {
-        return Err(EngineError::InvalidWorkflow("workflow has no nodes".into()));
+        return Err(fail(
+            EngineError::InvalidWorkflow("workflow has no nodes".into()),
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     let nodes_by_name: BTreeMap<&str, &WorkflowNode> =
         wf.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
 
     let triggers: Vec<&WorkflowNode> = wf.nodes.iter().filter(|n| n.is_trigger()).collect();
-    if triggers.is_empty() {
-        return Err(EngineError::InvalidWorkflow("no trigger node".into()));
+    if triggers.is_empty() && resume_from_node.is_none() {
+        return Err(fail(
+            EngineError::InvalidWorkflow("no trigger node".into()),
+            None,
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
-    let mut node_outputs: BTreeMap<String, Vec<Vec<Value>>> = BTreeMap::new();
+    let mut node_outputs: BTreeMap<String, Vec<Vec<Value>>> = prior_node_outputs;
     let mut trace: Vec<NodeExecutionTrace> = Vec::new();
     let mut errors: Vec<ExecutionErrorRecord> = Vec::new();
     let mut http_requests: Vec<RecordedHttpRequest> = Vec::new();
     let mut sent_emails: Vec<RecordedEmail> = Vec::new();
     let mut webhook_response: Option<WebhookResponseSpec> = None;
+    let mut pending_resume: Option<WaitResumeToken> = None;
 
     let runtime_meta = ExprRuntimeMeta {
         execution_id: options
@@ -286,21 +422,113 @@ pub fn execute_workflow_with_options(
     let mut run_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut budget = ExecutionBudget::new(options);
 
-    // Seed all trigger nodes in deterministic order
-    let initial_value_nodes = count_slice_value_nodes(&input_items, budget.remaining_value_nodes())
-        .ok_or_else(|| EngineError::MaxPayloadExceeded {
-            max_value_nodes: options.max_value_nodes,
-            node: triggers.first().map(|t| t.name.clone()).unwrap_or_default(),
-        })?;
-    for trigger in triggers {
-        budget.reserve_enqueue(input_items.len(), initial_value_nodes, &trigger.name)?;
-        let slots = pending_inputs.entry(trigger.name.clone()).or_default();
-        slots
-            .entry(0)
-            .or_default()
-            .extend(input_items.iter().cloned());
-        if queued_set.insert(trigger.name.clone()) {
-            ready_queue.push_back(trigger.name.clone());
+    if let Some(start_name) = resume_from_node {
+        if !nodes_by_name.contains_key(start_name) {
+            return Err(fail(
+                EngineError::InvalidWorkflow(format!(
+                    "resume/retry node '{start_name}' not found in workflow"
+                )),
+                Some(start_name.to_string()),
+                node_outputs,
+                trace,
+                errors,
+            ));
+        }
+        // Reconstruct inputs for `start_name` from upstream `prior_node_outputs`, or fallback to `input_items`
+        let mut reconstructed: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+        for (src_name, conns) in &wf.connections {
+            let Some(src_branches) = node_outputs.get(src_name) else {
+                continue;
+            };
+            for (branch_idx, targets_opt) in conns.main.iter().enumerate() {
+                let Some(targets) = targets_opt else {
+                    continue;
+                };
+                let branch_items = src_branches
+                    .get(branch_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                for t in targets {
+                    if t.node == start_name {
+                        reconstructed
+                            .entry(t.index)
+                            .or_default()
+                            .extend(branch_items.iter().cloned());
+                    }
+                }
+            }
+        }
+        if reconstructed.is_empty() && !input_items.is_empty() {
+            reconstructed.insert(0, input_items.clone());
+        }
+        let total_seed_items: usize = reconstructed.values().map(Vec::len).sum();
+        let all_seed_slice: Vec<Value> = reconstructed.values().flatten().cloned().collect();
+        let seed_value_nodes =
+            match count_slice_value_nodes(&all_seed_slice, budget.remaining_value_nodes()) {
+                Some(n) => n,
+                None => {
+                    return Err(fail(
+                        EngineError::MaxPayloadExceeded {
+                            max_value_nodes: options.max_value_nodes,
+                            node: start_name.to_string(),
+                        },
+                        Some(start_name.to_string()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
+            };
+        if let Err(e) = budget.reserve_enqueue(total_seed_items, seed_value_nodes, start_name) {
+            return Err(fail(
+                e,
+                Some(start_name.to_string()),
+                node_outputs,
+                trace,
+                errors,
+            ));
+        }
+        pending_inputs.insert(start_name.to_string(), reconstructed);
+        queued_set.insert(start_name.to_string());
+        ready_queue.push_back(start_name.to_string());
+    } else {
+        // Seed all trigger nodes in deterministic order
+        let initial_value_nodes =
+            match count_slice_value_nodes(&input_items, budget.remaining_value_nodes()) {
+                Some(n) => n,
+                None => {
+                    return Err(fail(
+                        EngineError::MaxPayloadExceeded {
+                            max_value_nodes: options.max_value_nodes,
+                            node: triggers.first().map(|t| t.name.clone()).unwrap_or_default(),
+                        },
+                        triggers.first().map(|t| t.name.clone()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
+            };
+        for trigger in triggers {
+            if let Err(e) =
+                budget.reserve_enqueue(input_items.len(), initial_value_nodes, &trigger.name)
+            {
+                return Err(fail(
+                    e,
+                    Some(trigger.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
+            let slots = pending_inputs.entry(trigger.name.clone()).or_default();
+            slots
+                .entry(0)
+                .or_default()
+                .extend(input_items.iter().cloned());
+            if queued_set.insert(trigger.name.clone()) {
+                ready_queue.push_back(trigger.name.clone());
+            }
         }
     }
 
@@ -330,10 +558,16 @@ pub fn execute_workflow_with_options(
 
         total_steps += 1;
         if total_steps > options.max_steps {
-            return Err(EngineError::MaxStepsExceeded {
-                max_steps: options.max_steps,
-                last_node: next_name,
-            });
+            return Err(fail(
+                EngineError::MaxStepsExceeded {
+                    max_steps: options.max_steps,
+                    last_node: next_name.clone(),
+                },
+                Some(next_name),
+                node_outputs,
+                trace,
+                errors,
+            ));
         }
 
         let Some(node) = nodes_by_name.get(next_name.as_str()).copied() else {
@@ -347,7 +581,13 @@ pub fn execute_workflow_with_options(
             idx
         };
         if run_index >= options.max_node_runs {
-            return Err(EngineError::CycleDetected(node.name.clone()));
+            return Err(fail(
+                EngineError::CycleDetected(node.name.clone()),
+                Some(node.name.clone()),
+                node_outputs,
+                trace,
+                errors,
+            ));
         }
 
         let inputs = pending_inputs.remove(&node.name).unwrap_or_default();
@@ -355,12 +595,28 @@ pub fn execute_workflow_with_options(
             .values()
             .fold(0usize, |acc, v| acc.saturating_add(v.len()));
         budget.release_pending(input_count);
-        budget.check_item_limit(input_count, &node.name)?;
+        if let Err(e) = budget.check_item_limit(input_count, &node.name) {
+            return Err(fail(
+                e,
+                Some(node.name.clone()),
+                node_outputs,
+                trace,
+                errors,
+            ));
+        }
         let node_t0 = Instant::now();
 
         // 1. Check pinData override
         if let Some(pinned_raw) = wf.pin_data.get(&node.name) {
-            budget.check_item_limit(pinned_raw.len(), &node.name)?;
+            if let Err(e) = budget.check_item_limit(pinned_raw.len(), &node.name) {
+                return Err(fail(
+                    e,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
             let pinned_items: Vec<Value> = pinned_raw.iter().map(unwrap_n8n_item).collect();
             let produced = vec![pinned_items];
             let duration_us = node_t0.elapsed().as_micros() as u64;
@@ -377,7 +633,7 @@ pub fn execute_workflow_with_options(
                 error: None,
             });
             node_outputs.insert(node.name.clone(), produced.clone());
-            enqueue_downstream(
+            if let Err(e) = enqueue_downstream(
                 wf,
                 &nodes_by_name,
                 &node.name,
@@ -387,7 +643,15 @@ pub fn execute_workflow_with_options(
                 &mut queued_set,
                 &mut deferred_merges,
                 &mut budget,
-            )?;
+            ) {
+                return Err(fail(
+                    e,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
             continue;
         }
 
@@ -409,7 +673,7 @@ pub fn execute_workflow_with_options(
                 error: None,
             });
             node_outputs.insert(node.name.clone(), produced.clone());
-            enqueue_downstream(
+            if let Err(e) = enqueue_downstream(
                 wf,
                 &nodes_by_name,
                 &node.name,
@@ -419,7 +683,15 @@ pub fn execute_workflow_with_options(
                 &mut queued_set,
                 &mut deferred_merges,
                 &mut budget,
-            )?;
+            ) {
+                return Err(fail(
+                    e,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
             continue;
         }
 
@@ -427,7 +699,7 @@ pub fn execute_workflow_with_options(
         if node.node_type == "n8n-nodes-base.splitInBatches" {
             let primary = inputs.get(&0).cloned().unwrap_or_default();
             let has_loop = has_loop_back_from_branch(wf, &node.name, 1);
-            let produced = exec_split_in_batches_step(
+            let produced = match exec_split_in_batches_step(
                 node,
                 primary,
                 has_loop,
@@ -435,11 +707,30 @@ pub fn execute_workflow_with_options(
                 Some(&runtime_meta),
                 batch_states.entry(node.name.clone()).or_default(),
                 options.max_items,
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(fail(
+                        e,
+                        Some(node.name.clone()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
+            };
             let produced_items: usize = produced
                 .iter()
                 .fold(0usize, |acc, v| acc.saturating_add(v.len()));
-            budget.check_item_limit(produced_items, &node.name)?;
+            if let Err(e) = budget.check_item_limit(produced_items, &node.name) {
+                return Err(fail(
+                    e,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
             let duration_us = node_t0.elapsed().as_micros() as u64;
             let output_counts = produced.iter().map(Vec::len).collect();
             trace.push(NodeExecutionTrace {
@@ -454,7 +745,7 @@ pub fn execute_workflow_with_options(
                 error: None,
             });
             node_outputs.insert(node.name.clone(), produced.clone());
-            enqueue_downstream(
+            if let Err(e) = enqueue_downstream(
                 wf,
                 &nodes_by_name,
                 &node.name,
@@ -464,19 +755,41 @@ pub fn execute_workflow_with_options(
                 &mut queued_set,
                 &mut deferred_merges,
                 &mut budget,
-            )?;
+            ) {
+                return Err(fail(
+                    e,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
+            }
             continue;
         }
 
-        // 4. Execute sub-workflow node (`n8n-nodes-base.executeWorkflow`) with cycle depth guard
+        // 4. Execute sub-workflow node (`n8n-nodes-base.executeWorkflow`) with cycle & depth guards
         if node.node_type == "n8n-nodes-base.executeWorkflow" {
             let primary = inputs.get(&0).cloned().unwrap_or_default();
-            let sub_res =
-                exec_subworkflow_node(node, &primary, &node_outputs, Some(&runtime_meta), options);
+            let sub_res = exec_subworkflow_node(
+                wf,
+                node,
+                &primary,
+                &node_outputs,
+                Some(&runtime_meta),
+                options,
+            );
             let duration_us = node_t0.elapsed().as_micros() as u64;
             match sub_res {
                 Ok((produced_items, sub_http, sub_emails, sub_errs)) => {
-                    budget.check_item_limit(produced_items.len(), &node.name)?;
+                    if let Err(e) = budget.check_item_limit(produced_items.len(), &node.name) {
+                        return Err(fail(
+                            e,
+                            Some(node.name.clone()),
+                            node_outputs,
+                            trace,
+                            errors,
+                        ));
+                    }
                     http_requests.extend(sub_http);
                     sent_emails.extend(sub_emails);
                     errors.extend(sub_errs);
@@ -494,7 +807,7 @@ pub fn execute_workflow_with_options(
                         error: None,
                     });
                     node_outputs.insert(node.name.clone(), produced.clone());
-                    enqueue_downstream(
+                    if let Err(e) = enqueue_downstream(
                         wf,
                         &nodes_by_name,
                         &node.name,
@@ -504,14 +817,38 @@ pub fn execute_workflow_with_options(
                         &mut queued_set,
                         &mut deferred_merges,
                         &mut budget,
-                    )?;
+                    ) {
+                        return Err(fail(
+                            e,
+                            Some(node.name.clone()),
+                            node_outputs,
+                            trace,
+                            errors,
+                        ));
+                    }
                     continue;
                 }
-                Err(err) if is_guard_error(&err) => return Err(err),
+                Err(err) if is_guard_error(&err) => {
+                    return Err(fail(
+                        err,
+                        Some(node.name.clone()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
                 Err(err) => {
-                    let msg = err.to_string();
+                    let msg = redact_credential_secrets(&err.to_string(), &options.credentials);
                     match node.effective_on_error() {
-                        OnErrorMode::StopWorkflow => return Err(err),
+                        OnErrorMode::StopWorkflow => {
+                            return Err(fail(
+                                err,
+                                Some(node.name.clone()),
+                                node_outputs,
+                                trace,
+                                errors,
+                            ));
+                        }
                         OnErrorMode::ContinueRegularOutput => {
                             let mut m = Map::new();
                             m.insert("error".to_string(), Value::String(msg.clone()));
@@ -534,7 +871,7 @@ pub fn execute_workflow_with_options(
                                 error: Some(msg),
                             });
                             node_outputs.insert(node.name.clone(), produced.clone());
-                            enqueue_downstream(
+                            if let Err(e) = enqueue_downstream(
                                 wf,
                                 &nodes_by_name,
                                 &node.name,
@@ -544,7 +881,15 @@ pub fn execute_workflow_with_options(
                                 &mut queued_set,
                                 &mut deferred_merges,
                                 &mut budget,
-                            )?;
+                            ) {
+                                return Err(fail(
+                                    e,
+                                    Some(node.name.clone()),
+                                    node_outputs,
+                                    trace,
+                                    errors,
+                                ));
+                            }
                             continue;
                         }
                         OnErrorMode::ContinueErrorOutput => {
@@ -569,7 +914,7 @@ pub fn execute_workflow_with_options(
                                 error: Some(msg),
                             });
                             node_outputs.insert(node.name.clone(), produced.clone());
-                            enqueue_downstream(
+                            if let Err(e) = enqueue_downstream(
                                 wf,
                                 &nodes_by_name,
                                 &node.name,
@@ -579,7 +924,15 @@ pub fn execute_workflow_with_options(
                                 &mut queued_set,
                                 &mut deferred_merges,
                                 &mut budget,
-                            )?;
+                            ) {
+                                return Err(fail(
+                                    e,
+                                    Some(node.name.clone()),
+                                    node_outputs,
+                                    trace,
+                                    errors,
+                                ));
+                            }
                             continue;
                         }
                     }
@@ -633,14 +986,26 @@ pub fn execute_workflow_with_options(
                     .outputs
                     .iter()
                     .fold(0usize, |acc, v| acc.saturating_add(v.len()));
-                budget.check_item_limit(produced_items, &node.name)?;
+                if let Err(e) = budget.check_item_limit(produced_items, &node.name) {
+                    return Err(fail(
+                        e,
+                        Some(node.name.clone()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
 
-                let first_err = outcome.errors.first().map(|(_, msg)| msg.clone());
+                let first_err = outcome
+                    .errors
+                    .first()
+                    .map(|(_, msg)| redact_credential_secrets(msg, &options.credentials));
                 for (item_idx, msg) in outcome.errors {
+                    let safe_msg = redact_credential_secrets(&msg, &options.credentials);
                     errors.push(ExecutionErrorRecord {
                         node_name: node.name.clone(),
                         item_index: item_idx,
-                        message: msg,
+                        message: safe_msg,
                         continued: true,
                     });
                 }
@@ -663,7 +1028,14 @@ pub fn execute_workflow_with_options(
                     error: first_err,
                 });
                 node_outputs.insert(node.name.clone(), outcome.outputs.clone());
-                enqueue_downstream(
+
+                // If a Wait node paused in webhook mode, halt downstream propagation cleanly
+                if let Some(resume_tok) = outcome.pending_resume {
+                    pending_resume = Some(resume_tok);
+                    break;
+                }
+
+                if let Err(e) = enqueue_downstream(
                     wf,
                     &nodes_by_name,
                     &node.name,
@@ -673,22 +1045,48 @@ pub fn execute_workflow_with_options(
                     &mut queued_set,
                     &mut deferred_merges,
                     &mut budget,
-                )?;
+                ) {
+                    return Err(fail(
+                        e,
+                        Some(node.name.clone()),
+                        node_outputs,
+                        trace,
+                        errors,
+                    ));
+                }
             }
             Err(err) if is_guard_error(&err) => {
-                return Err(err);
+                return Err(fail(
+                    err,
+                    Some(node.name.clone()),
+                    node_outputs,
+                    trace,
+                    errors,
+                ));
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = redact_credential_secrets(&err.to_string(), &options.credentials);
                 match node.effective_on_error() {
                     OnErrorMode::StopWorkflow => {
-                        if let Some(err_wf_res) = maybe_dispatch_error_workflow(
+                        let err_wf_opt = match maybe_dispatch_error_workflow(
                             wf,
                             &node.name,
                             &msg,
                             &runtime_meta,
                             options,
-                        )? {
+                        ) {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                return Err(fail(
+                                    e,
+                                    Some(node.name.clone()),
+                                    node_outputs,
+                                    trace,
+                                    errors,
+                                ));
+                            }
+                        };
+                        if let Some(err_wf_res) = err_wf_opt {
                             errors.push(ExecutionErrorRecord {
                                 node_name: node.name.clone(),
                                 item_index: None,
@@ -714,11 +1112,35 @@ pub fn execute_workflow_with_options(
                                 http_requests,
                                 sent_emails,
                                 webhook_response,
+                                pending_resume: None,
                                 error_workflow_result: Some(Box::new(err_wf_res)),
                                 total_duration_us: total_t0.elapsed().as_micros() as u64,
                             });
                         }
-                        return Err(err);
+                        errors.push(ExecutionErrorRecord {
+                            node_name: node.name.clone(),
+                            item_index: None,
+                            message: msg.clone(),
+                            continued: false,
+                        });
+                        trace.push(NodeExecutionTrace {
+                            node_name: node.name.clone(),
+                            node_type: node.node_type.clone(),
+                            run_index,
+                            duration_us,
+                            input_count,
+                            output_counts: vec![0],
+                            disabled: false,
+                            pinned: false,
+                            error: Some(msg),
+                        });
+                        return Err(fail(
+                            err,
+                            Some(node.name.clone()),
+                            node_outputs,
+                            trace,
+                            errors,
+                        ));
                     }
                     OnErrorMode::ContinueRegularOutput => {
                         let mut m = Map::new();
@@ -742,7 +1164,7 @@ pub fn execute_workflow_with_options(
                             error: Some(msg),
                         });
                         node_outputs.insert(node.name.clone(), produced.clone());
-                        enqueue_downstream(
+                        if let Err(e) = enqueue_downstream(
                             wf,
                             &nodes_by_name,
                             &node.name,
@@ -752,7 +1174,15 @@ pub fn execute_workflow_with_options(
                             &mut queued_set,
                             &mut deferred_merges,
                             &mut budget,
-                        )?;
+                        ) {
+                            return Err(fail(
+                                e,
+                                Some(node.name.clone()),
+                                node_outputs,
+                                trace,
+                                errors,
+                            ));
+                        }
                     }
                     OnErrorMode::ContinueErrorOutput => {
                         let mut m = Map::new();
@@ -776,7 +1206,7 @@ pub fn execute_workflow_with_options(
                             error: Some(msg),
                         });
                         node_outputs.insert(node.name.clone(), produced.clone());
-                        enqueue_downstream(
+                        if let Err(e) = enqueue_downstream(
                             wf,
                             &nodes_by_name,
                             &node.name,
@@ -786,7 +1216,15 @@ pub fn execute_workflow_with_options(
                             &mut queued_set,
                             &mut deferred_merges,
                             &mut budget,
-                        )?;
+                        ) {
+                            return Err(fail(
+                                e,
+                                Some(node.name.clone()),
+                                node_outputs,
+                                trace,
+                                errors,
+                            ));
+                        }
                     }
                 }
             }
@@ -800,6 +1238,7 @@ pub fn execute_workflow_with_options(
         http_requests,
         sent_emails,
         webhook_response,
+        pending_resume,
         error_workflow_result: None,
         total_duration_us: total_t0.elapsed().as_micros() as u64,
     })
@@ -870,6 +1309,7 @@ type SubworkflowOutcome = (
 );
 
 fn exec_subworkflow_node(
+    parent_wf: &Workflow,
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
@@ -893,35 +1333,90 @@ fn exec_subworkflow_node(
         meta,
     );
 
-    let sub_wf: Workflow = if let Some(inline) = params.get("workflowJson") {
-        match inline {
+    // Build active call stack first so cycle detection triggers even when the root workflow
+    // is not duplicated inside `options.sub_workflows`.
+    let mut next_stack = options.subworkflow_call_stack.clone();
+    if next_stack.is_empty() {
+        let parent_key = parent_wf
+            .id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| parent_wf.name.clone());
+        if !parent_key.is_empty() {
+            next_stack.push(parent_key);
+        }
+    }
+
+    let check_cycle = |tk: &str, stack: &[String]| -> Result<(), EngineError> {
+        if let Some(first_pos) = stack.iter().position(|entry| entry == tk) {
+            let is_direct_self = stack.last().is_some_and(|last| last == tk);
+            if options.strict_subworkflow_cycle_guard || !is_direct_self {
+                let mut cycle_chain: Vec<&str> = stack
+                    .get(first_pos..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                cycle_chain.push(tk);
+                return Err(EngineError::SubworkflowCycleDetected {
+                    node: node.name.clone(),
+                    cycle: cycle_chain.join(" -> "),
+                });
+            }
+        }
+        Ok(())
+    };
+
+    let (sub_wf, target_key): (Workflow, Option<String>) = if let Some(inline) =
+        params.get("workflowJson")
+    {
+        let w: Workflow = match inline {
             Value::String(s) => parse_workflow(s)?,
             other => serde_json::from_value(other.clone())?,
+        };
+        let key =
+            w.id.clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!w.name.is_empty()).then(|| w.name.clone()));
+        if let Some(ref tk) = key {
+            check_cycle(tk, &next_stack)?;
         }
+        (w, key)
     } else if let Some(path_val) = params.get("workflowPath") {
         let path_str = value_to_string(&evaluate_value(path_val, &ctx)?);
+        check_cycle(&path_str, &next_stack)?;
         let raw =
             std::fs::read_to_string(&path_str).map_err(|e| EngineError::NodeExecutionFailed {
                 node: node.name.clone(),
                 message: format!("failed reading sub-workflow file '{path_str}': {e}"),
             })?;
-        parse_workflow(&raw)?
+        let w = parse_workflow(&raw)?;
+        (w, Some(path_str))
     } else {
         let raw_id = params
             .get("workflowId")
             .and_then(|v| v.get("value").or(Some(v)))
             .unwrap_or(&Value::Null);
         let wf_id = value_to_string(&evaluate_value(raw_id, &ctx)?);
-        options.sub_workflows.get(&wf_id).cloned().ok_or_else(|| {
+        check_cycle(&wf_id, &next_stack)?;
+        let w = options.sub_workflows.get(&wf_id).cloned().ok_or_else(|| {
             EngineError::NodeExecutionFailed {
                 node: node.name.clone(),
                 message: format!("sub-workflow '{wf_id}' not found in registry"),
             }
-        })?
+        })?;
+        (w, Some(wf_id))
     };
+
+    if let Some(tk) = target_key {
+        next_stack.push(tk);
+    }
 
     let mut child_opts = options.clone();
     child_opts.current_subworkflow_depth = options.current_subworkflow_depth.saturating_add(1);
+    child_opts.subworkflow_call_stack = next_stack;
+    child_opts.resume_webhook_token = None;
+    child_opts.resume_webhook_payload = None;
 
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("once");
     let mut all_out = Vec::new();

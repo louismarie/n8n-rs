@@ -128,7 +128,8 @@ pub fn parse_postgres_url(url: &str) -> Result<PostgresConnectionConfig, EngineE
         .or_else(|| trimmed.strip_prefix("postgresql://"))
         .ok_or_else(|| {
             EngineError::InvalidWorkflow(format!(
-                "invalid postgres connection string (must start with postgres:// or postgresql://): '{trimmed}'"
+                "invalid postgres connection string (must start with postgres:// or postgresql://): '{}'",
+                crate::postgres_wire::redact_postgres_url(trimmed)
             ))
         })?;
 
@@ -172,14 +173,18 @@ pub fn parse_postgres_url(url: &str) -> Result<PostgresConnectionConfig, EngineE
     let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
             return Err(EngineError::InvalidWorkflow(format!(
-                "invalid IPv6 host in postgres URL '{trimmed}'"
+                "invalid IPv6 host in postgres URL '{}'",
+                crate::postgres_wire::redact_postgres_url(trimmed)
             )));
         };
         let h = after_open.get(..close_idx).unwrap_or("");
         let rem = after_open.get(close_idx + 1..).unwrap_or("");
         let p = if let Some(ps) = rem.strip_prefix(':') {
             ps.parse::<u16>().map_err(|_| {
-                EngineError::InvalidWorkflow(format!("invalid port in postgres URL '{trimmed}'"))
+                EngineError::InvalidWorkflow(format!(
+                    "invalid port in postgres URL '{}'",
+                    crate::postgres_wire::redact_postgres_url(trimmed)
+                ))
             })?
         } else {
             5432
@@ -187,7 +192,10 @@ pub fn parse_postgres_url(url: &str) -> Result<PostgresConnectionConfig, EngineE
         (h.to_string(), p)
     } else if let Some((h, ps)) = hostport.rsplit_once(':') {
         let p = ps.parse::<u16>().map_err(|_| {
-            EngineError::InvalidWorkflow(format!("invalid port in postgres URL '{trimmed}'"))
+            EngineError::InvalidWorkflow(format!(
+                "invalid port in postgres URL '{}'",
+                crate::postgres_wire::redact_postgres_url(trimmed)
+            ))
         })?;
         (h.to_string(), p)
     } else {
@@ -196,7 +204,8 @@ pub fn parse_postgres_url(url: &str) -> Result<PostgresConnectionConfig, EngineE
 
     if host.is_empty() {
         return Err(EngineError::InvalidWorkflow(format!(
-            "missing host in postgres URL '{trimmed}'"
+            "missing host in postgres URL '{}'",
+            crate::postgres_wire::redact_postgres_url(trimmed)
         )));
     }
 
@@ -532,6 +541,7 @@ fn execute_parameterized_statement(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn exec_sql_node(
     node: &WorkflowNode,
     items: &[Value],
@@ -540,31 +550,33 @@ pub fn exec_sql_node(
     sql_pool: &SqlConnectionPool,
     default_db_path: Option<&str>,
     credentials: &BTreeMap<String, CredentialRecord>,
+    live_postgres: bool,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
 
-    // Validate Postgres connectionString if provided (either directly or via credential)
-    let mut parsed_pg: Option<PostgresConnectionConfig> = None;
-    if let Some(conn_str) = params.get("connectionString").and_then(Value::as_str) {
-        if !conn_str.trim().is_empty() {
-            parsed_pg = Some(parse_postgres_url(conn_str)?);
-        }
-    } else if let Some(cred_obj) = node.credentials.as_ref().and_then(Value::as_object) {
-        for (_ctype, ref_val) in cred_obj {
-            let lookup_id = ref_val.get("id").and_then(Value::as_str);
-            let lookup_name = ref_val.get("name").and_then(Value::as_str);
-            if let Some(cred) = lookup_id
-                .and_then(|id| credentials.get(id))
-                .or_else(|| lookup_name.and_then(|n| credentials.get(n)))
-            {
-                if let Some(cs) = cred.data.get("connectionString").and_then(Value::as_str) {
-                    if !cs.trim().is_empty() {
-                        parsed_pg = Some(parse_postgres_url(cs)?);
-                    }
-                }
-            }
-        }
+    let node_wants_live_pg = node.node_type == "n8n-nodes-base.postgres"
+        && (live_postgres
+            || params.get("livePostgres").and_then(Value::as_bool) == Some(true)
+            || params
+                .get("options")
+                .and_then(|o| o.get("livePostgres"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            || params.get("driver").and_then(Value::as_str) == Some("postgres")
+            || std::env::var("N8N_RS_LIVE_POSTGRES").as_deref() == Ok("1"));
+
+    if node_wants_live_pg {
+        return crate::postgres_wire::exec_live_postgres(
+            node,
+            items,
+            node_outputs,
+            meta,
+            credentials,
+        );
     }
+
+    // Validate Postgres connectionString if provided (either directly or via credential)
+    let parsed_pg = crate::postgres_wire::resolve_postgres_config(node, credentials)?;
 
     let db_key = params
         .get("sqlitePath")
@@ -586,6 +598,8 @@ pub fn exec_sql_node(
         .get("operation")
         .and_then(Value::as_str)
         .unwrap_or("executeQuery");
+    let returning = crate::postgres_wire::wants_returning(params);
+    let use_tx = crate::postgres_wire::wants_transaction(params);
 
     let run_items: Vec<Value> = if items.is_empty() {
         vec![Value::Object(Map::new())]
@@ -609,289 +623,345 @@ pub fn exec_sql_node(
             }
         }
 
-        let execute_once = params
-            .get("options")
-            .and_then(|o| o.get("executeOnce"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let iter_count = if execute_once { 1 } else { run_items.len() };
-
-        for idx in 0..iter_count {
-            let item = run_items.get(idx).unwrap_or(&Value::Null);
-            let ctx = ExprContext::new(item, &run_items, idx, node_outputs, meta);
-
-            match operation {
-                "executeQuery" => {
-                    let raw_query = params.get("query").unwrap_or(&Value::Null);
-                    let sql_str = value_to_string(&evaluate_value(raw_query, &ctx)?);
-                    if sql_str.trim().is_empty() {
-                        return Err(EngineError::NodeExecutionFailed {
-                            node: node.name.clone(),
-                            message: "SQL query parameter is empty".into(),
-                        });
-                    }
-                    let bindings = resolve_sql_bindings(params, &ctx)?;
-                    let rows =
-                        execute_parameterized_statement(conn, &sql_str, &bindings, &node.name)?;
-                    all_rows.extend(rows);
+        if use_tx {
+            conn.execute_batch("SAVEPOINT n8n_rs_tx;").map_err(|e| {
+                EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: format!("SQL SAVEPOINT failed: {e}"),
                 }
-                "insert" | "upsert" => {
-                    let table_raw = params
-                        .get("table")
-                        .and_then(|t| t.get("value").or(Some(t)))
-                        .unwrap_or(&Value::Null);
-                    let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
-                    let safe_table = validate_sql_ident(&table_name, &node.name)?;
+            })?;
+        }
 
-                    let mut cols: Vec<(String, SqlValue)> = Vec::new();
-                    if let Some(col_map) = params
-                        .get("columns")
-                        .and_then(|c| c.get("value"))
-                        .and_then(Value::as_object)
-                    {
-                        for (k, v) in col_map {
-                            let ev = evaluate_value(v, &ctx)?;
-                            cols.push((k.clone(), json_to_sql_value(&ev)));
+        let exec_body = (|| -> Result<(), EngineError> {
+            let execute_once = params
+                .get("options")
+                .and_then(|o| o.get("executeOnce"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let iter_count = if execute_once { 1 } else { run_items.len() };
+
+            for idx in 0..iter_count {
+                let item = run_items.get(idx).unwrap_or(&Value::Null);
+                let ctx = ExprContext::new(item, &run_items, idx, node_outputs, meta);
+
+                match operation {
+                    "executeQuery" => {
+                        let raw_query = params.get("query").unwrap_or(&Value::Null);
+                        let sql_str = value_to_string(&evaluate_value(raw_query, &ctx)?);
+                        if sql_str.trim().is_empty() {
+                            return Err(EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: "SQL query parameter is empty".into(),
+                            });
                         }
-                    } else if let Some(col_list) = params.get("columns").and_then(Value::as_str) {
-                        for k in col_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                            let v = get_dot_path(item, k).cloned().unwrap_or(Value::Null);
-                            cols.push((k.to_string(), json_to_sql_value(&v)));
-                        }
-                    } else if let Some(obj) = item.as_object() {
-                        for (k, v) in obj {
-                            cols.push((k.clone(), json_to_sql_value(v)));
-                        }
+                        let bindings = resolve_sql_bindings(params, &ctx)?;
+                        let rows =
+                            execute_parameterized_statement(conn, &sql_str, &bindings, &node.name)?;
+                        all_rows.extend(rows);
                     }
+                    "insert" | "upsert" => {
+                        let table_raw = params
+                            .get("table")
+                            .and_then(|t| t.get("value").or(Some(t)))
+                            .unwrap_or(&Value::Null);
+                        let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
+                        let safe_table = validate_sql_ident(&table_name, &node.name)?;
 
-                    if cols.is_empty() {
-                        return Err(EngineError::NodeExecutionFailed {
-                            node: node.name.clone(),
-                            message: "SQL insert/upsert requires at least one column".into(),
-                        });
-                    }
-
-                    let mut col_idents = Vec::with_capacity(cols.len());
-                    let mut placeholders = Vec::with_capacity(cols.len());
-                    let mut values = Vec::with_capacity(cols.len());
-                    for (i, (cname, cval)) in cols.iter().enumerate() {
-                        col_idents.push(validate_sql_ident(cname, &node.name)?);
-                        placeholders.push(format!("?{}", i + 1));
-                        values.push(cval.clone());
-                    }
-
-                    let mut sql = format!(
-                        "INSERT INTO {safe_table} ({}) VALUES ({})",
-                        col_idents.join(", "),
-                        placeholders.join(", ")
-                    );
-
-                    if operation == "upsert" {
-                        let conflict_cols: Vec<String> = params
-                            .get("matchingColumns")
-                            .or_else(|| {
-                                params.get("columns").and_then(|c| c.get("matchingColumns"))
-                            })
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect()
-                            })
-                            .unwrap_or_else(|| vec!["id".to_string()]);
-                        let mut conflict_idents = Vec::new();
-                        for cc in &conflict_cols {
-                            conflict_idents.push(validate_sql_ident(cc, &node.name)?);
-                        }
-                        let conflict_set: BTreeSet<&str> =
-                            conflict_cols.iter().map(String::as_str).collect();
-                        let updates: Vec<String> = cols
-                            .iter()
-                            .filter(|(c, _)| !conflict_set.contains(c.as_str()))
-                            .map(|(c, _)| {
-                                let safe = validate_sql_ident(c, &node.name)?;
-                                Ok(format!("{safe} = excluded.{safe}"))
-                            })
-                            .collect::<Result<Vec<_>, EngineError>>()?;
-                        if !updates.is_empty() {
-                            sql.push_str(&format!(
-                                " ON CONFLICT({}) DO UPDATE SET {}",
-                                conflict_idents.join(", "),
-                                updates.join(", ")
-                            ));
-                        } else {
-                            sql.push_str(&format!(
-                                " ON CONFLICT({}) DO NOTHING",
-                                conflict_idents.join(", ")
-                            ));
-                        }
-                    }
-
-                    let rows = execute_parameterized_statement(
-                        conn,
-                        &sql,
-                        &SqlBindings::Positional(values),
-                        &node.name,
-                    )?;
-                    // Return enriched item or rowCount
-                    let mut out_obj = item.as_object().cloned().unwrap_or_default();
-                    if let Some(first_meta) = rows.first().and_then(Value::as_object) {
-                        for (mk, mv) in first_meta {
-                            out_obj.insert(mk.clone(), mv.clone());
-                        }
-                    }
-                    all_rows.push(Value::Object(out_obj));
-                }
-                "update" => {
-                    let table_raw = params
-                        .get("table")
-                        .and_then(|t| t.get("value").or(Some(t)))
-                        .unwrap_or(&Value::Null);
-                    let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
-                    let safe_table = validate_sql_ident(&table_name, &node.name)?;
-                    let match_col = params
-                        .get("matchingColumn")
-                        .or_else(|| params.get("updateKey"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("id");
-                    let safe_match = validate_sql_ident(match_col, &node.name)?;
-
-                    let mut set_clauses = Vec::new();
-                    let mut values = Vec::new();
-                    if let Some(col_map) = params
-                        .get("columns")
-                        .and_then(|c| c.get("value"))
-                        .and_then(Value::as_object)
-                    {
-                        for (k, v) in col_map {
-                            if k == match_col {
-                                continue;
+                        let mut cols: Vec<(String, SqlValue)> = Vec::new();
+                        if let Some(col_map) = params
+                            .get("columns")
+                            .and_then(|c| c.get("value"))
+                            .and_then(Value::as_object)
+                        {
+                            for (k, v) in col_map {
+                                let ev = evaluate_value(v, &ctx)?;
+                                cols.push((k.clone(), json_to_sql_value(&ev)));
                             }
-                            let safe_c = validate_sql_ident(k, &node.name)?;
-                            let ev = evaluate_value(v, &ctx)?;
-                            values.push(json_to_sql_value(&ev));
-                            set_clauses.push(format!("{safe_c} = ?{}", values.len()));
+                        } else if let Some(col_list) = params.get("columns").and_then(Value::as_str)
+                        {
+                            for k in col_list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                let v = get_dot_path(item, k).cloned().unwrap_or(Value::Null);
+                                cols.push((k.to_string(), json_to_sql_value(&v)));
+                            }
+                        } else if let Some(obj) = item.as_object() {
+                            for (k, v) in obj {
+                                cols.push((k.clone(), json_to_sql_value(v)));
+                            }
+                        }
+
+                        if cols.is_empty() {
+                            return Err(EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: "SQL insert/upsert requires at least one column".into(),
+                            });
+                        }
+
+                        let mut col_idents = Vec::with_capacity(cols.len());
+                        let mut placeholders = Vec::with_capacity(cols.len());
+                        let mut values = Vec::with_capacity(cols.len());
+                        for (i, (cname, cval)) in cols.iter().enumerate() {
+                            col_idents.push(validate_sql_ident(cname, &node.name)?);
+                            placeholders.push(format!("?{}", i + 1));
+                            values.push(cval.clone());
+                        }
+
+                        let mut sql = format!(
+                            "INSERT INTO {safe_table} ({}) VALUES ({})",
+                            col_idents.join(", "),
+                            placeholders.join(", ")
+                        );
+
+                        if operation == "upsert" {
+                            let conflict_cols: Vec<String> = params
+                                .get("matchingColumns")
+                                .or_else(|| {
+                                    params.get("columns").and_then(|c| c.get("matchingColumns"))
+                                })
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(String::from)
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec!["id".to_string()]);
+                            let mut conflict_idents = Vec::new();
+                            for cc in &conflict_cols {
+                                conflict_idents.push(validate_sql_ident(cc, &node.name)?);
+                            }
+                            let conflict_set: BTreeSet<&str> =
+                                conflict_cols.iter().map(String::as_str).collect();
+                            let updates: Vec<String> = cols
+                                .iter()
+                                .filter(|(c, _)| !conflict_set.contains(c.as_str()))
+                                .map(|(c, _)| {
+                                    let safe = validate_sql_ident(c, &node.name)?;
+                                    Ok(format!("{safe} = excluded.{safe}"))
+                                })
+                                .collect::<Result<Vec<_>, EngineError>>()?;
+                            if !updates.is_empty() {
+                                sql.push_str(&format!(
+                                    " ON CONFLICT({}) DO UPDATE SET {}",
+                                    conflict_idents.join(", "),
+                                    updates.join(", ")
+                                ));
+                            } else {
+                                sql.push_str(&format!(
+                                    " ON CONFLICT({}) DO NOTHING",
+                                    conflict_idents.join(", ")
+                                ));
+                            }
+                        }
+
+                        if returning {
+                            sql.push_str(" RETURNING *");
+                        }
+
+                        let rows = execute_parameterized_statement(
+                            conn,
+                            &sql,
+                            &SqlBindings::Positional(values),
+                            &node.name,
+                        )?;
+                        if returning {
+                            all_rows.extend(rows);
+                        } else {
+                            let mut out_obj = item.as_object().cloned().unwrap_or_default();
+                            if let Some(first_meta) = rows.first().and_then(Value::as_object) {
+                                for (mk, mv) in first_meta {
+                                    out_obj.insert(mk.clone(), mv.clone());
+                                }
+                            }
+                            all_rows.push(Value::Object(out_obj));
                         }
                     }
-                    if set_clauses.is_empty() {
+                    "update" => {
+                        let table_raw = params
+                            .get("table")
+                            .and_then(|t| t.get("value").or(Some(t)))
+                            .unwrap_or(&Value::Null);
+                        let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
+                        let safe_table = validate_sql_ident(&table_name, &node.name)?;
+                        let match_col = params
+                            .get("matchingColumn")
+                            .or_else(|| params.get("updateKey"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("id");
+                        let safe_match = validate_sql_ident(match_col, &node.name)?;
+
+                        let mut set_clauses = Vec::new();
+                        let mut values = Vec::new();
+                        if let Some(col_map) = params
+                            .get("columns")
+                            .and_then(|c| c.get("value"))
+                            .and_then(Value::as_object)
+                        {
+                            for (k, v) in col_map {
+                                if k == match_col {
+                                    continue;
+                                }
+                                let safe_c = validate_sql_ident(k, &node.name)?;
+                                let ev = evaluate_value(v, &ctx)?;
+                                values.push(json_to_sql_value(&ev));
+                                set_clauses.push(format!("{safe_c} = ?{}", values.len()));
+                            }
+                        }
+                        if set_clauses.is_empty() {
+                            return Err(EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: "SQL update requires at least one column to update".into(),
+                            });
+                        }
+                        let key_val = params
+                            .get("columns")
+                            .and_then(|c| c.get("value"))
+                            .and_then(|m| m.get(match_col))
+                            .map(|v| evaluate_value(v, &ctx))
+                            .transpose()?
+                            .or_else(|| get_dot_path(item, match_col).cloned())
+                            .unwrap_or(Value::Null);
+                        values.push(json_to_sql_value(&key_val));
+                        let mut sql = format!(
+                            "UPDATE {safe_table} SET {} WHERE {safe_match} = ?{}",
+                            set_clauses.join(", "),
+                            values.len()
+                        );
+                        if returning {
+                            sql.push_str(" RETURNING *");
+                        }
+                        let rows = execute_parameterized_statement(
+                            conn,
+                            &sql,
+                            &SqlBindings::Positional(values),
+                            &node.name,
+                        )?;
+                        all_rows.extend(rows);
+                    }
+                    "delete" => {
+                        let table_raw = params
+                            .get("table")
+                            .and_then(|t| t.get("value").or(Some(t)))
+                            .unwrap_or(&Value::Null);
+                        let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
+                        let safe_table = validate_sql_ident(&table_name, &node.name)?;
+                        let match_col = params
+                            .get("matchingColumn")
+                            .or_else(|| params.get("deleteKey"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("id");
+                        let safe_match = validate_sql_ident(match_col, &node.name)?;
+                        let key_val = params
+                            .get("value")
+                            .map(|v| evaluate_value(v, &ctx))
+                            .transpose()?
+                            .or_else(|| get_dot_path(item, match_col).cloned())
+                            .unwrap_or(Value::Null);
+                        let mut sql = format!("DELETE FROM {safe_table} WHERE {safe_match} = ?1");
+                        if returning {
+                            sql.push_str(" RETURNING *");
+                        }
+                        let rows = execute_parameterized_statement(
+                            conn,
+                            &sql,
+                            &SqlBindings::Positional(vec![json_to_sql_value(&key_val)]),
+                            &node.name,
+                        )?;
+                        all_rows.extend(rows);
+                    }
+                    "select" => {
+                        let table_raw = params
+                            .get("table")
+                            .and_then(|t| t.get("value").or(Some(t)))
+                            .unwrap_or(&Value::Null);
+                        let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
+                        let safe_table = validate_sql_ident(&table_name, &node.name)?;
+                        let mut where_parts = Vec::new();
+                        let mut values = Vec::new();
+                        if let Some(conds) = params
+                            .get("where")
+                            .and_then(|w| w.get("values"))
+                            .and_then(Value::as_array)
+                        {
+                            for cond in conds {
+                                let col = cond.get("column").and_then(Value::as_str).unwrap_or("");
+                                let safe_c = validate_sql_ident(col, &node.name)?;
+                                let op = match cond
+                                    .get("condition")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("equal")
+                                {
+                                    "notEqual" | "!=" => "!=",
+                                    "gt" | ">" => ">",
+                                    "gte" | ">=" => ">=",
+                                    "lt" | "<" => "<",
+                                    "lte" | "<=" => "<=",
+                                    "like" | "LIKE" => "LIKE",
+                                    _ => "=",
+                                };
+                                let val = evaluate_value(
+                                    cond.get("value").unwrap_or(&Value::Null),
+                                    &ctx,
+                                )?;
+                                values.push(json_to_sql_value(&val));
+                                where_parts.push(format!("{safe_c} {op} ?{}", values.len()));
+                            }
+                        }
+                        let mut sql = format!("SELECT * FROM {safe_table}");
+                        if !where_parts.is_empty() {
+                            sql.push_str(" WHERE ");
+                            sql.push_str(&where_parts.join(" AND "));
+                        }
+                        if let Some(order_col) = params.get("orderBy").and_then(Value::as_str) {
+                            let safe_o = validate_sql_ident(order_col, &node.name)?;
+                            let dir = params
+                                .get("orderDirection")
+                                .and_then(Value::as_str)
+                                .filter(|d| d.eq_ignore_ascii_case("DESC"))
+                                .map(|_| "DESC")
+                                .unwrap_or("ASC");
+                            sql.push_str(&format!(" ORDER BY {safe_o} {dir}"));
+                        }
+                        if let Some(lim) = params.get("limit").and_then(Value::as_u64) {
+                            sql.push_str(&format!(" LIMIT {}", lim.min(100_000)));
+                        }
+                        let rows = execute_parameterized_statement(
+                            conn,
+                            &sql,
+                            &SqlBindings::Positional(values),
+                            &node.name,
+                        )?;
+                        all_rows.extend(rows);
+                    }
+                    other => {
                         return Err(EngineError::NodeExecutionFailed {
                             node: node.name.clone(),
-                            message: "SQL update requires at least one column to update".into(),
+                            message: format!("unsupported SQL operation '{other}'"),
                         });
                     }
-                    let key_val = params
-                        .get("columns")
-                        .and_then(|c| c.get("value"))
-                        .and_then(|m| m.get(match_col))
-                        .map(|v| evaluate_value(v, &ctx))
-                        .transpose()?
-                        .or_else(|| get_dot_path(item, match_col).cloned())
-                        .unwrap_or(Value::Null);
-                    values.push(json_to_sql_value(&key_val));
-                    let sql = format!(
-                        "UPDATE {safe_table} SET {} WHERE {safe_match} = ?{}",
-                        set_clauses.join(", "),
-                        values.len()
-                    );
-                    let rows = execute_parameterized_statement(
-                        conn,
-                        &sql,
-                        &SqlBindings::Positional(values),
-                        &node.name,
-                    )?;
-                    all_rows.extend(rows);
-                }
-                "delete" => {
-                    let table_raw = params
-                        .get("table")
-                        .and_then(|t| t.get("value").or(Some(t)))
-                        .unwrap_or(&Value::Null);
-                    let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
-                    let safe_table = validate_sql_ident(&table_name, &node.name)?;
-                    let match_col = params
-                        .get("matchingColumn")
-                        .or_else(|| params.get("deleteKey"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("id");
-                    let safe_match = validate_sql_ident(match_col, &node.name)?;
-                    let key_val = params
-                        .get("value")
-                        .map(|v| evaluate_value(v, &ctx))
-                        .transpose()?
-                        .or_else(|| get_dot_path(item, match_col).cloned())
-                        .unwrap_or(Value::Null);
-                    let sql = format!("DELETE FROM {safe_table} WHERE {safe_match} = ?1");
-                    let rows = execute_parameterized_statement(
-                        conn,
-                        &sql,
-                        &SqlBindings::Positional(vec![json_to_sql_value(&key_val)]),
-                        &node.name,
-                    )?;
-                    all_rows.extend(rows);
-                }
-                "select" => {
-                    let table_raw = params
-                        .get("table")
-                        .and_then(|t| t.get("value").or(Some(t)))
-                        .unwrap_or(&Value::Null);
-                    let table_name = value_to_string(&evaluate_value(table_raw, &ctx)?);
-                    let safe_table = validate_sql_ident(&table_name, &node.name)?;
-                    let mut where_parts = Vec::new();
-                    let mut values = Vec::new();
-                    if let Some(conds) = params
-                        .get("where")
-                        .and_then(|w| w.get("values"))
-                        .and_then(Value::as_array)
-                    {
-                        for cond in conds {
-                            let col = cond.get("column").and_then(Value::as_str).unwrap_or("");
-                            let safe_c = validate_sql_ident(col, &node.name)?;
-                            let op = match cond
-                                .get("condition")
-                                .and_then(Value::as_str)
-                                .unwrap_or("equal")
-                            {
-                                "notEqual" | "!=" => "!=",
-                                "gt" | ">" => ">",
-                                "gte" | ">=" => ">=",
-                                "lt" | "<" => "<",
-                                "lte" | "<=" => "<=",
-                                "like" | "LIKE" => "LIKE",
-                                _ => "=",
-                            };
-                            let val =
-                                evaluate_value(cond.get("value").unwrap_or(&Value::Null), &ctx)?;
-                            values.push(json_to_sql_value(&val));
-                            where_parts.push(format!("{safe_c} {op} ?{}", values.len()));
-                        }
-                    }
-                    let mut sql = format!("SELECT * FROM {safe_table}");
-                    if !where_parts.is_empty() {
-                        sql.push_str(" WHERE ");
-                        sql.push_str(&where_parts.join(" AND "));
-                    }
-                    if let Some(order_col) = params.get("orderBy").and_then(Value::as_str) {
-                        let safe_o = validate_sql_ident(order_col, &node.name)?;
-                        sql.push_str(&format!(" ORDER BY {safe_o} ASC"));
-                    }
-                    let rows = execute_parameterized_statement(
-                        conn,
-                        &sql,
-                        &SqlBindings::Positional(values),
-                        &node.name,
-                    )?;
-                    all_rows.extend(rows);
-                }
-                other => {
-                    return Err(EngineError::NodeExecutionFailed {
-                        node: node.name.clone(),
-                        message: format!("unsupported SQL operation '{other}'"),
-                    });
                 }
             }
+            Ok(())
+        })();
+
+        if use_tx {
+            match exec_body {
+                Ok(()) => {
+                    conn.execute_batch("RELEASE n8n_rs_tx;").map_err(|e| {
+                        EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: format!("SQL RELEASE savepoint failed: {e}"),
+                        }
+                    })?;
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK TO n8n_rs_tx; RELEASE n8n_rs_tx;");
+                    Err(e)
+                }
+            }
+        } else {
+            exec_body
         }
-        Ok(())
     })?;
 
     Ok(NodeExecOutcome::single(all_rows))

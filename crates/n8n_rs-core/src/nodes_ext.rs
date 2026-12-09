@@ -26,6 +26,18 @@ pub struct WebhookResponseSpec {
     pub body_json: Option<Value>,
 }
 
+/// Deterministic resume token captured when an `n8n-nodes-base.wait` node pauses in `webhook` mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WaitResumeToken {
+    pub token: String,
+    pub resume_url: String,
+    pub node_name: String,
+    pub execution_id: String,
+    pub workflow_id: String,
+    pub resume_mode: String,
+    pub paused_items: Vec<Value>,
+}
+
 // ============================================================================
 // 1. ScheduleTrigger + 5-field Cron Expression Matcher
 // ============================================================================
@@ -1108,25 +1120,80 @@ fn parse_tag_and_attrs(s: &str) -> (String, BTreeMap<String, String>) {
 }
 
 #[derive(Debug, Clone)]
+enum AttrMatcher {
+    Exists,
+    Equals(String),
+    StartsWith(String),
+    EndsWith(String),
+    Contains(String),
+}
+
+#[derive(Debug, Clone)]
+enum ChildPseudo {
+    First,
+    Last,
+    Nth(usize),
+}
+
+#[derive(Debug, Clone)]
 struct SimpleSelector {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attr: Option<(String, Option<String>)>,
+    attr: Option<(String, AttrMatcher)>,
+    pseudo: Option<ChildPseudo>,
 }
 
 impl SimpleSelector {
     fn parse(raw: &str) -> Self {
         let mut s = raw.trim();
+        let mut pseudo = None;
+        if let Some(colon_idx) = s.find(':') {
+            let p_str = s.get(colon_idx + 1..).unwrap_or("").trim();
+            if p_str.eq_ignore_ascii_case("first-child") {
+                pseudo = Some(ChildPseudo::First);
+            } else if p_str.eq_ignore_ascii_case("last-child") {
+                pseudo = Some(ChildPseudo::Last);
+            } else if let Some(inner) = p_str
+                .strip_prefix("nth-child(")
+                .and_then(|x| x.strip_suffix(')'))
+            {
+                if let Ok(n) = inner.trim().parse::<usize>() {
+                    if n >= 1 {
+                        pseudo = Some(ChildPseudo::Nth(n));
+                    }
+                }
+            }
+            s = s.get(..colon_idx).unwrap_or("");
+        }
+
         let mut attr = None;
         if let (Some(open), Some(close)) = (s.find('['), s.rfind(']')) {
             if close > open {
                 let inner = s.get(open + 1..close).unwrap_or("").trim();
-                if let Some((k, v)) = inner.split_once('=') {
+                if let Some((k, v)) = inner.split_once("^=") {
                     let clean_v = v.trim().trim_matches(['"', '\'']).to_string();
-                    attr = Some((k.trim().to_ascii_lowercase(), Some(clean_v)));
+                    attr = Some((
+                        k.trim().to_ascii_lowercase(),
+                        AttrMatcher::StartsWith(clean_v),
+                    ));
+                } else if let Some((k, v)) = inner.split_once("$=") {
+                    let clean_v = v.trim().trim_matches(['"', '\'']).to_string();
+                    attr = Some((
+                        k.trim().to_ascii_lowercase(),
+                        AttrMatcher::EndsWith(clean_v),
+                    ));
+                } else if let Some((k, v)) = inner.split_once("*=") {
+                    let clean_v = v.trim().trim_matches(['"', '\'']).to_string();
+                    attr = Some((
+                        k.trim().to_ascii_lowercase(),
+                        AttrMatcher::Contains(clean_v),
+                    ));
+                } else if let Some((k, v)) = inner.split_once('=') {
+                    let clean_v = v.trim().trim_matches(['"', '\'']).to_string();
+                    attr = Some((k.trim().to_ascii_lowercase(), AttrMatcher::Equals(clean_v)));
                 } else if !inner.is_empty() {
-                    attr = Some((inner.to_ascii_lowercase(), None));
+                    attr = Some((inner.to_ascii_lowercase(), AttrMatcher::Exists));
                 }
                 s = s.get(..open).unwrap_or("");
             }
@@ -1170,10 +1237,11 @@ impl SimpleSelector {
             id,
             classes,
             attr,
+            pseudo,
         }
     }
 
-    fn matches(&self, node: &HtmlNode) -> bool {
+    fn matches(&self, node: &HtmlNode, elem_idx_1based: usize, sibling_elem_count: usize) -> bool {
         if let Some(ref t) = self.tag {
             if &node.tag != t {
                 return false;
@@ -1196,14 +1264,49 @@ impl SimpleSelector {
                 }
             }
         }
-        if let Some((ref ak, ref av_opt)) = self.attr {
+        if let Some((ref ak, ref matcher)) = self.attr {
             match node.attrs.get(ak) {
                 None => return false,
-                Some(actual) => {
-                    if let Some(expected) = av_opt {
-                        if actual != expected {
+                Some(actual) => match matcher {
+                    AttrMatcher::Exists => {}
+                    AttrMatcher::Equals(exp) => {
+                        if actual != exp {
                             return false;
                         }
+                    }
+                    AttrMatcher::StartsWith(exp) => {
+                        if !actual.starts_with(exp.as_str()) {
+                            return false;
+                        }
+                    }
+                    AttrMatcher::EndsWith(exp) => {
+                        if !actual.ends_with(exp.as_str()) {
+                            return false;
+                        }
+                    }
+                    AttrMatcher::Contains(exp) => {
+                        if !actual.contains(exp.as_str()) {
+                            return false;
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(ref p) = self.pseudo {
+            match p {
+                ChildPseudo::First => {
+                    if elem_idx_1based != 1 {
+                        return false;
+                    }
+                }
+                ChildPseudo::Last => {
+                    if elem_idx_1based != sibling_elem_count {
+                        return false;
+                    }
+                }
+                ChildPseudo::Nth(n) => {
+                    if elem_idx_1based != *n {
+                        return false;
                     }
                 }
             }
@@ -1235,11 +1338,18 @@ fn select_html<'a>(root: &'a HtmlNode, selector: &str) -> Vec<&'a HtmlNode> {
             let mut next_nodes = Vec::new();
             for parent in current {
                 if direct {
-                    for ch in &parent.children {
-                        if let HtmlChild::Elem(e) = ch {
-                            if sel.matches(e) {
-                                next_nodes.push(e);
-                            }
+                    let elem_children: Vec<&HtmlNode> = parent
+                        .children
+                        .iter()
+                        .filter_map(|c| match c {
+                            HtmlChild::Elem(e) => Some(e),
+                            HtmlChild::Text(_) => None,
+                        })
+                        .collect();
+                    let total = elem_children.len();
+                    for (idx, e) in elem_children.into_iter().enumerate() {
+                        if sel.matches(e, idx + 1, total) {
+                            next_nodes.push(e);
                         }
                     }
                 } else {
@@ -1254,13 +1364,50 @@ fn select_html<'a>(root: &'a HtmlNode, selector: &str) -> Vec<&'a HtmlNode> {
 }
 
 fn collect_descendants<'a>(node: &'a HtmlNode, sel: &SimpleSelector, out: &mut Vec<&'a HtmlNode>) {
-    for ch in &node.children {
-        if let HtmlChild::Elem(e) = ch {
-            if sel.matches(e) {
-                out.push(e);
-            }
-            collect_descendants(e, sel, out);
+    let elem_children: Vec<&HtmlNode> = node
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            HtmlChild::Elem(e) => Some(e),
+            HtmlChild::Text(_) => None,
+        })
+        .collect();
+    let total = elem_children.len();
+    for (idx, e) in elem_children.into_iter().enumerate() {
+        if sel.matches(e, idx + 1, total) {
+            out.push(e);
         }
+        collect_descendants(e, sel, out);
+    }
+}
+
+fn prune_skipped_selectors(node: &HtmlNode, skip_selectors: &[SimpleSelector]) -> HtmlNode {
+    let mut kept_children = Vec::new();
+    let elem_count = node
+        .children
+        .iter()
+        .filter(|c| matches!(c, HtmlChild::Elem(_)))
+        .count();
+    let mut elem_idx = 0usize;
+    for ch in &node.children {
+        match ch {
+            HtmlChild::Text(t) => kept_children.push(HtmlChild::Text(t.clone())),
+            HtmlChild::Elem(e) => {
+                elem_idx += 1;
+                if skip_selectors
+                    .iter()
+                    .any(|s| s.matches(e, elem_idx, elem_count))
+                {
+                    continue;
+                }
+                kept_children.push(HtmlChild::Elem(prune_skipped_selectors(e, skip_selectors)));
+            }
+        }
+    }
+    HtmlNode {
+        tag: node.tag.clone(),
+        attrs: node.attrs.clone(),
+        children: kept_children,
     }
 }
 
@@ -1366,16 +1513,33 @@ pub fn exec_html(
                 .get("returnArray")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let skip_raw = rule
+                .get("skipSelectors")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let skip_sels: Vec<SimpleSelector> = skip_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(SimpleSelector::parse)
+                .collect();
 
             let matched = select_html(&dom, selector);
             let values: Vec<String> = matched
                 .into_iter()
                 .map(|el| {
+                    let pruned;
+                    let target = if skip_sels.is_empty() {
+                        el
+                    } else {
+                        pruned = prune_skipped_selectors(el, &skip_sels);
+                        &pruned
+                    };
                     let raw = match return_val {
-                        "html" => el.inner_html(),
-                        "attribute" => el.attrs.get(&attr_name).cloned().unwrap_or_default(),
-                        "value" => el.attrs.get("value").cloned().unwrap_or_default(),
-                        _ => el.inner_text(),
+                        "html" => target.inner_html(),
+                        "attribute" => target.attrs.get(&attr_name).cloned().unwrap_or_default(),
+                        "value" => target.attrs.get("value").cloned().unwrap_or_default(),
+                        _ => target.inner_text(),
                     };
                     if trim_default {
                         raw.trim().to_string()
@@ -1955,14 +2119,28 @@ fn escape_csv_cell(cell: &str, delimiter: char) -> String {
 }
 
 // ============================================================================
-// 8. Wait Node
+// 8. Wait Node (Deterministic Timer & Resume-Webhook Token)
 // ============================================================================
+
+/// Generates a deterministic 24-character hex resume-webhook token for a Wait node.
+pub fn compute_wait_resume_token(execution_id: &str, node_name: &str, suffix: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(execution_id.as_bytes());
+    h.update(b":");
+    h.update(node_name.as_bytes());
+    h.update(b":");
+    h.update(suffix.as_bytes());
+    let digest = hex::encode(h.finalize());
+    digest.get(..24).unwrap_or(&digest).to_string()
+}
 
 pub fn exec_wait(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     meta: Option<&ExprRuntimeMeta>,
+    resume_token: Option<&str>,
+    resume_payload: Option<&Value>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let empty = Value::Null;
@@ -1973,6 +2151,97 @@ pub fn exec_wait(
         node_outputs,
         meta,
     );
+
+    let resume_mode = params
+        .get("resume")
+        .and_then(Value::as_str)
+        .unwrap_or("timeInterval");
+
+    if resume_mode == "webhook" {
+        let exec_id = meta
+            .map(|m| m.execution_id.as_str())
+            .unwrap_or("exec-local");
+        let wf_id = meta.map(|m| m.workflow_id.as_str()).unwrap_or("");
+        let suffix = params
+            .get("options")
+            .and_then(|o| o.get("webhookSuffix"))
+            .or_else(|| params.get("webhookSuffix"))
+            .map(|v| evaluate_value(v, &ctx))
+            .transpose()?
+            .map(|v| value_to_string(&v))
+            .unwrap_or_default();
+        let expected_token = params
+            .get("resumeToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| compute_wait_resume_token(exec_id, &node.name, &suffix));
+
+        if let Some(supplied) = resume_token {
+            if !crate::nodes_pass3::constant_time_eq(
+                supplied.trim().as_bytes(),
+                expected_token.as_bytes(),
+            ) {
+                return Err(EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: "invalid wait resume-webhook token".into(),
+                });
+            }
+            let payload_val = resume_payload.cloned().unwrap_or(Value::Object(Map::new()));
+            let out_items: Vec<Value> = if items.is_empty() {
+                vec![payload_val]
+            } else {
+                items
+                    .iter()
+                    .map(|it| {
+                        let mut obj = it.as_object().cloned().unwrap_or_default();
+                        obj.insert(
+                            "resumeToken".to_string(),
+                            Value::String(expected_token.clone()),
+                        );
+                        obj.insert("webhookData".to_string(), payload_val.clone());
+                        if let Some(pmap) = payload_val.as_object() {
+                            for (k, v) in pmap {
+                                if !obj.contains_key(k) {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect()
+            };
+            return Ok(NodeExecOutcome::single(out_items));
+        }
+
+        let resume_url = if suffix.is_empty() {
+            format!("/webhook-waiting/{expected_token}")
+        } else {
+            format!(
+                "/webhook-waiting/{expected_token}/{}",
+                suffix.trim_matches('/')
+            )
+        };
+        let mut out_obj = Map::new();
+        out_obj.insert("waiting".to_string(), Value::Bool(true));
+        out_obj.insert(
+            "resumeToken".to_string(),
+            Value::String(expected_token.clone()),
+        );
+        out_obj.insert("resumeUrl".to_string(), Value::String(resume_url.clone()));
+        let mut outcome = NodeExecOutcome::single(vec![Value::Object(out_obj)]);
+        outcome.pending_resume = Some(WaitResumeToken {
+            token: expected_token,
+            resume_url,
+            node_name: node.name.clone(),
+            execution_id: exec_id.to_string(),
+            workflow_id: wf_id.to_string(),
+            resume_mode: "webhook".to_string(),
+            paused_items: items.to_vec(),
+        });
+        return Ok(outcome);
+    }
+
     let amount = params
         .get("amount")
         .map(|v| evaluate_value(v, &ctx))
@@ -1992,9 +2261,15 @@ pub fn exec_wait(
         _ => (amount * 1000.0) as u64,
     };
 
-    // Safety cap at 5 seconds in synchronous execution unless explicitly configured small
+    let deterministic_skip = params
+        .get("deterministic")
+        .or_else(|| params.get("options").and_then(|o| o.get("deterministic")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Safety cap at 5 seconds in synchronous execution unless deterministic dry-wait is enabled
     let capped_ms = millis.min(5_000);
-    if capped_ms > 0 {
+    if capped_ms > 0 && !deterministic_skip {
         std::thread::sleep(std::time::Duration::from_millis(capped_ms));
     }
 
@@ -2048,10 +2323,20 @@ pub fn exec_compare_datasets(
         })
         .unwrap_or_default();
 
+    let fuzzy_compare = params
+        .get("options")
+        .and_then(|o| o.get("fuzzyCompare"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let resolve = params
         .get("resolve")
         .and_then(Value::as_str)
         .unwrap_or("includeBoth");
+    let prefer_when_mix = params
+        .get("preferWhenMix")
+        .and_then(Value::as_str)
+        .unwrap_or("input1");
 
     let mut in_a_only = Vec::new();
     let mut same = Vec::new();
@@ -2065,7 +2350,7 @@ pub fn exec_compare_datasets(
             if matched_b.get(j).copied().unwrap_or(false) {
                 continue;
             }
-            if compare_keys_match(item_a, item_b, &pairs) {
+            if compare_keys_match(item_a, item_b, &pairs, fuzzy_compare) {
                 found_match = Some((j, item_b));
                 break;
             }
@@ -2077,17 +2362,36 @@ pub fn exec_compare_datasets(
                 if let Some(slot) = matched_b.get_mut(j) {
                     *slot = true;
                 }
-                if datasets_equal(item_a, item_b, &skip_fields) {
+                if datasets_equal(item_a, item_b, &skip_fields, fuzzy_compare) {
                     same.push(item_a.clone());
                 } else {
                     let resolved = match resolve {
                         "preferInput1" => item_a.clone(),
                         "preferInput2" => item_b.clone(),
+                        "mix" => {
+                            let mut merged = Map::new();
+                            let (first, second) = if prefer_when_mix == "input2" {
+                                (item_a, item_b)
+                            } else {
+                                (item_b, item_a)
+                            };
+                            if let Some(m) = first.as_object() {
+                                for (k, v) in m {
+                                    merged.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if let Some(m) = second.as_object() {
+                                for (k, v) in m {
+                                    merged.insert(k.clone(), v.clone());
+                                }
+                            }
+                            Value::Object(merged)
+                        }
                         _ => {
                             let mut diff_obj = Map::new();
                             diff_obj.insert(
                                 "different".into(),
-                                build_diff_map(item_a, item_b, &skip_fields),
+                                build_diff_map(item_a, item_b, &skip_fields, fuzzy_compare),
                             );
                             diff_obj.insert("inputA".into(), item_a.clone());
                             diff_obj.insert("inputB".into(), item_b.clone());
@@ -2112,19 +2416,47 @@ pub fn exec_compare_datasets(
     ]))
 }
 
-fn compare_keys_match(a: &Value, b: &Value, pairs: &[(String, String)]) -> bool {
+fn values_equal_mode(a: &Value, b: &Value, fuzzy: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if !fuzzy {
+        return false;
+    }
+    match (a, b) {
+        (Value::Number(na), Value::String(sb)) => sb
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .zip(na.as_f64())
+            .is_some_and(|(fb, fa)| (fa - fb).abs() < f64::EPSILON),
+        (Value::String(sa), Value::Number(nb)) => sa
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .zip(nb.as_f64())
+            .is_some_and(|(fa, fb)| (fa - fb).abs() < f64::EPSILON),
+        (Value::Bool(ba), Value::String(sb)) => sb.trim().eq_ignore_ascii_case(&ba.to_string()),
+        (Value::String(sa), Value::Bool(bb)) => sa.trim().eq_ignore_ascii_case(&bb.to_string()),
+        _ => false,
+    }
+}
+
+fn compare_keys_match(a: &Value, b: &Value, pairs: &[(String, String)], fuzzy: bool) -> bool {
     if pairs.is_empty() {
-        return a == b;
+        return values_equal_mode(a, b, fuzzy);
     }
     pairs.iter().all(
         |(f1, f2)| match (get_dot_path(a, f1), get_dot_path(b, f2)) {
-            (Some(v1), Some(v2)) => !v1.is_null() && !v2.is_null() && v1 == v2,
+            (Some(v1), Some(v2)) => {
+                !v1.is_null() && !v2.is_null() && values_equal_mode(v1, v2, fuzzy)
+            }
             _ => false,
         },
     )
 }
 
-fn datasets_equal(a: &Value, b: &Value, skip: &BTreeSet<String>) -> bool {
+fn datasets_equal(a: &Value, b: &Value, skip: &BTreeSet<String>, fuzzy: bool) -> bool {
     match (a.as_object(), b.as_object()) {
         (Some(ma), Some(mb)) => {
             let keys_a: BTreeSet<&String> = ma.keys().filter(|k| !skip.contains(*k)).collect();
@@ -2132,13 +2464,16 @@ fn datasets_equal(a: &Value, b: &Value, skip: &BTreeSet<String>) -> bool {
             if keys_a != keys_b {
                 return false;
             }
-            keys_a.into_iter().all(|k| ma.get(k) == mb.get(k))
+            keys_a.into_iter().all(|k| match (ma.get(k), mb.get(k)) {
+                (Some(va), Some(vb)) => values_equal_mode(va, vb, fuzzy),
+                _ => false,
+            })
         }
-        _ => a == b,
+        _ => values_equal_mode(a, b, fuzzy),
     }
 }
 
-fn build_diff_map(a: &Value, b: &Value, skip: &BTreeSet<String>) -> Value {
+fn build_diff_map(a: &Value, b: &Value, skip: &BTreeSet<String>, fuzzy: bool) -> Value {
     let mut diff = Map::new();
     let ma = a.as_object();
     let mb = b.as_object();
@@ -2160,7 +2495,7 @@ fn build_diff_map(a: &Value, b: &Value, skip: &BTreeSet<String>) -> Value {
     for k in all_keys {
         let va = ma.and_then(|m| m.get(&k)).cloned().unwrap_or(Value::Null);
         let vb = mb.and_then(|m| m.get(&k)).cloned().unwrap_or(Value::Null);
-        if va != vb {
+        if !values_equal_mode(&va, &vb, fuzzy) {
             let mut entry = Map::new();
             entry.insert("inputA".into(), va);
             entry.insert("inputB".into(), vb);

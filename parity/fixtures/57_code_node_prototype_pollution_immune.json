@@ -1,0 +1,35 @@
+{
+  "workflow": {
+    "name": "Code Node Prototype Pollution Immunity",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "AttackProto",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "const victim = { role: 'user' };\nconst payload = JSON.parse('{\"__proto__\":{\"isAdmin\":true},\"constructor\":{\"prototype\":{\"pwned\":true}},\"safe\":\"ok\"}');\nconst merged = Object.assign({}, victim, payload);\nconst fromEnt = Object.fromEntries([['__proto__', { hacked: 1 }], ['constructor', { hacked: 2 }], ['clean', 42]]);\nconst target = {};\ntarget['__proto__'] = { polluted: true };\nconst fresh = {};\nreturn [{ json: {\n  mergedSafe: merged.safe,\n  mergedAdmin: merged.isAdmin ?? false,\n  freshPolluted: fresh.polluted ?? false,\n  hasProtoKey: Object.hasOwn(merged, '__proto__'),\n  hasCtorKey: Object.hasOwn(fromEnt, 'constructor'),\n  fromEntClean: fromEnt.clean\n} }];"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "AttackProto", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "AttackProto": [[
+        {
+          "mergedSafe": "ok",
+          "mergedAdmin": false,
+          "freshPolluted": false,
+          "hasProtoKey": false,
+          "hasCtorKey": false,
+          "fromEntClean": 42
+        }
+      ]]
+    }
+  }
+}

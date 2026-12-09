@@ -1,0 +1,46 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/evil-redirect",
+      "status": 302,
+      "status_text": "Found",
+      "headers": {
+        "Location": "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+      },
+      "body": { "redirecting": true }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true,
+      "allowed_hosts": ["127.0.0.1"],
+      "max_response_bytes": 1048576,
+      "follow_redirects": true,
+      "max_redirects": 3
+    }
+  },
+  "workflow": {
+    "name": "SSRF Redirect-to-Metadata Bypass Blocked",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "FollowEvilRedirect",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/evil-redirect"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "FollowEvilRedirect", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "expect_error_contains": "SSRF blocked request to 'http://169.254.169.254/latest/meta-data/iam/security-credentials/'"
+  }
+}

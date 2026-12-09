@@ -1,0 +1,75 @@
+{
+  "options": {
+    "env": { "REGION": "eu-west-1" },
+    "vars": { "taxRate": 0.2 }
+  },
+  "sub_workflows": {
+    "wf-price-item": {
+      "id": "wf-price-item",
+      "name": "Price Item Sub-Workflow",
+      "nodes": [
+        { "id": "1", "name": "SubIn", "type": "n8n-nodes-base.executeWorkflowTrigger", "parameters": {} },
+        {
+          "id": "2",
+          "name": "ComputeGross",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "assignments": {
+              "assignments": [
+                { "name": "sku", "value": "={{ $json.sku }}", "type": "string" },
+                { "name": "gross", "value": "={{ $json.net * (1 + $vars.taxRate) }}", "type": "number" },
+                { "name": "region", "value": "={{ $env.REGION }}", "type": "string" }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "SubIn": { "main": [[{ "node": "ComputeGross", "type": "main", "index": 0 }]] }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-parent-each",
+    "name": "Parent ExecuteWorkflow Each-Item",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "PriceEach",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": {
+          "workflowId": "wf-price-item",
+          "mode": "each"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SortBySku",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [{ "fieldName": "sku", "order": "ascending" }]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "PriceEach", "type": "main", "index": 0 }]] },
+      "PriceEach": { "main": [[{ "node": "SortBySku", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "sku": "B-200", "net": 100 },
+    { "sku": "A-100", "net": 50 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SortBySku": [[
+        { "sku": "A-100", "gross": 60, "region": "eu-west-1" },
+        { "sku": "B-200", "gross": 120, "region": "eu-west-1" }
+      ]]
+    }
+  }
+}

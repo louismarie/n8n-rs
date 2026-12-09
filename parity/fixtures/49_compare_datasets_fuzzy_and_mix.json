@@ -1,0 +1,61 @@
+{
+  "workflow": {
+    "name": "CompareDatasets Fuzzy & Mix 4-Way Split",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "BranchA",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{id:1,sku:'A',qty:10,updatedAt:'t1'}},{json:{id:2,sku:'B',qty:20,updatedAt:'t1'}},{json:{id:3,sku:'C',qty:30,updatedAt:'t1'}}];"
+        }
+      },
+      {
+        "id": "3",
+        "name": "BranchB",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{id:'1',sku:'A',qty:'10',updatedAt:'t2'}},{json:{id:2,sku:'B',qty:25,updatedAt:'t2'}},{json:{id:4,sku:'D',qty:40,updatedAt:'t2'}}];"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Compare",
+        "type": "n8n-nodes-base.compareDatasets",
+        "parameters": {
+          "mergeByFields": {
+            "values": [{ "field1": "id", "field2": "id" }]
+          },
+          "resolve": "mix",
+          "preferWhenMix": "input2",
+          "options": {
+            "skipFields": "updatedAt",
+            "fuzzyCompare": true
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          { "node": "BranchA", "type": "main", "index": 0 },
+          { "node": "BranchB", "type": "main", "index": 0 }
+        ]]
+      },
+      "BranchA": { "main": [[{ "node": "Compare", "type": "main", "index": 0 }]] },
+      "BranchB": { "main": [[{ "node": "Compare", "type": "main", "index": 1 }]] }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "Compare": [
+        [{ "id": 3, "sku": "C", "qty": 30, "updatedAt": "t1" }],
+        [{ "id": 1, "sku": "A", "qty": 10, "updatedAt": "t1" }],
+        [{ "id": 2, "sku": "B", "qty": 25, "updatedAt": "t2" }],
+        [{ "id": 4, "sku": "D", "qty": 40, "updatedAt": "t2" }]
+      ]
+    }
+  }
+}

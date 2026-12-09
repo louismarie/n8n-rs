@@ -1,0 +1,120 @@
+{
+  "workflow": {
+    "name": "Postgres CRUD RETURNING * & Transaction Rollback",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "InsertReturning",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://app:pw@pg.internal:5432/tx_returning_db",
+          "operation": "insert",
+          "returning": true,
+          "useTransaction": true,
+          "setupQueries": [
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL CHECK (balance >= 0))"
+          ],
+          "table": "accounts",
+          "columns": {
+            "value": {
+              "id": "={{ $json.id }}",
+              "owner": "={{ $json.owner }}",
+              "balance": "={{ $json.balance }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "BadTxInsert",
+        "type": "n8n-nodes-base.postgres",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "connectionString": "postgres://app:pw@pg.internal:5432/tx_returning_db",
+          "operation": "executeQuery",
+          "useTransaction": true,
+          "query": "INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)",
+          "options": {
+            "queryReplacement": [
+              "={{ $json.id === 'ACC-1' ? 'ACC-TMP' : 'ACC-BAD' }}",
+              "temp",
+              "={{ $json.id === 'ACC-1' ? 100 : -50 }}"
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "UpdateReturning",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://app:pw@pg.internal:5432/tx_returning_db",
+          "operation": "update",
+          "returning": true,
+          "options": { "executeOnce": true },
+          "table": "accounts",
+          "matchingColumn": "id",
+          "columns": {
+            "value": { "id": "ACC-1", "balance": 750 }
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "DeleteReturning",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://app:pw@pg.internal:5432/tx_returning_db",
+          "operation": "delete",
+          "returning": true,
+          "options": { "executeOnce": true },
+          "table": "accounts",
+          "matchingColumn": "id",
+          "value": "ACC-2"
+        }
+      },
+      {
+        "id": "6",
+        "name": "SelectFinal",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://app:pw@pg.internal:5432/tx_returning_db",
+          "operation": "select",
+          "options": { "executeOnce": true },
+          "table": "accounts",
+          "orderBy": "id"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "InsertReturning", "type": "main", "index": 0 }]] },
+      "InsertReturning": { "main": [[{ "node": "BadTxInsert", "type": "main", "index": 0 }]] },
+      "BadTxInsert": { "main": [[], [{ "node": "UpdateReturning", "type": "main", "index": 0 }]] },
+      "UpdateReturning": { "main": [[{ "node": "DeleteReturning", "type": "main", "index": 0 }]] },
+      "DeleteReturning": { "main": [[{ "node": "SelectFinal", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "id": "ACC-1", "owner": "Alice", "balance": 500 },
+    { "id": "ACC-2", "owner": "Bob", "balance": 200 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "InsertReturning": [[
+        { "id": "ACC-1", "owner": "Alice", "balance": 500 },
+        { "id": "ACC-2", "owner": "Bob", "balance": 200 }
+      ]],
+      "UpdateReturning": [[
+        { "id": "ACC-1", "owner": "Alice", "balance": 750 }
+      ]],
+      "DeleteReturning": [[
+        { "id": "ACC-2", "owner": "Bob", "balance": 200 }
+      ]],
+      "SelectFinal": [[
+        { "id": "ACC-1", "owner": "Alice", "balance": 750 }
+      ]]
+    },
+    "errors_count": 1
+  }
+}

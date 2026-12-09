@@ -1,0 +1,112 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "data": {
+              "user": { "id": "usr-42", "name": "Ada Lovelace", "plan": "enterprise" }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "data": null,
+            "errors": [
+              { "message": "Field 'secret' is restricted", "extensions": { "code": "FORBIDDEN" } }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "encrypted_credentials": {
+    "encryption_key": "gql-pass4-master-key",
+    "assert_zero_leak_secrets": ["gql_secret_token_9988"],
+    "items": [
+      {
+        "id": "cred-gql-1",
+        "name": "GraphQL API Bearer",
+        "cred_type": "httpBearerAuth",
+        "data": { "token": "gql_secret_token_9988" }
+      }
+    ]
+  },
+  "workflow": {
+    "name": "GraphQL Query + Error Extraction",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "FetchUser",
+        "type": "n8n-nodes-base.graphql",
+        "credentials": { "httpBearerAuth": { "id": "cred-gql-1", "name": "GraphQL API Bearer" } },
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "requestMethod": "POST",
+          "operationName": "GetUser",
+          "query": "query GetUser($id: ID!) { user(id: $id) { id name plan } }",
+          "variables": { "id": "={{ $json.userId }}" }
+        }
+      },
+      {
+        "id": "3",
+        "name": "RestrictedMutation",
+        "type": "n8n-nodes-base.graphql",
+        "onError": "continueErrorOutput",
+        "credentials": { "httpBearerAuth": { "id": "cred-gql-1", "name": "GraphQL API Bearer" } },
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "requestMethod": "POST",
+          "query": "mutation { updateSecret { ok } }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "FetchUser", "type": "main", "index": 0 }]] },
+      "FetchUser": { "main": [[{ "node": "RestrictedMutation", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [{ "userId": "usr-42" }],
+  "expected": {
+    "node_outputs": {
+      "FetchUser": [[
+        { "data": { "user": { "id": "usr-42", "name": "Ada Lovelace", "plan": "enterprise" } } }
+      ]],
+      "RestrictedMutation": [
+        [],
+        [{ "error": "GraphQL error: Field 'secret' is restricted" }]
+      ]
+    },
+    "errors_count": 1,
+    "error_substrings": ["Field 'secret' is restricted"],
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "headers": { "Authorization": "[REDACTED]" },
+        "wire_headers": { "Authorization": "Bearer gql_secret_token_9988" },
+        "body": {
+          "operationName": "GetUser",
+          "query": "query GetUser($id: ID!) { user(id: $id) { id name plan } }",
+          "variables": { "id": "usr-42" }
+        },
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "headers": { "Authorization": "[REDACTED]" },
+        "wire_headers": { "Authorization": "Bearer gql_secret_token_9988" },
+        "status": 200
+      }
+    ]
+  }
+}

@@ -7,8 +7,18 @@ use std::collections::BTreeMap;
 
 /// Default instruction budget per Code node invocation to prevent infinite loops.
 pub const DEFAULT_CODE_MAX_INSTRUCTIONS: usize = 100_000;
+/// Hard cap on any single JS string allocation inside the Code sandbox (1 MiB).
+pub const DEFAULT_CODE_MAX_STRING_BYTES: usize = 1024 * 1024;
+/// Hard cumulative string/buffer allocation cap per Code node invocation (4 MiB).
+pub const DEFAULT_CODE_MAX_ALLOC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARRAY_LEN: usize = 100_000;
+const MAX_REGEX_SIZE_BYTES: usize = 256 * 1024;
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_CALL_DEPTH: usize = 64;
+
+fn is_forbidden_proto_key(key: &str) -> bool {
+    matches!(key, "__proto__" | "prototype" | "constructor")
+}
 
 /// Executes an `n8n-nodes-base.code` (or legacy `function` / `functionItem`) node
 /// inside a deterministic, pure-Rust sandboxed JavaScript interpreter.
@@ -1944,6 +1954,8 @@ struct Runtime<'a> {
     scopes: Vec<BTreeMap<String, JsVal>>,
     budget: usize,
     max_instructions: usize,
+    alloc_bytes: usize,
+    max_alloc_bytes: usize,
     call_depth: usize,
 }
 
@@ -2023,6 +2035,8 @@ impl<'a> Runtime<'a> {
             scopes: vec![globals],
             budget,
             max_instructions,
+            alloc_bytes: 0,
+            max_alloc_bytes: DEFAULT_CODE_MAX_ALLOC_BYTES,
             call_depth: 0,
         }
     }
@@ -2035,6 +2049,34 @@ impl<'a> Runtime<'a> {
             });
         }
         self.budget -= 1;
+        Ok(())
+    }
+
+    fn reserve_bytes(&mut self, bytes: usize) -> Result<(), EngineError> {
+        if bytes > DEFAULT_CODE_MAX_STRING_BYTES {
+            return Err(EngineError::CodeSandboxMemoryExceeded {
+                node: self.node_name.to_string(),
+                max_bytes: DEFAULT_CODE_MAX_STRING_BYTES,
+            });
+        }
+        let next = self.alloc_bytes.saturating_add(bytes);
+        if next > self.max_alloc_bytes {
+            return Err(EngineError::CodeSandboxMemoryExceeded {
+                node: self.node_name.to_string(),
+                max_bytes: self.max_alloc_bytes,
+            });
+        }
+        self.alloc_bytes = next;
+        Ok(())
+    }
+
+    fn check_array_len(&self, len: usize) -> Result<(), EngineError> {
+        if len > MAX_ARRAY_LEN {
+            return Err(EngineError::CodeSandboxMemoryExceeded {
+                node: self.node_name.to_string(),
+                max_bytes: self.max_alloc_bytes,
+            });
+        }
         Ok(())
     }
 
@@ -2397,10 +2439,15 @@ impl<'a> Runtime<'a> {
                 let mut out = String::new();
                 for p in parts {
                     match p {
-                        TemplateExprPart::Lit(l) => out.push_str(l),
+                        TemplateExprPart::Lit(l) => {
+                            self.reserve_bytes(l.len())?;
+                            out.push_str(l);
+                        }
                         TemplateExprPart::Expr(e) => {
                             let v = self.eval_expr(e)?;
-                            out.push_str(&v.to_js_string());
+                            let s = v.to_js_string();
+                            self.reserve_bytes(out.len().saturating_add(s.len()))?;
+                            out.push_str(&s);
                         }
                     }
                 }
@@ -2410,9 +2457,13 @@ impl<'a> Runtime<'a> {
                 let mut out = Vec::new();
                 for el in elems {
                     match el {
-                        ArrElem::Item(e) => out.push(self.eval_expr(e)?),
+                        ArrElem::Item(e) => {
+                            out.push(self.eval_expr(e)?);
+                            self.check_array_len(out.len())?;
+                        }
                         ArrElem::Spread(e) => {
                             if let JsVal::Array(arr) = self.eval_expr(e)? {
+                                self.check_array_len(out.len().saturating_add(arr.len()))?;
                                 out.extend(arr);
                             }
                         }
@@ -2427,12 +2478,16 @@ impl<'a> Runtime<'a> {
                         ObjEntry::Prop(k, v) => {
                             let ks = self.eval_expr(k)?.to_js_string();
                             let vv = self.eval_expr(v)?;
-                            out.insert(ks, vv);
+                            if !is_forbidden_proto_key(&ks) {
+                                out.insert(ks, vv);
+                            }
                         }
                         ObjEntry::Spread(e) => {
                             if let JsVal::Object(map) = self.eval_expr(e)? {
                                 for (k, v) in map {
-                                    out.insert(k, v);
+                                    if !is_forbidden_proto_key(&k) {
+                                        out.insert(k, v);
+                                    }
                                 }
                             }
                         }
@@ -2472,7 +2527,7 @@ impl<'a> Runtime<'a> {
                     AssignOp::Set => rhs,
                     AssignOp::Add => {
                         let cur = self.eval_expr(target)?;
-                        js_add(&cur, &rhs)
+                        self.js_add_checked(&cur, &rhs)?
                     }
                     AssignOp::Sub => JsVal::Number(self.eval_expr(target)?.to_f64() - rhs.to_f64()),
                     AssignOp::Mul => JsVal::Number(self.eval_expr(target)?.to_f64() * rhs.to_f64()),
@@ -2638,7 +2693,7 @@ impl<'a> Runtime<'a> {
         let l = self.eval_expr(lhs)?;
         let r = self.eval_expr(rhs)?;
         Ok(match op {
-            BinOp::Add => js_add(&l, &r),
+            BinOp::Add => self.js_add_checked(&l, &r)?,
             BinOp::Sub => JsVal::Number(l.to_f64() - r.to_f64()),
             BinOp::Mul => JsVal::Number(l.to_f64() * r.to_f64()),
             BinOp::Div => JsVal::Number(l.to_f64() / r.to_f64()),
@@ -2677,6 +2732,9 @@ impl<'a> Runtime<'a> {
     }
 
     fn get_property(&self, obj: &JsVal, prop: &str) -> JsVal {
+        if is_forbidden_proto_key(prop) {
+            return JsVal::Undefined;
+        }
         match obj {
             JsVal::Object(map) => map.get(prop).cloned().unwrap_or(JsVal::Undefined),
             JsVal::Array(arr) if prop == "length" => JsVal::Number(arr.len() as f64),
@@ -2720,6 +2778,9 @@ impl<'a> Runtime<'a> {
             }
             JsVal::Object(map) => {
                 let k = idx.to_js_string();
+                if is_forbidden_proto_key(&k) {
+                    return JsVal::Undefined;
+                }
                 map.get(&k).cloned().unwrap_or(JsVal::Undefined)
             }
             JsVal::Str(s) => {
@@ -2955,6 +3016,7 @@ impl<'a> Runtime<'a> {
             }),
             JsVal::Date(ms) => Ok(self.call_date_method(ms, method)),
             JsVal::Regex(ref pat, ref flags) => {
+                self.tick()?;
                 let re = build_js_regex(pat, flags).map_err(|e| self.err(e))?;
                 let target = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 Ok(match method {
@@ -3004,9 +3066,10 @@ impl<'a> Runtime<'a> {
             "JSON" => match method {
                 "parse" => {
                     let s = args.first().map(JsVal::to_js_string).unwrap_or_default();
+                    self.reserve_bytes(s.len())?;
                     let parsed: Value = serde_json::from_str(&s)
                         .map_err(|e| self.err(format!("JSON.parse error: {e}")))?;
-                    Ok(JsVal::from_json(&parsed))
+                    Ok(strip_proto_keys_js(JsVal::from_json(&parsed)))
                 }
                 "stringify" => {
                     let v = args.first().cloned().unwrap_or(JsVal::Undefined);
@@ -3017,6 +3080,7 @@ impl<'a> Runtime<'a> {
                     } else {
                         serde_json::to_string(&json_v).unwrap_or_default()
                     };
+                    self.reserve_bytes(out.len())?;
                     Ok(JsVal::Str(out))
                 }
                 _ => Err(self.err(format!("unknown JSON.{method}"))),
@@ -3076,7 +3140,10 @@ impl<'a> Runtime<'a> {
                         for entry in entries {
                             if let JsVal::Array(pair) = entry {
                                 if let (Some(k), Some(v)) = (pair.first(), pair.get(1)) {
-                                    out.insert(k.to_js_string(), v.clone());
+                                    let ks = k.to_js_string();
+                                    if !is_forbidden_proto_key(&ks) {
+                                        out.insert(ks, v.clone());
+                                    }
                                 }
                             }
                         }
@@ -3091,12 +3158,15 @@ impl<'a> Runtime<'a> {
                     for src in args.iter().skip(1) {
                         if let JsVal::Object(m) = src {
                             for (k, v) in m {
-                                out.insert(k.clone(), v.clone());
+                                if !is_forbidden_proto_key(k) {
+                                    out.insert(k.clone(), v.clone());
+                                }
                             }
                         }
                     }
                     JsVal::Object(out)
                 }
+                "freeze" => args.first().cloned().unwrap_or(JsVal::Undefined),
                 "hasOwn" => {
                     let key = args.get(1).map(JsVal::to_js_string).unwrap_or_default();
                     let has = match args.first() {
@@ -3185,10 +3255,35 @@ impl<'a> Runtime<'a> {
                 } else {
                     return Err(self.err("Reduce of empty array with no initial value"));
                 };
+                let arr_snap = JsVal::Array(arr.clone());
                 for (i, el) in arr.iter().enumerate().skip(start_idx) {
                     self.tick()?;
-                    acc =
-                        self.invoke_callable(&cb, vec![acc, el.clone(), JsVal::Number(i as f64)])?;
+                    acc = self.invoke_callable(
+                        &cb,
+                        vec![acc, el.clone(), JsVal::Number(i as f64), arr_snap.clone()],
+                    )?;
+                }
+                Ok(acc)
+            }
+            "reduceRight" => {
+                let cb = args.first().cloned().unwrap_or(JsVal::Undefined);
+                if arr.is_empty() && args.get(1).is_none() {
+                    return Err(self.err("Reduce of empty array with no initial value"));
+                }
+                let arr_snap = JsVal::Array(arr.clone());
+                let (mut acc, end_skip) = if let Some(init) = args.get(1) {
+                    (init.clone(), 0usize)
+                } else if let Some(last) = arr.last() {
+                    (last.clone(), 1usize)
+                } else {
+                    return Err(self.err("Reduce of empty array with no initial value"));
+                };
+                for (i, el) in arr.iter().enumerate().rev().skip(end_skip) {
+                    self.tick()?;
+                    acc = self.invoke_callable(
+                        &cb,
+                        vec![acc, el.clone(), JsVal::Number(i as f64), arr_snap.clone()],
+                    )?;
                 }
                 Ok(acc)
             }
@@ -3260,8 +3355,14 @@ impl<'a> Runtime<'a> {
                     let mapped =
                         self.invoke_callable(&cb, vec![el.clone(), JsVal::Number(i as f64)])?;
                     match mapped {
-                        JsVal::Array(sub) => out.extend(sub),
-                        other => out.push(other),
+                        JsVal::Array(sub) => {
+                            self.check_array_len(out.len().saturating_add(sub.len()))?;
+                            out.extend(sub);
+                        }
+                        other => {
+                            out.push(other);
+                            self.check_array_len(out.len())?;
+                        }
                     }
                 }
                 Ok(JsVal::Array(out))
@@ -3270,8 +3371,14 @@ impl<'a> Runtime<'a> {
                 let mut out = Vec::new();
                 for el in arr.iter() {
                     match el {
-                        JsVal::Array(sub) => out.extend(sub.iter().cloned()),
-                        other => out.push(other.clone()),
+                        JsVal::Array(sub) => {
+                            self.check_array_len(out.len().saturating_add(sub.len()))?;
+                            out.extend(sub.iter().cloned());
+                        }
+                        other => {
+                            out.push(other.clone());
+                            self.check_array_len(out.len())?;
+                        }
                     }
                 }
                 Ok(JsVal::Array(out))
@@ -3295,15 +3402,19 @@ impl<'a> Runtime<'a> {
                     .filter(|v| !matches!(v, JsVal::Undefined))
                     .map(JsVal::to_js_string)
                     .unwrap_or_else(|| ",".to_string());
-                let joined = arr
+                let parts: Vec<String> = arr
                     .iter()
                     .map(|el| match el {
                         JsVal::Null | JsVal::Undefined => String::new(),
                         other => other.to_js_string(),
                     })
-                    .collect::<Vec<_>>()
-                    .join(&sep);
-                Ok(JsVal::Str(joined))
+                    .collect();
+                let sep_bytes = sep.len().saturating_mul(parts.len().saturating_sub(1));
+                let content_bytes: usize = parts
+                    .iter()
+                    .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+                self.reserve_bytes(content_bytes.saturating_add(sep_bytes))?;
+                Ok(JsVal::Str(parts.join(&sep)))
             }
             "slice" => {
                 let len = arr.len() as isize;
@@ -3325,13 +3436,20 @@ impl<'a> Runtime<'a> {
                 let mut out = arr.clone();
                 for a in args {
                     match a {
-                        JsVal::Array(sub) => out.extend(sub),
-                        other => out.push(other),
+                        JsVal::Array(sub) => {
+                            self.check_array_len(out.len().saturating_add(sub.len()))?;
+                            out.extend(sub);
+                        }
+                        other => {
+                            out.push(other);
+                            self.check_array_len(out.len())?;
+                        }
                     }
                 }
                 Ok(JsVal::Array(out))
             }
             "push" => {
+                self.check_array_len(arr.len().saturating_add(args.len()))?;
                 for a in args {
                     arr.push(a);
                 }
@@ -3354,6 +3472,7 @@ impl<'a> Runtime<'a> {
                 Ok(shifted)
             }
             "unshift" => {
+                self.check_array_len(arr.len().saturating_add(args.len()))?;
                 let mut next = args;
                 next.append(arr);
                 let new_len = next.len() as f64;
@@ -3400,11 +3519,12 @@ impl<'a> Runtime<'a> {
     }
 
     fn call_string_method(
-        &self,
+        &mut self,
         s: &str,
         method: &str,
         args: Vec<JsVal>,
     ) -> Result<JsVal, EngineError> {
+        self.tick()?;
         let chars: Vec<char> = s.chars().collect();
         let len = chars.len() as isize;
         Ok(match method {
@@ -3494,15 +3614,43 @@ impl<'a> Runtime<'a> {
             "replaceAll" => {
                 let pat = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 let rep = args.get(1).map(JsVal::to_js_string).unwrap_or_default();
+                let est = if pat.is_empty() {
+                    s.len()
+                        .saturating_add(rep.len().saturating_mul(chars.len().saturating_add(1)))
+                } else {
+                    let matches = s.matches(&pat).count();
+                    s.len()
+                        .saturating_sub(matches.saturating_mul(pat.len()))
+                        .saturating_add(matches.saturating_mul(rep.len()))
+                };
+                self.reserve_bytes(est)?;
                 JsVal::Str(s.replace(&pat, &rep))
             }
             "repeat" => {
-                let count =
-                    (args.first().map(JsVal::to_f64).unwrap_or(0.0).max(0.0) as usize).min(10_000);
+                let raw_count = args.first().map(JsVal::to_f64).unwrap_or(0.0);
+                if !raw_count.is_finite() || raw_count < 0.0 {
+                    return Err(self.err("Invalid count value for String.prototype.repeat"));
+                }
+                let count = raw_count as usize;
+                let total_bytes =
+                    s.len()
+                        .checked_mul(count)
+                        .ok_or(EngineError::CodeSandboxMemoryExceeded {
+                            node: self.node_name.to_string(),
+                            max_bytes: DEFAULT_CODE_MAX_STRING_BYTES,
+                        })?;
+                self.reserve_bytes(total_bytes)?;
                 JsVal::Str(s.repeat(count))
             }
             "padStart" => {
-                let target_len = args.first().map(JsVal::to_f64).unwrap_or(0.0).max(0.0) as usize;
+                let raw_target = args.first().map(JsVal::to_f64).unwrap_or(0.0);
+                if !raw_target.is_finite() || raw_target > (DEFAULT_CODE_MAX_STRING_BYTES as f64) {
+                    return Err(EngineError::CodeSandboxMemoryExceeded {
+                        node: self.node_name.to_string(),
+                        max_bytes: DEFAULT_CODE_MAX_STRING_BYTES,
+                    });
+                }
+                let target_len = raw_target.max(0.0) as usize;
                 let pad = args
                     .get(1)
                     .map(JsVal::to_js_string)
@@ -3513,12 +3661,20 @@ impl<'a> Runtime<'a> {
                     JsVal::Str(s.to_string())
                 } else {
                     let needed = target_len - cur;
+                    self.reserve_bytes(s.len().saturating_add(needed.saturating_mul(4)))?;
                     let prefix: String = pad.chars().cycle().take(needed).collect();
                     JsVal::Str(format!("{prefix}{s}"))
                 }
             }
             "padEnd" => {
-                let target_len = args.first().map(JsVal::to_f64).unwrap_or(0.0).max(0.0) as usize;
+                let raw_target = args.first().map(JsVal::to_f64).unwrap_or(0.0);
+                if !raw_target.is_finite() || raw_target > (DEFAULT_CODE_MAX_STRING_BYTES as f64) {
+                    return Err(EngineError::CodeSandboxMemoryExceeded {
+                        node: self.node_name.to_string(),
+                        max_bytes: DEFAULT_CODE_MAX_STRING_BYTES,
+                    });
+                }
+                let target_len = raw_target.max(0.0) as usize;
                 let pad = args
                     .get(1)
                     .map(JsVal::to_js_string)
@@ -3529,6 +3685,7 @@ impl<'a> Runtime<'a> {
                     JsVal::Str(s.to_string())
                 } else {
                     let needed = target_len - cur;
+                    self.reserve_bytes(s.len().saturating_add(needed.saturating_mul(4)))?;
                     let suffix: String = pad.chars().cycle().take(needed).collect();
                     JsVal::Str(format!("{s}{suffix}"))
                 }
@@ -3589,6 +3746,36 @@ impl<'a> Runtime<'a> {
             _ => JsVal::Undefined,
         }
     }
+    fn js_add_checked(&mut self, l: &JsVal, r: &JsVal) -> Result<JsVal, EngineError> {
+        if matches!(l, JsVal::Str(_)) || matches!(r, JsVal::Str(_)) {
+            let ls = l.to_js_string();
+            let rs = r.to_js_string();
+            let total = ls.len().saturating_add(rs.len());
+            self.reserve_bytes(total)?;
+            let mut out = String::with_capacity(total);
+            out.push_str(&ls);
+            out.push_str(&rs);
+            Ok(JsVal::Str(out))
+        } else {
+            Ok(JsVal::Number(l.to_f64() + r.to_f64()))
+        }
+    }
+}
+
+fn strip_proto_keys_js(val: JsVal) -> JsVal {
+    match val {
+        JsVal::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                if !is_forbidden_proto_key(&k) {
+                    out.insert(k, strip_proto_keys_js(v));
+                }
+            }
+            JsVal::Object(out)
+        }
+        JsVal::Array(arr) => JsVal::Array(arr.into_iter().map(strip_proto_keys_js).collect()),
+        other => other,
+    }
 }
 
 fn wrap_n8n_js_item(v: &Value) -> JsVal {
@@ -3600,7 +3787,10 @@ fn wrap_n8n_js_item(v: &Value) -> JsVal {
 fn set_prop_on(target: &mut JsVal, key: &JsVal, val: JsVal) {
     match target {
         JsVal::Object(map) => {
-            map.insert(key.to_js_string(), val);
+            let ks = key.to_js_string();
+            if !is_forbidden_proto_key(&ks) {
+                map.insert(ks, val);
+            }
         }
         JsVal::Array(arr) => {
             let idx = key.to_f64();
@@ -3610,7 +3800,7 @@ fn set_prop_on(target: &mut JsVal, key: &JsVal, val: JsVal) {
                     if let Some(slot) = arr.get_mut(u) {
                         *slot = val;
                     }
-                } else if u == arr.len() {
+                } else if u == arr.len() && u < MAX_ARRAY_LEN {
                     arr.push(val);
                 }
             }
@@ -3622,14 +3812,6 @@ fn set_prop_on(target: &mut JsVal, key: &JsVal, val: JsVal) {
 fn normalize_slice_idx(idx: isize, len: isize) -> usize {
     let adjusted = if idx < 0 { len + idx } else { idx };
     adjusted.clamp(0, len) as usize
-}
-
-fn js_add(l: &JsVal, r: &JsVal) -> JsVal {
-    if matches!(l, JsVal::Str(_)) || matches!(r, JsVal::Str(_)) {
-        JsVal::Str(format!("{}{}", l.to_js_string(), r.to_js_string()))
-    } else {
-        JsVal::Number(l.to_f64() + r.to_f64())
-    }
 }
 
 fn strict_eq(l: &JsVal, r: &JsVal) -> bool {
@@ -3666,6 +3848,8 @@ fn build_js_regex(pat: &str, flags: &str) -> Result<Regex, String> {
         .case_insensitive(flags.contains('i'))
         .multi_line(flags.contains('m'))
         .dot_matches_new_line(flags.contains('s'))
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
         .build()
         .map_err(|e| format!("invalid regex '/{pat}/{flags}': {e}"))
 }

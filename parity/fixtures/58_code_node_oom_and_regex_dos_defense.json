@@ -1,0 +1,60 @@
+{
+  "options": {
+    "max_code_instructions": 5000
+  },
+  "workflow": {
+    "name": "Code Node OOM & Regex/Loop DoS Defense",
+    "nodes": [
+      { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+      {
+        "id": "2",
+        "name": "GiantStringAttack",
+        "type": "n8n-nodes-base.code",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "let s = 'A'.repeat(1024);\nfor (let i = 0; i < 30; i++) { s = s + s; }\nreturn [{ json: { len: s.length } }];"
+        }
+      },
+      {
+        "id": "3",
+        "name": "RegexBacktrackSafe",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "const re = /(a+)+$/;\nconst input = 'a'.repeat(500) + '!';\nreturn [{ json: { matched: re.test(input), guarded: true } }];"
+        }
+      },
+      {
+        "id": "4",
+        "name": "NestedLoopDos",
+        "type": "n8n-nodes-base.code",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "runOnceForAllItems",
+          "jsCode": "let c = 0;\nfor (let i = 0; i < 500; i++) { for (let j = 0; j < 500; j++) { c++; } }\nreturn [{ json: { c } }];"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          { "node": "GiantStringAttack", "type": "main", "index": 0 },
+          { "node": "RegexBacktrackSafe", "type": "main", "index": 0 },
+          { "node": "NestedLoopDos", "type": "main", "index": 0 }
+        ]]
+      }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "RegexBacktrackSafe": [[{ "matched": false, "guarded": true }]]
+    },
+    "errors_count": 2,
+    "error_substrings": [
+      "code sandbox memory limit",
+      "code sandbox instruction budget (5000) exceeded"
+    ]
+  }
+}

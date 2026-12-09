@@ -7,18 +7,20 @@ use crate::expr::{
     set_dot_path, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta,
 };
 use crate::http_client::{
-    execute_http_request, percent_encode, HttpRequestSpec, RecordedHttpRequest,
+    execute_http_request_with_policy, percent_encode, HttpRequestSpec, HttpSecurityPolicy,
+    RecordedHttpRequest,
 };
 use crate::nodes_ext::{
     exec_compare_datasets, exec_crypto, exec_csv_node, exec_date_time, exec_html,
-    exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WebhookResponseSpec,
+    exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WaitResumeToken,
+    WebhookResponseSpec,
 };
 use crate::nodes_pass3::{
     exec_compression, exec_convert_to_file, exec_email_send, exec_jwt, exec_markdown,
     exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, RecordedEmail,
     SqlConnectionPool,
 };
-use crate::storage::CredentialRecord;
+use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::workflow::{OnErrorMode, WorkflowNode};
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -31,6 +33,7 @@ pub struct NodeExecOutcome {
     pub http_requests: Vec<RecordedHttpRequest>,
     pub sent_emails: Vec<RecordedEmail>,
     pub webhook_response: Option<WebhookResponseSpec>,
+    pub pending_resume: Option<WaitResumeToken>,
 }
 
 impl NodeExecOutcome {
@@ -41,6 +44,7 @@ impl NodeExecOutcome {
             http_requests: Vec::new(),
             sent_emails: Vec::new(),
             webhook_response: None,
+            pending_resume: None,
         }
     }
 
@@ -51,6 +55,7 @@ impl NodeExecOutcome {
             http_requests: Vec::new(),
             sent_emails: Vec::new(),
             webhook_response: None,
+            pending_resume: None,
         }
     }
 }
@@ -146,6 +151,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
             sql_pool,
             options.sql_db_path.as_deref(),
             &options.credentials,
+            options.live_postgres,
         ),
         "n8n-nodes-base.summarize" => exec_summarize(node, &primary_items),
         "n8n-nodes-base.renameKeys" => exec_rename_keys(node, &primary_items),
@@ -160,8 +166,23 @@ pub(crate) fn execute_builtin_node_with_runtime(
             meta,
             &options.credentials,
         ),
-        "n8n-nodes-base.wait" => exec_wait(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.wait" => exec_wait(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            options.resume_webhook_token.as_deref(),
+            options.resume_webhook_payload.as_ref(),
+        ),
         "n8n-nodes-base.compareDatasets" => exec_compare_datasets(node, inputs),
+        "n8n-nodes-base.graphql" => exec_graphql(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+        ),
 
         "n8n-nodes-base.set" | "n8n-nodes-base.editFields" => {
             exec_set(node, &primary_items, node_outputs, meta)
@@ -181,6 +202,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
             node_outputs,
             meta,
             &options.credentials,
+            &options.http_security_policy,
         ),
         "n8n-nodes-base.stopAndError" => {
             exec_stop_and_error(node, &primary_items, node_outputs, meta)
@@ -1275,6 +1297,7 @@ fn exec_http_request(
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     meta: Option<&ExprRuntimeMeta>,
     credentials: &BTreeMap<String, CredentialRecord>,
+    security_policy: &HttpSecurityPolicy,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
@@ -1418,19 +1441,22 @@ fn exec_http_request(
             timeout_ms,
         };
 
+        let logged_url = redact_credential_secrets(&spec.url, credentials);
+
         for attempt in 1..=max_tries {
-            match execute_http_request(&spec) {
+            match execute_http_request_with_policy(&spec, security_policy) {
                 Ok(resp) if resp.status < 400 || never_error => {
+                    let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
                         method: spec.method.clone(),
-                        url: spec.url.clone(),
+                        url: logged_url.clone(),
                         headers: logged_headers.clone(),
                         query: spec.query.clone(),
                         body: spec.body_json.clone(),
                         status: Some(resp.status),
-                        response_body: Some(resp.body_json.clone()),
+                        response_body: Some(safe_resp_body),
                         error: None,
                     });
 
@@ -1455,17 +1481,21 @@ fn exec_http_request(
                     break;
                 }
                 Ok(resp) => {
-                    let err_msg = format!("HTTP request failed with status {}", resp.status);
+                    let err_msg = redact_credential_secrets(
+                        &format!("HTTP request failed with status {}", resp.status),
+                        credentials,
+                    );
+                    let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
                         method: spec.method.clone(),
-                        url: spec.url.clone(),
+                        url: logged_url.clone(),
                         headers: logged_headers.clone(),
                         query: spec.query.clone(),
                         body: spec.body_json.clone(),
                         status: Some(resp.status),
-                        response_body: Some(resp.body_json),
+                        response_body: Some(safe_resp_body),
                         error: Some(err_msg.clone()),
                     });
                     if attempt < max_tries && is_retryable_http_status(resp.status) {
@@ -1489,12 +1519,17 @@ fn exec_http_request(
                     break;
                 }
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let is_policy_block = matches!(
+                        e,
+                        EngineError::SsrfBlocked { .. }
+                            | EngineError::HttpResponseLimitExceeded { .. }
+                    );
+                    let err_msg = redact_credential_secrets(&e.to_string(), credentials);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
                         method: spec.method.clone(),
-                        url: spec.url.clone(),
+                        url: logged_url.clone(),
                         headers: logged_headers.clone(),
                         query: spec.query.clone(),
                         body: spec.body_json.clone(),
@@ -1502,7 +1537,7 @@ fn exec_http_request(
                         response_body: None,
                         error: Some(err_msg.clone()),
                     });
-                    if attempt < max_tries {
+                    if !is_policy_block && attempt < max_tries {
                         let delay_ms = base_wait_ms
                             .saturating_mul(1u64 << (attempt - 1).min(10))
                             .min(30_000);
@@ -1510,6 +1545,9 @@ fn exec_http_request(
                             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                         }
                         continue;
+                    }
+                    if is_policy_block && matches!(on_error, OnErrorMode::StopWorkflow) {
+                        return Err(e);
                     }
                     handle_item_error(
                         node,
@@ -1538,6 +1576,336 @@ fn exec_http_request(
         http_requests: recorded,
         sent_emails: Vec::new(),
         webhook_response: None,
+        pending_resume: None,
+    })
+}
+
+// ============================================================================
+// GraphQL Node (`n8n-nodes-base.graphql`)
+// ============================================================================
+
+fn exec_graphql(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
+    credentials: &BTreeMap<String, CredentialRecord>,
+    security_policy: &HttpSecurityPolicy,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let on_error = node.effective_on_error();
+    let injected_auth_headers = resolve_http_credential_headers(node, credentials);
+
+    let run_items: Vec<Value> = if items.is_empty() {
+        vec![Value::Object(Map::new())]
+    } else {
+        items.to_vec()
+    };
+
+    let mut regular_out = Vec::new();
+    let mut error_out = Vec::new();
+    let mut errors = Vec::new();
+    let mut recorded = Vec::new();
+
+    for (idx, item) in run_items.iter().enumerate() {
+        let ctx = ExprContext::new(item, &run_items, idx, node_outputs, meta);
+
+        let endpoint = params
+            .get("endpoint")
+            .or_else(|| params.get("url"))
+            .map(|v| evaluate_value(v, &ctx))
+            .transpose()?
+            .map(|v| value_to_string(&v))
+            .unwrap_or_default();
+
+        let method = params
+            .get("requestMethod")
+            .or_else(|| params.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("POST")
+            .trim()
+            .to_ascii_uppercase();
+
+        let query_str = params
+            .get("query")
+            .map(|v| evaluate_value(v, &ctx))
+            .transpose()?
+            .map(|v| value_to_string(&v))
+            .unwrap_or_default();
+
+        let operation_name = params
+            .get("operationName")
+            .map(|v| evaluate_value(v, &ctx))
+            .transpose()?
+            .map(|v| value_to_string(&v))
+            .filter(|s| !s.trim().is_empty());
+
+        let variables_val: Option<Value> = match params.get("variables") {
+            Some(v) => {
+                let ev = evaluate_value(v, &ctx)?;
+                match ev {
+                    Value::Null => None,
+                    Value::String(ref s) if s.trim().is_empty() => None,
+                    Value::String(ref s) => {
+                        Some(serde_json::from_str::<Value>(s).map_err(|e| {
+                            EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: format!("invalid GraphQL variables JSON: {e}"),
+                            }
+                        })?)
+                    }
+                    other => Some(other),
+                }
+            }
+            None => None,
+        };
+
+        let mut headers = BTreeMap::new();
+        if let Some(hlist) = params
+            .get("headerParametersUi")
+            .or_else(|| params.get("headerParameters"))
+            .and_then(|h| h.get("parameter").or_else(|| h.get("parameters")))
+            .and_then(Value::as_array)
+        {
+            for entry in hlist {
+                let k = value_to_string(&evaluate_value(
+                    entry.get("name").unwrap_or(&Value::Null),
+                    &ctx,
+                )?);
+                let v = value_to_string(&evaluate_value(
+                    entry.get("value").unwrap_or(&Value::Null),
+                    &ctx,
+                )?);
+                if !k.is_empty() {
+                    headers.insert(k, v);
+                }
+            }
+        } else if let Some(hmap) = params.get("headers").and_then(Value::as_object) {
+            for (k, v) in hmap {
+                headers.insert(k.clone(), value_to_string(&evaluate_value(v, &ctx)?));
+            }
+        }
+
+        let mut wire_headers = headers.clone();
+        let mut logged_headers = headers;
+        for (hk, hv) in &injected_auth_headers {
+            wire_headers.insert(hk.clone(), hv.clone());
+            logged_headers.insert(hk.clone(), "[REDACTED]".to_string());
+        }
+
+        let (query_params, body_str, body_json) = if method == "GET" {
+            let mut qp = BTreeMap::new();
+            qp.insert("query".to_string(), query_str.clone());
+            if let Some(ref vars) = variables_val {
+                qp.insert(
+                    "variables".to_string(),
+                    serde_json::to_string(vars).unwrap_or_default(),
+                );
+            }
+            if let Some(ref op) = operation_name {
+                qp.insert("operationName".to_string(), op.clone());
+            }
+            (qp, None, None)
+        } else {
+            if !wire_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"))
+            {
+                wire_headers.insert("Content-Type".to_string(), "application/json".to_string());
+                logged_headers.insert("Content-Type".to_string(), "application/json".to_string());
+            }
+            let mut gql_payload = Map::new();
+            gql_payload.insert("query".to_string(), Value::String(query_str.clone()));
+            if let Some(vars) = variables_val {
+                gql_payload.insert("variables".to_string(), vars);
+            }
+            if let Some(op) = operation_name {
+                gql_payload.insert("operationName".to_string(), Value::String(op));
+            }
+            let payload_val = Value::Object(gql_payload);
+            let serialized = serde_json::to_string(&payload_val).unwrap_or_default();
+            (BTreeMap::new(), Some(serialized), Some(payload_val))
+        };
+
+        let timeout_ms = params
+            .get("options")
+            .and_then(|o| o.get("timeout"))
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000);
+        let fail_on_gql_errors = params
+            .get("failOnErrors")
+            .or_else(|| params.get("options").and_then(|o| o.get("failOnErrors")))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let spec = HttpRequestSpec {
+            method: method.clone(),
+            url: endpoint.clone(),
+            headers: wire_headers,
+            query: query_params.clone(),
+            body: body_str,
+            body_json: body_json.clone(),
+            timeout_ms,
+        };
+        let logged_url = redact_credential_secrets(&endpoint, credentials);
+
+        match execute_http_request_with_policy(&spec, security_policy) {
+            Ok(resp) if resp.status < 400 => {
+                let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
+                let gql_errors = resp
+                    .body_json
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .filter(|arr| !arr.is_empty());
+
+                if let Some(err_arr) = gql_errors {
+                    let joined: Vec<String> = err_arr
+                        .iter()
+                        .map(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| e.to_string())
+                        })
+                        .collect();
+                    let err_msg = redact_credential_secrets(
+                        &format!("GraphQL error: {}", joined.join("; ")),
+                        credentials,
+                    );
+                    recorded.push(RecordedHttpRequest {
+                        node_name: node.name.clone(),
+                        item_index: idx,
+                        method: spec.method.clone(),
+                        url: logged_url,
+                        headers: logged_headers,
+                        query: query_params,
+                        body: body_json,
+                        status: Some(resp.status),
+                        response_body: Some(safe_resp_body),
+                        error: if fail_on_gql_errors {
+                            Some(err_msg.clone())
+                        } else {
+                            None
+                        },
+                    });
+                    if fail_on_gql_errors {
+                        handle_item_error(
+                            node,
+                            on_error,
+                            idx,
+                            err_msg,
+                            &mut regular_out,
+                            &mut error_out,
+                            &mut errors,
+                        )?;
+                    } else {
+                        regular_out.push(resp.body_json);
+                    }
+                } else {
+                    recorded.push(RecordedHttpRequest {
+                        node_name: node.name.clone(),
+                        item_index: idx,
+                        method: spec.method.clone(),
+                        url: logged_url,
+                        headers: logged_headers,
+                        query: query_params,
+                        body: body_json,
+                        status: Some(resp.status),
+                        response_body: Some(safe_resp_body),
+                        error: None,
+                    });
+                    let data_prop = params
+                        .get("dataPropertyName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let out_item = if let Some(prop) = data_prop {
+                        let mut m = Map::new();
+                        m.insert(prop.to_string(), resp.body_json);
+                        Value::Object(m)
+                    } else if resp.body_json.is_object() {
+                        resp.body_json
+                    } else {
+                        let mut m = Map::new();
+                        m.insert("data".to_string(), resp.body_json);
+                        Value::Object(m)
+                    };
+                    regular_out.push(out_item);
+                }
+            }
+            Ok(resp) => {
+                let err_msg = redact_credential_secrets(
+                    &format!("GraphQL HTTP request failed with status {}", resp.status),
+                    credentials,
+                );
+                recorded.push(RecordedHttpRequest {
+                    node_name: node.name.clone(),
+                    item_index: idx,
+                    method: spec.method.clone(),
+                    url: logged_url,
+                    headers: logged_headers,
+                    query: query_params,
+                    body: body_json,
+                    status: Some(resp.status),
+                    response_body: Some(redact_secrets_in_value(&resp.body_json, credentials)),
+                    error: Some(err_msg.clone()),
+                });
+                handle_item_error(
+                    node,
+                    on_error,
+                    idx,
+                    err_msg,
+                    &mut regular_out,
+                    &mut error_out,
+                    &mut errors,
+                )?;
+            }
+            Err(e) => {
+                let is_policy_block = matches!(
+                    e,
+                    EngineError::SsrfBlocked { .. } | EngineError::HttpResponseLimitExceeded { .. }
+                );
+                let err_msg = redact_credential_secrets(&e.to_string(), credentials);
+                recorded.push(RecordedHttpRequest {
+                    node_name: node.name.clone(),
+                    item_index: idx,
+                    method: spec.method.clone(),
+                    url: logged_url,
+                    headers: logged_headers,
+                    query: query_params,
+                    body: body_json,
+                    status: None,
+                    response_body: None,
+                    error: Some(err_msg.clone()),
+                });
+                if is_policy_block && matches!(on_error, OnErrorMode::StopWorkflow) {
+                    return Err(e);
+                }
+                handle_item_error(
+                    node,
+                    on_error,
+                    idx,
+                    err_msg,
+                    &mut regular_out,
+                    &mut error_out,
+                    &mut errors,
+                )?;
+            }
+        }
+    }
+
+    let outputs = if matches!(on_error, OnErrorMode::ContinueErrorOutput) {
+        vec![regular_out, error_out]
+    } else {
+        vec![regular_out]
+    };
+
+    Ok(NodeExecOutcome {
+        outputs,
+        errors,
+        http_requests: recorded,
+        sent_emails: Vec::new(),
+        webhook_response: None,
+        pending_resume: None,
     })
 }
 
@@ -1786,6 +2154,7 @@ fn exec_stop_and_error(
         http_requests: Vec::new(),
         sent_emails: Vec::new(),
         webhook_response: None,
+        pending_resume: None,
     })
 }
 

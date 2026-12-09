@@ -102,7 +102,30 @@ fn cli_serve_boots_ephemeral_server_handles_get_post_and_persists_sqlite() {
     assert!(list_str.contains("CLI Token"));
     assert!(!list_str.contains("secret-cli-token"));
 
-    // Boot `n8n-rs serve` on ephemeral port 0
+    // Test CLI `credentials rotate-key` cleanly re-encrypts DB to a new key
+    let rot_out = Command::new(bin)
+        .args([
+            "credentials",
+            "rotate-key",
+            "--db",
+            &db_path.to_string_lossy(),
+            "--old-key",
+            "cli-test-master-key",
+            "--new-key",
+            "cli-test-rotated-key-v2",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("credentials rotate-key failed: {e}"));
+    assert!(
+        rot_out.status.success(),
+        "rotate-key failed: {}",
+        String::from_utf8_lossy(&rot_out.stderr)
+    );
+    let rot_stdout = String::from_utf8_lossy(&rot_out.stdout);
+    assert!(rot_stdout.contains("Rotated encryption key for 1 credential(s)"));
+    assert!(!rot_stdout.contains("secret-cli-token"));
+
+    // Boot `n8n-rs serve` on ephemeral port 0 using the rotated key
     let mut child = Command::new(bin)
         .args([
             "serve",
@@ -113,7 +136,7 @@ fn cli_serve_boots_ephemeral_server_handles_get_post_and_persists_sqlite() {
             "--port",
             "0",
             "--encryption-key",
-            "cli-test-master-key",
+            "cli-test-rotated-key-v2",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
