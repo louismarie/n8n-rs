@@ -1,0 +1,1597 @@
+use crate::conditions::{eval_single_op, evaluate_condition_block, evaluate_node_conditions};
+use crate::error::EngineError;
+use crate::expr::{
+    compare_values, evaluate_string, evaluate_value, get_dot_path, is_truthy, number_to_value,
+    set_dot_path, value_to_f64, value_to_string, ExprContext,
+};
+use crate::http_client::{
+    execute_http_request, percent_encode, HttpRequestSpec, RecordedHttpRequest,
+};
+use crate::workflow::{OnErrorMode, WorkflowNode};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Output produced by executing a single node invocation.
+pub struct NodeExecOutcome {
+    pub outputs: Vec<Vec<Value>>,
+    pub errors: Vec<(Option<usize>, String)>,
+    pub http_requests: Vec<RecordedHttpRequest>,
+}
+
+impl NodeExecOutcome {
+    fn single(items: Vec<Value>) -> Self {
+        Self {
+            outputs: vec![items],
+            errors: Vec::new(),
+            http_requests: Vec::new(),
+        }
+    }
+
+    fn branches(outputs: Vec<Vec<Value>>) -> Self {
+        Self {
+            outputs,
+            errors: Vec::new(),
+            http_requests: Vec::new(),
+        }
+    }
+}
+
+/// Executes a built-in node (excluding `splitInBatches` loop orchestration, handled by the engine).
+pub fn execute_builtin_node(
+    node: &WorkflowNode,
+    inputs: &BTreeMap<usize, Vec<Value>>,
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    execute_builtin_node_with_limit(node, inputs, node_outputs, usize::MAX)
+}
+
+/// Executes a built-in node with an explicit hard upper bound on output items produced.
+pub fn execute_builtin_node_with_limit(
+    node: &WorkflowNode,
+    inputs: &BTreeMap<usize, Vec<Value>>,
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    max_items: usize,
+) -> Result<NodeExecOutcome, EngineError> {
+    let primary_items = inputs.get(&0).cloned().unwrap_or_default();
+
+    match node.node_type.as_str() {
+        "n8n-nodes-base.manualTrigger" | "n8n-nodes-base.webhook" | "n8n-nodes-base.noOp" => {
+            Ok(NodeExecOutcome::single(primary_items))
+        }
+
+        "n8n-nodes-base.set" => exec_set(node, &primary_items, node_outputs),
+        "n8n-nodes-base.if" => exec_if(node, &primary_items, node_outputs),
+        "n8n-nodes-base.switch" => exec_switch(node, &primary_items, node_outputs, max_items),
+        "n8n-nodes-base.filter" => exec_filter(node, &primary_items, node_outputs),
+        "n8n-nodes-base.sort" => exec_sort(node, &primary_items),
+        "n8n-nodes-base.limit" => exec_limit(node, &primary_items, node_outputs),
+        "n8n-nodes-base.removeDuplicates" => exec_remove_duplicates(node, &primary_items),
+        "n8n-nodes-base.splitOut" => exec_split_out(node, &primary_items, max_items),
+        "n8n-nodes-base.aggregate" => exec_aggregate(node, &primary_items),
+        "n8n-nodes-base.merge" => exec_merge(node, inputs, max_items),
+        "n8n-nodes-base.httpRequest" => exec_http_request(node, &primary_items, node_outputs),
+        "n8n-nodes-base.stopAndError" => exec_stop_and_error(node, &primary_items, node_outputs),
+
+        // Any other trigger or unknown passthrough node
+        other if other.to_ascii_lowercase().contains("trigger") => {
+            Ok(NodeExecOutcome::single(primary_items))
+        }
+        _ => Ok(NodeExecOutcome::single(primary_items)),
+    }
+}
+
+// ============================================================================
+// Set Node (v3 assignments + legacy typed values + simple map + keepOnlySet)
+// ============================================================================
+
+fn exec_set(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let dot_notation = params
+        .get("options")
+        .and_then(|o| o.get("dotNotation"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let keep_only_set = if let Some(k) = params.get("keepOnlySet").and_then(Value::as_bool) {
+        k
+    } else if let Some(inc_other) = params.get("includeOtherFields").and_then(Value::as_bool) {
+        !inc_other
+    } else if let Some(inc) = params.get("include").and_then(Value::as_str) {
+        inc == "none"
+    } else {
+        false
+    };
+
+    let include_mode = params.get("include").and_then(Value::as_str).unwrap_or("");
+    let selected_fields = parse_field_list(params.get("includeFields"));
+    let excluded_fields = parse_field_list(params.get("excludeFields"));
+
+    let mut mapped = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = ExprContext {
+            item,
+            items,
+            item_index: idx,
+            node_outputs,
+        };
+
+        let mut obj = if keep_only_set {
+            Map::new()
+        } else if include_mode == "selected" && !selected_fields.is_empty() {
+            let mut m = Map::new();
+            for f in &selected_fields {
+                if let Some(v) = get_dot_path(item, f) {
+                    set_dot_path(&mut m, f, v.clone(), dot_notation);
+                }
+            }
+            m
+        } else if include_mode == "except" && !excluded_fields.is_empty() {
+            let mut m = item.as_object().cloned().unwrap_or_else(Map::new);
+            for f in &excluded_fields {
+                m.remove(f);
+            }
+            m
+        } else {
+            item.as_object().cloned().unwrap_or_else(Map::new)
+        };
+
+        // 1. Set v3: parameters.assignments.assignments = [{ name, value, type }]
+        if let Some(assignments) = params
+            .get("assignments")
+            .and_then(|a| a.get("assignments"))
+            .and_then(Value::as_array)
+        {
+            for entry in assignments {
+                let raw_name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                let name_val = evaluate_string(raw_name, &ctx)?;
+                let field_name = value_to_string(&name_val);
+                if field_name.is_empty() {
+                    continue;
+                }
+                let raw_val = entry.get("value").unwrap_or(&Value::Null);
+                let mut evaluated = evaluate_value(raw_val, &ctx)?;
+                if let Some(ty) = entry.get("type").and_then(Value::as_str) {
+                    evaluated = coerce_set_type(evaluated, ty);
+                }
+                set_dot_path(&mut obj, &field_name, evaluated, dot_notation);
+            }
+        }
+
+        // 2. Legacy v1/v2 `values`: either typed buckets ({ string: [{name, value}], ... })
+        //    or direct key -> value map ({ tier: "={{ ... }}" }).
+        if let Some(vmap) = params.get("values").and_then(Value::as_object) {
+            for (k, v) in vmap {
+                if matches!(k.as_str(), "string" | "number" | "boolean")
+                    && is_legacy_typed_bucket(v)
+                {
+                    if let Some(entries) = v.as_array() {
+                        for entry in entries {
+                            let raw_name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+                            if raw_name.is_empty() {
+                                continue;
+                            }
+                            let raw_val = entry.get("value").unwrap_or(&Value::Null);
+                            let evaluated = evaluate_value(raw_val, &ctx)?;
+                            let coerced = coerce_set_type(evaluated, k);
+                            set_dot_path(&mut obj, raw_name, coerced, dot_notation);
+                        }
+                    }
+                } else {
+                    let evaluated = evaluate_value(v, &ctx)?;
+                    set_dot_path(&mut obj, k, evaluated, dot_notation);
+                }
+            }
+        }
+
+        mapped.push(Value::Object(obj));
+    }
+
+    Ok(NodeExecOutcome::single(mapped))
+}
+
+fn is_legacy_typed_bucket(v: &Value) -> bool {
+    let Some(arr) = v.as_array() else {
+        return false;
+    };
+    if arr.is_empty() {
+        return true;
+    }
+    arr.iter()
+        .all(|el| el.as_object().is_some_and(|o| o.contains_key("name")))
+}
+
+fn coerce_set_type(val: Value, ty: &str) -> Value {
+    match ty {
+        "string" => Value::String(value_to_string(&val)),
+        "number" => {
+            if val.is_number() {
+                val
+            } else {
+                number_to_value(value_to_f64(&val))
+            }
+        }
+        "boolean" => Value::Bool(is_truthy(&val)),
+        "array" => match val {
+            Value::Array(_) => val,
+            Value::String(ref s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| Value::Array(vec![val])),
+            other => Value::Array(vec![other]),
+        },
+        "object" => match val {
+            Value::Object(_) => val,
+            Value::String(ref s) => serde_json::from_str::<Value>(s)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or(val),
+            other => other,
+        },
+        _ => val,
+    }
+}
+
+// ============================================================================
+// IF Node
+// ============================================================================
+
+fn exec_if(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let mut yes = Vec::new();
+    let mut no = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = ExprContext {
+            item,
+            items,
+            item_index: idx,
+            node_outputs,
+        };
+        if evaluate_node_conditions(&node.parameters, &ctx)? {
+            yes.push(item.clone());
+        } else {
+            no.push(item.clone());
+        }
+    }
+    Ok(NodeExecOutcome::branches(vec![yes, no]))
+}
+
+// ============================================================================
+// Switch Node (v3 rules + v1/v2 rules + expression mode + fallback)
+// ============================================================================
+
+fn exec_switch(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    max_items: usize,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("rules");
+
+    if mode == "expression" {
+        let num_outputs = params
+            .get("numberOutputs")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 64) as usize;
+        let mut branches = vec![Vec::new(); num_outputs];
+        let output_expr = params.get("output").unwrap_or(&Value::Null);
+        for (idx, item) in items.iter().enumerate() {
+            let ctx = ExprContext {
+                item,
+                items,
+                item_index: idx,
+                node_outputs,
+            };
+            let out_val = evaluate_value(output_expr, &ctx)?;
+            let branch_idx = value_to_f64(&out_val) as usize;
+            if let Some(bucket) = branches.get_mut(branch_idx) {
+                bucket.push(item.clone());
+            }
+        }
+        return Ok(NodeExecOutcome::branches(branches));
+    }
+
+    // Switch v3: rules.values = [{ conditions: {...} }, ...]
+    if let Some(v3_rules) = params
+        .get("rules")
+        .and_then(|r| r.get("values"))
+        .and_then(Value::as_array)
+    {
+        let fallback_opt = params
+            .get("options")
+            .and_then(|o| o.get("fallbackOutput"))
+            .or_else(|| params.get("fallbackOutput"));
+        let all_matching = params
+            .get("options")
+            .and_then(|o| o.get("allMatchingOutputs"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let extra_fallback = fallback_opt.and_then(Value::as_str) == Some("extra");
+        let explicit_fallback = fallback_opt
+            .and_then(Value::as_i64)
+            .and_then(|n| usize::try_from(n).ok());
+
+        let total_outputs = v3_rules.len() + usize::from(extra_fallback);
+        let mut branches = vec![Vec::new(); total_outputs.max(1)];
+        let mut emitted = 0usize;
+
+        for (idx, item) in items.iter().enumerate() {
+            let ctx = ExprContext {
+                item,
+                items,
+                item_index: idx,
+                node_outputs,
+            };
+            let mut matched = false;
+            for (rule_idx, rule) in v3_rules.iter().enumerate() {
+                let cond_block = rule.get("conditions").unwrap_or(&Value::Null);
+                if evaluate_condition_block(cond_block, &ctx)? {
+                    if let Some(bucket) = branches.get_mut(rule_idx) {
+                        emitted = emitted.saturating_add(1);
+                        if emitted > max_items {
+                            return Err(EngineError::MaxItemsExceeded {
+                                max_items,
+                                actual_items: emitted,
+                                node: node.name.clone(),
+                            });
+                        }
+                        bucket.push(item.clone());
+                    }
+                    matched = true;
+                    if !all_matching {
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                if extra_fallback {
+                    if let Some(bucket) = branches.get_mut(v3_rules.len()) {
+                        emitted = emitted.saturating_add(1);
+                        if emitted > max_items {
+                            return Err(EngineError::MaxItemsExceeded {
+                                max_items,
+                                actual_items: emitted,
+                                node: node.name.clone(),
+                            });
+                        }
+                        bucket.push(item.clone());
+                    }
+                } else if let Some(fb_idx) = explicit_fallback {
+                    if let Some(bucket) = branches.get_mut(fb_idx) {
+                        emitted = emitted.saturating_add(1);
+                        if emitted > max_items {
+                            return Err(EngineError::MaxItemsExceeded {
+                                max_items,
+                                actual_items: emitted,
+                                node: node.name.clone(),
+                            });
+                        }
+                        bucket.push(item.clone());
+                    }
+                }
+            }
+        }
+        return Ok(NodeExecOutcome::branches(branches));
+    }
+
+    // Switch v1/v2: rules.rules = [{ operation, value2, output? }]
+    let v1_rules = params
+        .get("rules")
+        .and_then(|r| r.get("rules"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let data_type = params
+        .get("dataType")
+        .and_then(Value::as_str)
+        .unwrap_or("string");
+    let raw_v1 = params.get("value1").unwrap_or(&Value::Null);
+
+    let fallback_raw = params.get("fallbackOutput");
+    let extra_fallback = fallback_raw.and_then(Value::as_str) == Some("extra");
+    let explicit_fallback = fallback_raw
+        .and_then(Value::as_i64)
+        .and_then(|n| usize::try_from(n).ok());
+
+    let max_rule_out = v1_rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            r.get("output")
+                .and_then(Value::as_u64)
+                .map(|o| o as usize)
+                .unwrap_or(i)
+        })
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(1);
+    let fallback_slot = if extra_fallback {
+        Some(max_rule_out)
+    } else {
+        explicit_fallback
+    };
+    let total_outputs = max_rule_out
+        .max(fallback_slot.map(|s| s + 1).unwrap_or(0))
+        .max(1);
+    let mut branches = vec![Vec::new(); total_outputs];
+
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = ExprContext {
+            item,
+            items,
+            item_index: idx,
+            node_outputs,
+        };
+        let v1 = evaluate_value(raw_v1, &ctx)?;
+        let mut matched = false;
+        for (rule_idx, rule) in v1_rules.iter().enumerate() {
+            let op = rule
+                .get("operation")
+                .and_then(Value::as_str)
+                .unwrap_or("equal");
+            let v2 = evaluate_value(rule.get("value2").unwrap_or(&Value::Null), &ctx)?;
+            if eval_single_op(&v1, &v2, data_type, op, true)? {
+                let target_branch = rule
+                    .get("output")
+                    .and_then(Value::as_u64)
+                    .map(|o| o as usize)
+                    .unwrap_or(rule_idx);
+                if let Some(bucket) = branches.get_mut(target_branch) {
+                    bucket.push(item.clone());
+                }
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(fb_idx) = fallback_slot {
+                if let Some(bucket) = branches.get_mut(fb_idx) {
+                    bucket.push(item.clone());
+                }
+            }
+        }
+    }
+
+    Ok(NodeExecOutcome::branches(branches))
+}
+
+// ============================================================================
+// Filter Node
+// ============================================================================
+
+fn exec_filter(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let mut kept = Vec::new();
+    let mut discarded = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = ExprContext {
+            item,
+            items,
+            item_index: idx,
+            node_outputs,
+        };
+        if evaluate_node_conditions(&node.parameters, &ctx)? {
+            kept.push(item.clone());
+        } else {
+            discarded.push(item.clone());
+        }
+    }
+    Ok(NodeExecOutcome::branches(vec![kept, discarded]))
+}
+
+// ============================================================================
+// Sort Node
+// ============================================================================
+
+fn exec_sort(node: &WorkflowNode, items: &[Value]) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let mut specs: Vec<(String, bool)> = Vec::new(); // (fieldName, descending)
+
+    if let Some(fields) = params
+        .get("sortFieldsUi")
+        .and_then(|u| u.get("sortField"))
+        .and_then(Value::as_array)
+    {
+        for f in fields {
+            if let Some(name) = f.get("fieldName").and_then(Value::as_str) {
+                let desc = f.get("order").and_then(Value::as_str).is_some_and(|o| {
+                    o.eq_ignore_ascii_case("descending") || o.eq_ignore_ascii_case("desc")
+                });
+                specs.push((name.to_string(), desc));
+            }
+        }
+    } else if let Some(field) = params.get("field").and_then(Value::as_str) {
+        let desc = params
+            .get("order")
+            .and_then(Value::as_str)
+            .is_some_and(|o| {
+                o.eq_ignore_ascii_case("descending") || o.eq_ignore_ascii_case("desc")
+            });
+        specs.push((field.to_string(), desc));
+    }
+
+    let mut out = items.to_vec();
+    if !specs.is_empty() {
+        out.sort_by(|a, b| {
+            for (field, desc) in &specs {
+                let va = get_dot_path(a, field).unwrap_or(&Value::Null);
+                let vb = get_dot_path(b, field).unwrap_or(&Value::Null);
+                let ord = deterministic_value_cmp(va, vb);
+                if ord != std::cmp::Ordering::Equal {
+                    return if *desc { ord.reverse() } else { ord };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    Ok(NodeExecOutcome::single(out))
+}
+
+fn deterministic_value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Greater, // nulls sort last
+        (_, Value::Null) => std::cmp::Ordering::Less,
+        _ => compare_values(a, b).unwrap_or_else(|| value_to_string(a).cmp(&value_to_string(b))),
+    }
+}
+
+// ============================================================================
+// Limit Node
+// ============================================================================
+
+fn exec_limit(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let empty_item = Value::Null;
+    let ctx = ExprContext {
+        item: items.first().unwrap_or(&empty_item),
+        items,
+        item_index: 0,
+        node_outputs,
+    };
+    let max_items = match params.get("maxItems") {
+        Some(v) => {
+            let evaluated = evaluate_value(v, &ctx)?;
+            value_to_f64(&evaluated).max(0.0) as usize
+        }
+        None => 1,
+    };
+    let keep = params
+        .get("keep")
+        .and_then(Value::as_str)
+        .unwrap_or("firstItems");
+
+    let limited = if items.len() <= max_items {
+        items.to_vec()
+    } else if keep == "lastItems" {
+        let start = items.len().saturating_sub(max_items);
+        items.get(start..).unwrap_or(&[]).to_vec()
+    } else {
+        items.get(..max_items).unwrap_or(&[]).to_vec()
+    };
+
+    Ok(NodeExecOutcome::single(limited))
+}
+
+// ============================================================================
+// RemoveDuplicates Node
+// ============================================================================
+
+fn exec_remove_duplicates(
+    node: &WorkflowNode,
+    items: &[Value],
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let compare = params
+        .get("compare")
+        .and_then(Value::as_str)
+        .unwrap_or("allFields");
+    let fields_to_compare = parse_field_list(params.get("fieldsToCompare"));
+    let fields_to_exclude = parse_field_list(params.get("fieldsToExclude"));
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut kept = Vec::new();
+    let mut discarded = Vec::new();
+
+    for item in items {
+        let key_val = match compare {
+            "selectedFields" => {
+                let mut m = Map::new();
+                for f in &fields_to_compare {
+                    let v = get_dot_path(item, f).cloned().unwrap_or(Value::Null);
+                    m.insert(f.clone(), v);
+                }
+                Value::Object(m)
+            }
+            "allFieldsExcept" => {
+                let mut m = item.as_object().cloned().unwrap_or_else(Map::new);
+                for f in &fields_to_exclude {
+                    m.remove(f);
+                }
+                Value::Object(m)
+            }
+            _ => item.clone(),
+        };
+        let key = serde_json::to_string(&key_val).unwrap_or_default();
+        if seen.insert(key) {
+            kept.push(item.clone());
+        } else {
+            discarded.push(item.clone());
+        }
+    }
+
+    Ok(NodeExecOutcome::branches(vec![kept, discarded]))
+}
+
+// ============================================================================
+// SplitOut Node
+// ============================================================================
+
+fn exec_split_out(
+    node: &WorkflowNode,
+    items: &[Value],
+    max_items: usize,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let field = params
+        .get("fieldToSplitOut")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let include = params
+        .get("include")
+        .and_then(Value::as_str)
+        .unwrap_or("noOtherFields");
+    let fields_to_include = parse_field_list(params.get("fieldsToInclude"));
+    let dest_field = params
+        .get("options")
+        .and_then(|o| o.get("destinationFieldName"))
+        .and_then(Value::as_str)
+        .or_else(|| params.get("destinationFieldName").and_then(Value::as_str))
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(arr) = get_dot_path(item, field).and_then(Value::as_array) else {
+            continue;
+        };
+        if out.len().saturating_add(arr.len()) > max_items {
+            return Err(EngineError::MaxItemsExceeded {
+                max_items,
+                actual_items: out.len().saturating_add(arr.len()),
+                node: node.name.clone(),
+            });
+        }
+        for elem in arr {
+            let mut base = match include {
+                "allOtherFields" => {
+                    let mut m = item.as_object().cloned().unwrap_or_else(Map::new);
+                    m.remove(field);
+                    m
+                }
+                "selectedOtherFields" => {
+                    let mut m = Map::new();
+                    for f in &fields_to_include {
+                        if let Some(v) = get_dot_path(item, f) {
+                            set_dot_path(&mut m, f, v.clone(), true);
+                        }
+                    }
+                    m
+                }
+                _ => Map::new(),
+            };
+
+            if let Some(df) = dest_field {
+                base.insert(df.to_string(), elem.clone());
+                out.push(Value::Object(base));
+            } else if let Some(elem_obj) = elem.as_object() {
+                for (k, v) in elem_obj {
+                    base.insert(k.clone(), v.clone());
+                }
+                out.push(Value::Object(base));
+            } else {
+                let target_key = field.rsplit('.').next().unwrap_or(field);
+                let key = if target_key.is_empty() {
+                    "value"
+                } else {
+                    target_key
+                };
+                base.insert(key.to_string(), elem.clone());
+                out.push(Value::Object(base));
+            }
+        }
+    }
+
+    Ok(NodeExecOutcome::single(out))
+}
+
+// ============================================================================
+// Aggregate Node
+// ============================================================================
+
+fn exec_aggregate(node: &WorkflowNode, items: &[Value]) -> Result<NodeExecOutcome, EngineError> {
+    if items.is_empty() {
+        return Ok(NodeExecOutcome::single(Vec::new()));
+    }
+    let params = &node.parameters;
+    let mode = params
+        .get("aggregate")
+        .and_then(Value::as_str)
+        .unwrap_or("aggregateAllItemData");
+
+    if mode == "aggregateIndividualFields" {
+        let keep_missing = params
+            .get("options")
+            .and_then(|o| o.get("keepMissing"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let merge_lists = params
+            .get("options")
+            .and_then(|o| o.get("mergeLists"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut field_specs: Vec<(String, String)> = Vec::new();
+        if let Some(list) = params
+            .get("fieldsToAggregate")
+            .and_then(|f| f.get("fieldToAggregate"))
+            .and_then(Value::as_array)
+        {
+            for entry in list {
+                let src = entry
+                    .get("fieldToAggregate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if src.is_empty() {
+                    continue;
+                }
+                let rename = entry
+                    .get("renameField")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let out_name = if rename {
+                    entry
+                        .get("outputFieldName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(src)
+                } else {
+                    src
+                };
+                field_specs.push((src.to_string(), out_name.to_string()));
+            }
+        }
+
+        let mut agg = Map::new();
+        for (src, out_name) in field_specs {
+            let mut vals = Vec::new();
+            for item in items {
+                match get_dot_path(item, &src) {
+                    Some(v) if !v.is_null() => {
+                        if merge_lists {
+                            if let Some(arr) = v.as_array() {
+                                vals.extend(arr.iter().cloned());
+                            } else {
+                                vals.push(v.clone());
+                            }
+                        } else {
+                            vals.push(v.clone());
+                        }
+                    }
+                    _ => {
+                        if keep_missing {
+                            vals.push(Value::Null);
+                        }
+                    }
+                }
+            }
+            agg.insert(out_name, Value::Array(vals));
+        }
+
+        return Ok(NodeExecOutcome::single(vec![Value::Object(agg)]));
+    }
+
+    // Default: aggregateAllItemData
+    let dest = params
+        .get("destinationFieldName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("data");
+    let include = params
+        .get("include")
+        .and_then(Value::as_str)
+        .unwrap_or("allFields");
+    let specified = parse_field_list(params.get("fieldsToInclude"));
+    let excluded = parse_field_list(params.get("fieldsToExclude"));
+
+    let collected: Vec<Value> = items
+        .iter()
+        .map(|item| match include {
+            "specifiedFields" => {
+                let mut m = Map::new();
+                for f in &specified {
+                    if let Some(v) = get_dot_path(item, f) {
+                        set_dot_path(&mut m, f, v.clone(), true);
+                    }
+                }
+                Value::Object(m)
+            }
+            "allFieldsExcept" => {
+                let mut m = item.as_object().cloned().unwrap_or_else(Map::new);
+                for f in &excluded {
+                    m.remove(f);
+                }
+                Value::Object(m)
+            }
+            _ => item.clone(),
+        })
+        .collect();
+
+    let mut out = Map::new();
+    out.insert(dest.to_string(), Value::Array(collected));
+    Ok(NodeExecOutcome::single(vec![Value::Object(out)]))
+}
+
+// ============================================================================
+// Merge Node (append, combine by matching key / position / multiplex, chooseBranch)
+// ============================================================================
+
+fn exec_merge(
+    node: &WorkflowNode,
+    inputs: &BTreeMap<usize, Vec<Value>>,
+    max_items: usize,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("append");
+
+    let input1 = inputs.get(&0).map(Vec::as_slice).unwrap_or(&[]);
+    let input2 = inputs.get(&1).map(Vec::as_slice).unwrap_or(&[]);
+
+    match mode {
+        "append" => {
+            let total: usize = inputs
+                .values()
+                .fold(0usize, |acc, v| acc.saturating_add(v.len()));
+            if total > max_items {
+                return Err(EngineError::MaxItemsExceeded {
+                    max_items,
+                    actual_items: total,
+                    node: node.name.clone(),
+                });
+            }
+            let mut out = Vec::with_capacity(total);
+            for branch_items in inputs.values() {
+                out.extend(branch_items.iter().cloned());
+            }
+            Ok(NodeExecOutcome::single(out))
+        }
+
+        "chooseBranch" => {
+            let choice = params
+                .get("output")
+                .or_else(|| params.get("useDataOfInput"));
+            let out = match choice {
+                Some(Value::String(s)) if s == "input2" => input2.to_vec(),
+                Some(Value::Number(n)) if n.as_u64() == Some(2) => input2.to_vec(),
+                Some(Value::String(s)) if s == "empty" => vec![Value::Object(Map::new())],
+                _ => input1.to_vec(),
+            };
+            if out.len() > max_items {
+                return Err(EngineError::MaxItemsExceeded {
+                    max_items,
+                    actual_items: out.len(),
+                    node: node.name.clone(),
+                });
+            }
+            Ok(NodeExecOutcome::single(out))
+        }
+
+        "combine" => {
+            let combine_by = params
+                .get("combineBy")
+                .or_else(|| params.get("combinationMode"))
+                .and_then(Value::as_str)
+                .unwrap_or("combineByFields");
+
+            match combine_by {
+                "combineByPosition" | "mergeByPosition" | "position" => {
+                    let include_unpaired = params
+                        .get("options")
+                        .and_then(|o| o.get("includeUnpaired"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let len = if include_unpaired {
+                        input1.len().max(input2.len())
+                    } else {
+                        input1.len().min(input2.len())
+                    };
+                    if len > max_items {
+                        return Err(EngineError::MaxItemsExceeded {
+                            max_items,
+                            actual_items: len,
+                            node: node.name.clone(),
+                        });
+                    }
+                    let mut out = Vec::with_capacity(len);
+                    for i in 0..len {
+                        match (input1.get(i), input2.get(i)) {
+                            (Some(a), Some(b)) => out.push(merge_json_objects(a, b)),
+                            (Some(a), None) => out.push(a.clone()),
+                            (None, Some(b)) => out.push(b.clone()),
+                            (None, None) => {}
+                        }
+                    }
+                    Ok(NodeExecOutcome::single(out))
+                }
+
+                "combineAll" | "multiplex" | "all" => {
+                    let product = input1.len().saturating_mul(input2.len());
+                    if product > max_items {
+                        return Err(EngineError::MaxItemsExceeded {
+                            max_items,
+                            actual_items: product,
+                            node: node.name.clone(),
+                        });
+                    }
+                    let mut out = Vec::with_capacity(product);
+                    for a in input1 {
+                        for b in input2 {
+                            out.push(merge_json_objects(a, b));
+                        }
+                    }
+                    Ok(NodeExecOutcome::single(out))
+                }
+
+                _ => {
+                    // Combine by matching fields
+                    let field_pairs = extract_merge_field_pairs(params);
+                    let join_mode = params
+                        .get("joinMode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("keepMatches");
+
+                    let mut out = Vec::new();
+                    let mut matched_in2 = vec![false; input2.len()];
+
+                    for item1 in input1 {
+                        let mut any_match = false;
+                        for (j, item2) in input2.iter().enumerate() {
+                            if items_match_on_fields(item1, item2, &field_pairs) {
+                                any_match = true;
+                                if let Some(slot) = matched_in2.get_mut(j) {
+                                    *slot = true;
+                                }
+                                if matches!(
+                                    join_mode,
+                                    "keepMatches"
+                                        | "enrichInput1"
+                                        | "enrichInput2"
+                                        | "keepEverything"
+                                ) {
+                                    if out.len() >= max_items {
+                                        return Err(EngineError::MaxItemsExceeded {
+                                            max_items,
+                                            actual_items: out.len().saturating_add(1),
+                                            node: node.name.clone(),
+                                        });
+                                    }
+                                    out.push(merge_json_objects(item1, item2));
+                                }
+                            }
+                        }
+                        if !any_match
+                            && matches!(
+                                join_mode,
+                                "enrichInput1" | "keepEverything" | "keepNonMatches"
+                            )
+                        {
+                            if out.len() >= max_items {
+                                return Err(EngineError::MaxItemsExceeded {
+                                    max_items,
+                                    actual_items: out.len().saturating_add(1),
+                                    node: node.name.clone(),
+                                });
+                            }
+                            out.push(item1.clone());
+                        }
+                    }
+
+                    if matches!(
+                        join_mode,
+                        "enrichInput2" | "keepEverything" | "keepNonMatches"
+                    ) {
+                        for (j, item2) in input2.iter().enumerate() {
+                            if !matched_in2.get(j).copied().unwrap_or(false) {
+                                if out.len() >= max_items {
+                                    return Err(EngineError::MaxItemsExceeded {
+                                        max_items,
+                                        actual_items: out.len().saturating_add(1),
+                                        node: node.name.clone(),
+                                    });
+                                }
+                                out.push(item2.clone());
+                            }
+                        }
+                    }
+
+                    Ok(NodeExecOutcome::single(out))
+                }
+            }
+        }
+
+        _ => {
+            let total: usize = inputs
+                .values()
+                .fold(0usize, |acc, v| acc.saturating_add(v.len()));
+            if total > max_items {
+                return Err(EngineError::MaxItemsExceeded {
+                    max_items,
+                    actual_items: total,
+                    node: node.name.clone(),
+                });
+            }
+            let mut out = Vec::with_capacity(total);
+            for branch_items in inputs.values() {
+                out.extend(branch_items.iter().cloned());
+            }
+            Ok(NodeExecOutcome::single(out))
+        }
+    }
+}
+
+fn extract_merge_field_pairs(params: &Value) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if let Some(arr) = params
+        .get("mergeByFields")
+        .and_then(|m| m.get("values"))
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            let f1 = entry
+                .get("field1")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let f2 = entry
+                .get("field2")
+                .and_then(Value::as_str)
+                .unwrap_or(f1)
+                .trim();
+            if !f1.is_empty() && !f2.is_empty() {
+                pairs.push((f1.to_string(), f2.to_string()));
+            }
+        }
+    } else if let Some(fields_str) = params.get("fieldsToMatchString").and_then(Value::as_str) {
+        for f in fields_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.push((f.to_string(), f.to_string()));
+        }
+    } else if let (Some(p1), Some(p2)) = (
+        params.get("propertyName1").and_then(Value::as_str),
+        params.get("propertyName2").and_then(Value::as_str),
+    ) {
+        pairs.push((p1.to_string(), p2.to_string()));
+    } else if let Some(jf) = params.get("joinField").and_then(Value::as_str) {
+        pairs.push((jf.to_string(), jf.to_string()));
+    }
+    pairs
+}
+
+fn items_match_on_fields(a: &Value, b: &Value, pairs: &[(String, String)]) -> bool {
+    if pairs.is_empty() {
+        return false;
+    }
+    pairs.iter().all(
+        |(f1, f2)| match (get_dot_path(a, f1), get_dot_path(b, f2)) {
+            (Some(v1), Some(v2)) => !v1.is_null() && !v2.is_null() && v1 == v2,
+            _ => false,
+        },
+    )
+}
+
+fn merge_json_objects(left: &Value, right: &Value) -> Value {
+    let mut out = left.as_object().cloned().unwrap_or_else(Map::new);
+    if let Some(rmap) = right.as_object() {
+        for (k, v) in rmap {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+// ============================================================================
+// HTTP Request Node (real HTTP/1.1 + recording sink + continueOnFail/onError)
+// ============================================================================
+
+fn exec_http_request(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let params = &node.parameters;
+    let on_error = node.effective_on_error();
+
+    let mut regular_out = Vec::new();
+    let mut error_out = Vec::new();
+    let mut errors = Vec::new();
+    let mut recorded = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = ExprContext {
+            item,
+            items,
+            item_index: idx,
+            node_outputs,
+        };
+
+        let method = match params.get("method") {
+            Some(v) => value_to_string(&evaluate_value(v, &ctx)?),
+            None => "GET".to_string(),
+        };
+        let url = match params.get("url") {
+            Some(v) => value_to_string(&evaluate_value(v, &ctx)?),
+            None => String::new(),
+        };
+
+        // Query params
+        let mut query = BTreeMap::new();
+        let send_query = params
+            .get("sendQuery")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if send_query {
+            if let Some(qlist) = params
+                .get("queryParameters")
+                .and_then(|q| q.get("parameters"))
+                .and_then(Value::as_array)
+            {
+                for entry in qlist {
+                    let k = value_to_string(&evaluate_value(
+                        entry.get("name").unwrap_or(&Value::Null),
+                        &ctx,
+                    )?);
+                    let v = value_to_string(&evaluate_value(
+                        entry.get("value").unwrap_or(&Value::Null),
+                        &ctx,
+                    )?);
+                    if !k.is_empty() {
+                        query.insert(k, v);
+                    }
+                }
+            }
+        }
+
+        // Headers
+        let mut headers = BTreeMap::new();
+        let send_headers = params
+            .get("sendHeaders")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if send_headers {
+            if let Some(hlist) = params
+                .get("headerParameters")
+                .and_then(|h| h.get("parameters"))
+                .and_then(Value::as_array)
+            {
+                for entry in hlist {
+                    let k = value_to_string(&evaluate_value(
+                        entry.get("name").unwrap_or(&Value::Null),
+                        &ctx,
+                    )?);
+                    let v = value_to_string(&evaluate_value(
+                        entry.get("value").unwrap_or(&Value::Null),
+                        &ctx,
+                    )?);
+                    if !k.is_empty() {
+                        headers.insert(k, v);
+                    }
+                }
+            } else if let Some(hmap) = params.get("headers").and_then(Value::as_object) {
+                for (k, v) in hmap {
+                    let ev = value_to_string(&evaluate_value(v, &ctx)?);
+                    headers.insert(k.clone(), ev);
+                }
+            }
+        }
+
+        // Body
+        let send_body = params
+            .get("sendBody")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                params.get("jsonBody").is_some()
+                    || params.get("body").is_some()
+                    || params.get("bodyParameters").is_some()
+            });
+
+        let (body_str, body_json) = if send_body {
+            build_http_body(params, &ctx, &mut headers)?
+        } else {
+            (None, None)
+        };
+
+        let timeout_ms = params
+            .get("options")
+            .and_then(|o| o.get("timeout"))
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000);
+
+        let resp_opts = params
+            .get("options")
+            .and_then(|o| o.get("response"))
+            .and_then(|r| r.get("response"));
+        let full_response = resp_opts
+            .and_then(|r| r.get("fullResponse"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let never_error = resp_opts
+            .and_then(|r| r.get("neverError"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let spec = HttpRequestSpec {
+            method: method.to_ascii_uppercase(),
+            url: url.clone(),
+            headers: headers.clone(),
+            query: query.clone(),
+            body: body_str,
+            body_json: body_json.clone(),
+            timeout_ms,
+        };
+
+        match execute_http_request(&spec) {
+            Ok(resp) if resp.status < 400 || never_error => {
+                recorded.push(RecordedHttpRequest {
+                    node_name: node.name.clone(),
+                    item_index: idx,
+                    method: spec.method,
+                    url: spec.url,
+                    headers: spec.headers,
+                    query: spec.query,
+                    body: spec.body_json,
+                    status: Some(resp.status),
+                    response_body: Some(resp.body_json.clone()),
+                    error: None,
+                });
+
+                let out_item = if full_response {
+                    let mut m = Map::new();
+                    m.insert("statusCode".to_string(), Value::from(resp.status));
+                    let mut h_obj = Map::new();
+                    for (hk, hv) in resp.headers {
+                        h_obj.insert(hk, Value::String(hv));
+                    }
+                    m.insert("headers".to_string(), Value::Object(h_obj));
+                    m.insert("body".to_string(), resp.body_json);
+                    Value::Object(m)
+                } else if resp.body_json.is_object() {
+                    resp.body_json
+                } else {
+                    let mut m = Map::new();
+                    m.insert("data".to_string(), resp.body_json);
+                    Value::Object(m)
+                };
+                regular_out.push(out_item);
+            }
+            Ok(resp) => {
+                let err_msg = format!("HTTP request failed with status {}", resp.status);
+                recorded.push(RecordedHttpRequest {
+                    node_name: node.name.clone(),
+                    item_index: idx,
+                    method: spec.method,
+                    url: spec.url,
+                    headers: spec.headers,
+                    query: spec.query,
+                    body: spec.body_json,
+                    status: Some(resp.status),
+                    response_body: Some(resp.body_json),
+                    error: Some(err_msg.clone()),
+                });
+                handle_item_error(
+                    node,
+                    on_error,
+                    idx,
+                    err_msg,
+                    &mut regular_out,
+                    &mut error_out,
+                    &mut errors,
+                )?;
+            }
+            Err(e) => {
+                let err_msg = e.to_string();
+                recorded.push(RecordedHttpRequest {
+                    node_name: node.name.clone(),
+                    item_index: idx,
+                    method: spec.method,
+                    url: spec.url,
+                    headers: spec.headers,
+                    query: spec.query,
+                    body: spec.body_json,
+                    status: None,
+                    response_body: None,
+                    error: Some(err_msg.clone()),
+                });
+                handle_item_error(
+                    node,
+                    on_error,
+                    idx,
+                    err_msg,
+                    &mut regular_out,
+                    &mut error_out,
+                    &mut errors,
+                )?;
+            }
+        }
+    }
+
+    let outputs = if matches!(on_error, OnErrorMode::ContinueErrorOutput) {
+        vec![regular_out, error_out]
+    } else {
+        vec![regular_out]
+    };
+
+    Ok(NodeExecOutcome {
+        outputs,
+        errors,
+        http_requests: recorded,
+    })
+}
+
+fn build_http_body(
+    params: &Value,
+    ctx: &ExprContext<'_>,
+    headers: &mut BTreeMap<String, String>,
+) -> Result<(Option<String>, Option<Value>), EngineError> {
+    let content_type = params
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("json");
+    let specify_body = params
+        .get("specifyBody")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if params.get("jsonBody").is_some() {
+                "json"
+            } else {
+                "keypair"
+            }
+        });
+
+    let has_ct = headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("content-type"));
+
+    if content_type == "form-urlencoded" {
+        if !has_ct {
+            headers.insert(
+                "Content-Type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            );
+        }
+        let mut pairs = Vec::new();
+        let mut obj = Map::new();
+        if let Some(plist) = params
+            .get("bodyParameters")
+            .and_then(|b| b.get("parameters"))
+            .and_then(Value::as_array)
+        {
+            for entry in plist {
+                let k = value_to_string(&evaluate_value(
+                    entry.get("name").unwrap_or(&Value::Null),
+                    ctx,
+                )?);
+                let v = value_to_string(&evaluate_value(
+                    entry.get("value").unwrap_or(&Value::Null),
+                    ctx,
+                )?);
+                if !k.is_empty() {
+                    pairs.push(format!("{}={}", percent_encode(&k), percent_encode(&v)));
+                    obj.insert(k, Value::String(v));
+                }
+            }
+        }
+        return Ok((Some(pairs.join("&")), Some(Value::Object(obj))));
+    }
+
+    if content_type == "raw" {
+        if let Some(raw_val) = params.get("body") {
+            let evaluated = evaluate_value(raw_val, ctx)?;
+            let s = value_to_string(&evaluated);
+            return Ok((Some(s), Some(evaluated)));
+        }
+        return Ok((None, None));
+    }
+
+    // JSON body
+    if !has_ct {
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+    }
+
+    if specify_body == "json" || params.get("jsonBody").is_some() {
+        if let Some(raw_json) = params.get("jsonBody").or_else(|| params.get("body")) {
+            let evaluated = evaluate_value(raw_json, ctx)?;
+            let parsed_val = match evaluated {
+                Value::String(ref s) => {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
+                }
+                other => other,
+            };
+            let serialized = serde_json::to_string(&parsed_val).unwrap_or_default();
+            return Ok((Some(serialized), Some(parsed_val)));
+        }
+    }
+
+    if let Some(plist) = params
+        .get("bodyParameters")
+        .and_then(|b| b.get("parameters"))
+        .and_then(Value::as_array)
+    {
+        let mut obj = Map::new();
+        for entry in plist {
+            let k = value_to_string(&evaluate_value(
+                entry.get("name").unwrap_or(&Value::Null),
+                ctx,
+            )?);
+            let v = evaluate_value(entry.get("value").unwrap_or(&Value::Null), ctx)?;
+            if !k.is_empty() {
+                obj.insert(k, v);
+            }
+        }
+        let val = Value::Object(obj);
+        let serialized = serde_json::to_string(&val).unwrap_or_default();
+        return Ok((Some(serialized), Some(val)));
+    }
+
+    if let Some(body) = params.get("body") {
+        let evaluated = evaluate_value(body, ctx)?;
+        let serialized = serde_json::to_string(&evaluated).unwrap_or_default();
+        return Ok((Some(serialized), Some(evaluated)));
+    }
+
+    Ok((None, None))
+}
+
+// ============================================================================
+// StopAndError Node
+// ============================================================================
+
+fn exec_stop_and_error(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+) -> Result<NodeExecOutcome, EngineError> {
+    let on_error = node.effective_on_error();
+    let raw_msg = node.parameters.get("errorMessage").unwrap_or(&Value::Null);
+
+    let mut regular_out = Vec::new();
+    let mut error_out = Vec::new();
+    let mut errors = Vec::new();
+
+    if items.is_empty() {
+        let msg = match raw_msg.as_str() {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => "Workflow stopped with error".to_string(),
+        };
+        handle_item_error(
+            node,
+            on_error,
+            0,
+            msg,
+            &mut regular_out,
+            &mut error_out,
+            &mut errors,
+        )?;
+    } else {
+        for (idx, item) in items.iter().enumerate() {
+            let ctx = ExprContext {
+                item,
+                items,
+                item_index: idx,
+                node_outputs,
+            };
+            let evaluated = evaluate_value(raw_msg, &ctx)?;
+            let msg_str = value_to_string(&evaluated);
+            let msg = if msg_str.is_empty() {
+                "Workflow stopped with error".to_string()
+            } else {
+                msg_str
+            };
+            handle_item_error(
+                node,
+                on_error,
+                idx,
+                msg,
+                &mut regular_out,
+                &mut error_out,
+                &mut errors,
+            )?;
+        }
+    }
+
+    let outputs = if matches!(on_error, OnErrorMode::ContinueErrorOutput) {
+        vec![regular_out, error_out]
+    } else {
+        vec![regular_out]
+    };
+
+    Ok(NodeExecOutcome {
+        outputs,
+        errors,
+        http_requests: Vec::new(),
+    })
+}
+
+fn handle_item_error(
+    node: &WorkflowNode,
+    mode: OnErrorMode,
+    item_idx: usize,
+    message: String,
+    regular_out: &mut Vec<Value>,
+    error_out: &mut Vec<Value>,
+    errors: &mut Vec<(Option<usize>, String)>,
+) -> Result<(), EngineError> {
+    match mode {
+        OnErrorMode::StopWorkflow => Err(EngineError::NodeExecutionFailed {
+            node: node.name.clone(),
+            message,
+        }),
+        OnErrorMode::ContinueRegularOutput => {
+            let mut m = Map::new();
+            m.insert("error".to_string(), Value::String(message.clone()));
+            regular_out.push(Value::Object(m));
+            errors.push((Some(item_idx), message));
+            Ok(())
+        }
+        OnErrorMode::ContinueErrorOutput => {
+            let mut m = Map::new();
+            m.insert("error".to_string(), Value::String(message.clone()));
+            error_out.push(Value::Object(m));
+            errors.push((Some(item_idx), message));
+            Ok(())
+        }
+    }
+}
+
+fn parse_field_list(val: Option<&Value>) -> Vec<String> {
+    match val {
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    }
+}

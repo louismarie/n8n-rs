@@ -1,0 +1,123 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/api/price",
+      "status": 200,
+      "status_text": "OK",
+      "body": {"sku": "WIDGET-1", "unitPrice": 25}
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/orders",
+      "status": 201,
+      "status_text": "Created",
+      "body": {"orderId": "ORD-900", "accepted": true}
+    },
+    {
+      "method": "GET",
+      "path_prefix": "/api/flaky",
+      "status": 500,
+      "status_text": "Internal Server Error",
+      "body": {"error": "upstream unavailable"}
+    }
+  ],
+  "workflow": {
+    "name": "HTTP Request Mock Server Verification",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "FetchPrice",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/api/price",
+          "sendQuery": true,
+          "queryParameters": {
+            "parameters": [
+              {"name": "sku", "value": "={{ $json.sku }}"}
+            ]
+          },
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {"name": "X-Trace-Id", "value": "trace-001"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "CreateOrder",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/api/orders",
+          "sendHeaders": true,
+          "headerParameters": {
+            "parameters": [
+              {"name": "X-Auth", "value": "tok-abc"}
+            ]
+          },
+          "sendBody": true,
+          "contentType": "json",
+          "bodyParameters": {
+            "parameters": [
+              {"name": "sku", "value": "={{ $json.sku }}"},
+              {"name": "total", "value": "={{ $json.unitPrice * $node[\"Start\"].json.qty }}"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "FlakyNotify",
+        "type": "n8n-nodes-base.httpRequest",
+        "continueOnFail": true,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/api/flaky"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "FetchPrice", "type": "main", "index": 0}]]},
+      "FetchPrice": {"main": [[{"node": "CreateOrder", "type": "main", "index": 0}]]},
+      "CreateOrder": {"main": [[{"node": "FlakyNotify", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"sku": "WIDGET-1", "qty": 4}
+  ],
+  "expected": {
+    "node_outputs": {
+      "FetchPrice": [[{"sku": "WIDGET-1", "unitPrice": 25}]],
+      "CreateOrder": [[{"orderId": "ORD-900", "accepted": true}]],
+      "FlakyNotify": [[{"error": "HTTP request failed with status 500"}]]
+    },
+    "errors_count": 1,
+    "error_substrings": ["status 500"],
+    "http_requests": [
+      {
+        "method": "GET",
+        "url_contains": "/api/price",
+        "headers": {"X-Trace-Id": "trace-001"},
+        "query": {"sku": "WIDGET-1"},
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/api/orders",
+        "headers": {"X-Auth": "tok-abc"},
+        "body": {"sku": "WIDGET-1", "total": 100},
+        "status": 201
+      },
+      {
+        "method": "GET",
+        "url_contains": "/api/flaky",
+        "status": 500
+      }
+    ]
+  }
+}

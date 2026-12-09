@@ -1,0 +1,52 @@
+{
+  "workflow": {
+    "name": "Set v3 and Legacy KeepOnlySet",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "SetV3",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {"name": "meta.id", "value": "={{ $json.id }}", "type": "number"},
+              {"name": "meta.slug", "value": "={{ $json.title.trim().toLowerCase().replaceAll(' ', '-') }}", "type": "string"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "SetLegacy",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "values": {
+            "string": [{"name": "url", "value": "=/posts/{{ $json.meta.slug }}"}],
+            "boolean": [{"name": "published", "value": true}]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "SetV3", "type": "main", "index": 0}]]},
+      "SetV3": {"main": [[{"node": "SetLegacy", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"id": 101, "title": "  Hello Rust World  ", "internalSecret": "drop-me"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "SetLegacy": [[
+        {
+          "meta": {"id": 101, "slug": "hello-rust-world"},
+          "url": "/posts/hello-rust-world",
+          "published": true
+        }
+      ]]
+    }
+  }
+}

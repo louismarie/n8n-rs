@@ -5,13 +5,99 @@
   "cases": [
     {
       "id": "01_set_and_if_branching",
-      "description": "Manual trigger -> Set node -> IF node splitting true/false outputs",
+      "category": "branching",
+      "description": "Manual trigger -> Set (ternary expression) -> IF splitting true/false outputs",
       "fixture": "fixtures/01_set_and_if_branching.json"
     },
     {
       "id": "02_merge_and_aggregate",
-      "description": "Parallel branches merged in deterministic order",
+      "category": "merge",
+      "description": "Parallel branches merged in deterministic input-index order (append mode)",
       "fixture": "fixtures/02_merge_and_aggregate.json"
+    },
+    {
+      "id": "03_if_v2_and_or_regex",
+      "category": "branching",
+      "description": "IF v2 conditions: AND/OR combinators, regex, numeric gte/lt, contains, exists",
+      "fixture": "fixtures/03_if_v2_and_or_regex.json"
+    },
+    {
+      "id": "04_switch_multi_output_fallback",
+      "category": "branching",
+      "description": "Switch v3 multi-output routing across 3 rules plus extra fallback output",
+      "fixture": "fixtures/04_switch_multi_output_fallback.json"
+    },
+    {
+      "id": "05_complex_expressions",
+      "category": "expressions",
+      "description": "Nested JSON paths, $node refs, $itemIndex, $items.length, arithmetic, ternary, string methods",
+      "fixture": "fixtures/05_complex_expressions.json"
+    },
+    {
+      "id": "06_set_v3_and_legacy_keep_only",
+      "category": "transform",
+      "description": "Set v3 assignments with dot-notation + keepOnlySet and legacy typed values",
+      "fixture": "fixtures/06_set_v3_and_legacy_keep_only.json"
+    },
+    {
+      "id": "07_merge_combine_by_field",
+      "category": "merge",
+      "description": "Merge combine mode by matching key (keepMatches inner join and enrichInput1 left join)",
+      "fixture": "fixtures/07_merge_combine_by_field.json"
+    },
+    {
+      "id": "08_merge_choose_branch",
+      "category": "merge",
+      "description": "Merge chooseBranch mode selecting input1 vs input2 deterministically",
+      "fixture": "fixtures/08_merge_choose_branch.json"
+    },
+    {
+      "id": "09_etl_split_filter_sort_limit_aggregate",
+      "category": "etl",
+      "description": "End-to-end ETL: SplitOut -> Filter -> Sort (multi-field) -> Limit -> Aggregate",
+      "fixture": "fixtures/09_etl_split_filter_sort_limit_aggregate.json"
+    },
+    {
+      "id": "10_remove_duplicates",
+      "category": "etl",
+      "description": "RemoveDuplicates by selectedFields preserving first occurrence and routing duplicates",
+      "fixture": "fixtures/10_remove_duplicates.json"
+    },
+    {
+      "id": "11_split_in_batches_loop",
+      "category": "loop",
+      "description": "SplitInBatches looping 7 items in batches of 3 with loop-back and done output",
+      "fixture": "fixtures/11_split_in_batches_loop.json"
+    },
+    {
+      "id": "12_disabled_node_passthrough",
+      "category": "workflow-meta",
+      "description": "Disabled node transparently passes items through without mutating payload",
+      "fixture": "fixtures/12_disabled_node_passthrough.json"
+    },
+    {
+      "id": "13_pin_data_override",
+      "category": "workflow-meta",
+      "description": "Workflow pinData overrides trigger input with deterministic pinned n8n items",
+      "fixture": "fixtures/13_pin_data_override.json"
+    },
+    {
+      "id": "14_continue_on_fail_and_error_output",
+      "category": "error-handling",
+      "description": "stopAndError with continueOnFail and onError=continueErrorOutput error routing",
+      "fixture": "fixtures/14_continue_on_fail_and_error_output.json"
+    },
+    {
+      "id": "15_webhook_and_noop",
+      "category": "triggers",
+      "description": "Webhook trigger -> NoOp -> Set -> Filter pipeline",
+      "fixture": "fixtures/15_webhook_and_noop.json"
+    },
+    {
+      "id": "16_http_request_mock_server",
+      "category": "http-io",
+      "description": "Live local TCP/HTTP mock server verifying httpRequest GET/POST headers, query, body, response mapping, and 500 continueOnFail",
+      "fixture": "fixtures/16_http_request_mock_server.json"
     }
   ]
 }

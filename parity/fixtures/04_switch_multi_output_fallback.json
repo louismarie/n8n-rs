@@ -1,0 +1,52 @@
+{
+  "workflow": {
+    "name": "Switch Multi-Output Router",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "RoutePriority",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {"conditions": {"combinator": "and", "conditions": [{"leftValue": "={{ $json.priority }}", "rightValue": "p0", "operator": {"type": "string", "operation": "equals"}}]}},
+              {"conditions": {"combinator": "and", "conditions": [{"leftValue": "={{ $json.priority }}", "rightValue": "p1", "operator": {"type": "string", "operation": "equals"}}]}},
+              {"conditions": {"combinator": "and", "conditions": [{"leftValue": "={{ $json.priority }}", "rightValue": "p2", "operator": {"type": "string", "operation": "equals"}}]}}
+            ]
+          },
+          "options": {"fallbackOutput": "extra"}
+        }
+      },
+      {"id": "3", "name": "Pager", "type": "n8n-nodes-base.set", "parameters": {"values": {"queue": "pager"}}},
+      {"id": "4", "name": "Ops", "type": "n8n-nodes-base.set", "parameters": {"values": {"queue": "ops"}}},
+      {"id": "5", "name": "Backlog", "type": "n8n-nodes-base.set", "parameters": {"values": {"queue": "backlog"}}},
+      {"id": "6", "name": "Triage", "type": "n8n-nodes-base.set", "parameters": {"values": {"queue": "triage"}}}
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "RoutePriority", "type": "main", "index": 0}]]},
+      "RoutePriority": {
+        "main": [
+          [{"node": "Pager", "type": "main", "index": 0}],
+          [{"node": "Ops", "type": "main", "index": 0}],
+          [{"node": "Backlog", "type": "main", "index": 0}],
+          [{"node": "Triage", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {"ticket": "T-1", "priority": "p0"},
+    {"ticket": "T-2", "priority": "p2"},
+    {"ticket": "T-3", "priority": "unknown"},
+    {"ticket": "T-4", "priority": "p1"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "Pager": [[{"ticket": "T-1", "priority": "p0", "queue": "pager"}]],
+      "Ops": [[{"ticket": "T-4", "priority": "p1", "queue": "ops"}]],
+      "Backlog": [[{"ticket": "T-2", "priority": "p2", "queue": "backlog"}]],
+      "Triage": [[{"ticket": "T-3", "priority": "unknown", "queue": "triage"}]]
+    }
+  }
+}

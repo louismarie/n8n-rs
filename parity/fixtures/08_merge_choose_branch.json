@@ -1,0 +1,39 @@
+{
+  "workflow": {
+    "name": "Merge Choose Branch",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {"id": "2", "name": "Primary", "type": "n8n-nodes-base.set", "parameters": {"values": {"source": "primary"}}},
+      {"id": "3", "name": "Secondary", "type": "n8n-nodes-base.set", "parameters": {"values": {"source": "secondary"}}},
+      {"id": "4", "name": "PickFirst", "type": "n8n-nodes-base.merge", "parameters": {"mode": "chooseBranch", "output": "input1"}},
+      {"id": "5", "name": "PickSecond", "type": "n8n-nodes-base.merge", "parameters": {"mode": "chooseBranch", "output": "input2"}}
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "Primary", "type": "main", "index": 0},
+          {"node": "Secondary", "type": "main", "index": 0}
+        ]]
+      },
+      "Primary": {
+        "main": [[
+          {"node": "PickFirst", "type": "main", "index": 0},
+          {"node": "PickSecond", "type": "main", "index": 0}
+        ]]
+      },
+      "Secondary": {
+        "main": [[
+          {"node": "PickFirst", "type": "main", "index": 1},
+          {"node": "PickSecond", "type": "main", "index": 1}
+        ]]
+      }
+    }
+  },
+  "input_items": [{"id": 7}],
+  "expected": {
+    "node_outputs": {
+      "PickFirst": [[{"id": 7, "source": "primary"}]],
+      "PickSecond": [[{"id": 7, "source": "secondary"}]]
+    }
+  }
+}

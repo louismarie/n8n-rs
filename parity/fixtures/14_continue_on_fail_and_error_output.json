@@ -1,0 +1,48 @@
+{
+  "workflow": {
+    "name": "ContinueOnFail and Error Output",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "SoftFail",
+        "type": "n8n-nodes-base.stopAndError",
+        "continueOnFail": true,
+        "parameters": {"errorMessage": "=soft fail for {{ $json.id }}"}
+      },
+      {
+        "id": "3",
+        "name": "RoutedFail",
+        "type": "n8n-nodes-base.stopAndError",
+        "onError": "continueErrorOutput",
+        "parameters": {"errorMessage": "routed-to-error-branch"}
+      },
+      {"id": "4", "name": "AfterSoft", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "5", "name": "ErrorSink", "type": "n8n-nodes-base.set", "parameters": {"values": {"handled": true}}}
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "SoftFail", "type": "main", "index": 0},
+          {"node": "RoutedFail", "type": "main", "index": 0}
+        ]]
+      },
+      "SoftFail": {"main": [[{"node": "AfterSoft", "type": "main", "index": 0}]]},
+      "RoutedFail": {
+        "main": [
+          [],
+          [{"node": "ErrorSink", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "input_items": [{"id": "X1"}],
+  "expected": {
+    "node_outputs": {
+      "AfterSoft": [[{"error": "soft fail for X1"}]],
+      "ErrorSink": [[{"error": "routed-to-error-branch", "handled": true}]]
+    },
+    "errors_count": 2,
+    "error_substrings": ["soft fail for X1", "routed-to-error-branch"]
+  }
+}

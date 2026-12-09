@@ -1,0 +1,39 @@
+{
+  "workflow": {
+    "name": "PinData Override",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "Format",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "greeting": "=Hello {{ $json.user.toUpperCase() }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "Format", "type": "main", "index": 0}]]}
+    },
+    "pinData": {
+      "Start": [
+        {"json": {"user": "pinned-alice"}},
+        {"json": {"user": "pinned-bob"}}
+      ]
+    }
+  },
+  "input_items": [{"user": "should-be-ignored"}],
+  "expected": {
+    "node_outputs": {
+      "Format": [[
+        {"user": "pinned-alice", "greeting": "Hello PINNED-ALICE"},
+        {"user": "pinned-bob", "greeting": "Hello PINNED-BOB"}
+      ]]
+    },
+    "trace": {
+      "pinned_nodes": ["Start"]
+    }
+  }
+}

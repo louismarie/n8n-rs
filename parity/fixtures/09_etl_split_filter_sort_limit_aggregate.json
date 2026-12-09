@@ -1,0 +1,100 @@
+{
+  "workflow": {
+    "name": "ETL SplitOut Filter Sort Limit Aggregate",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "SplitLines",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "lines",
+          "include": "selectedOtherFields",
+          "fieldsToInclude": "region"
+        }
+      },
+      {
+        "id": "3",
+        "name": "OnlyInStock",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.inStock }}", "rightValue": true, "operator": {"type": "boolean", "operation": "equals"}},
+              {"leftValue": "={{ $json.revenue }}", "rightValue": 50, "operator": {"type": "number", "operation": "gte"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "SortRevenue",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              {"fieldName": "revenue", "order": "descending"},
+              {"fieldName": "sku", "order": "ascending"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "Top3",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {"maxItems": 3, "keep": "firstItems"}
+      },
+      {
+        "id": "6",
+        "name": "PackReport",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "leaders",
+          "include": "specifiedFields",
+          "fieldsToInclude": "sku, revenue, region"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "SplitLines", "type": "main", "index": 0}]]},
+      "SplitLines": {"main": [[{"node": "OnlyInStock", "type": "main", "index": 0}]]},
+      "OnlyInStock": {"main": [[{"node": "SortRevenue", "type": "main", "index": 0}]]},
+      "SortRevenue": {"main": [[{"node": "Top3", "type": "main", "index": 0}]]},
+      "Top3": {"main": [[{"node": "PackReport", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "region": "EU",
+      "lines": [
+        {"sku": "A1", "revenue": 120, "inStock": true},
+        {"sku": "A2", "revenue": 30, "inStock": true},
+        {"sku": "A3", "revenue": 400, "inStock": false},
+        {"sku": "A4", "revenue": 250, "inStock": true}
+      ]
+    },
+    {
+      "region": "US",
+      "lines": [
+        {"sku": "B1", "revenue": 310, "inStock": true},
+        {"sku": "B2", "revenue": 120, "inStock": true}
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "PackReport": [[
+        {
+          "leaders": [
+            {"sku": "B1", "revenue": 310, "region": "US"},
+            {"sku": "A4", "revenue": 250, "region": "EU"},
+            {"sku": "A1", "revenue": 120, "region": "EU"}
+          ]
+        }
+      ]]
+    }
+  }
+}

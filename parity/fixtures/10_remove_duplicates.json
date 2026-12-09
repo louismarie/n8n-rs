@@ -1,0 +1,42 @@
+{
+  "workflow": {
+    "name": "Remove Duplicates Pipeline",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "DedupByEmail",
+        "type": "n8n-nodes-base.removeDuplicates",
+        "parameters": {
+          "compare": "selectedFields",
+          "fieldsToCompare": "email"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "DedupByEmail", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"id": 1, "email": "a@example.com"},
+    {"id": 2, "email": "b@example.com"},
+    {"id": 3, "email": "a@example.com"},
+    {"id": 4, "email": "c@example.com"},
+    {"id": 5, "email": "b@example.com"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "DedupByEmail": [
+        [
+          {"id": 1, "email": "a@example.com"},
+          {"id": 2, "email": "b@example.com"},
+          {"id": 4, "email": "c@example.com"}
+        ],
+        [
+          {"id": 3, "email": "a@example.com"},
+          {"id": 5, "email": "b@example.com"}
+        ]
+      ]
+    }
+  }
+}

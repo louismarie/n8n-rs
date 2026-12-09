@@ -1,0 +1,34 @@
+{
+  "workflow": {
+    "name": "Disabled Node Passthrough",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "SkippedMutator",
+        "type": "n8n-nodes-base.set",
+        "disabled": true,
+        "parameters": {"values": {"corrupted": true}}
+      },
+      {
+        "id": "3",
+        "name": "ActiveEnrich",
+        "type": "n8n-nodes-base.set",
+        "parameters": {"values": {"ok": true}}
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "SkippedMutator", "type": "main", "index": 0}]]},
+      "SkippedMutator": {"main": [[{"node": "ActiveEnrich", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [{"id": 10}],
+  "expected": {
+    "node_outputs": {
+      "ActiveEnrich": [[{"id": 10, "ok": true}]]
+    },
+    "trace": {
+      "disabled_nodes": ["SkippedMutator"]
+    }
+  }
+}

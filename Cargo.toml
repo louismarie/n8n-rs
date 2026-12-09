@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/louismarie/n8n-rs"
@@ -15,6 +15,7 @@ repository = "https://github.com/louismarie/n8n-rs"
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

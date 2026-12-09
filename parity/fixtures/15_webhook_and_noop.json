@@ -1,0 +1,55 @@
+{
+  "workflow": {
+    "name": "Webhook and NoOp Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "IncomingHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {"httpMethod": "POST", "path": "events"}
+      },
+      {"id": "2", "name": "Pass", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {
+        "id": "3",
+        "name": "NormalizeEvent",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "event": "={{ $json.event.trim().toLowerCase() }}"
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "OnlyPurchases",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.event }}", "rightValue": "purchase", "operator": {"type": "string", "operation": "equals"}}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "IncomingHook": {"main": [[{"node": "Pass", "type": "main", "index": 0}]]},
+      "Pass": {"main": [[{"node": "NormalizeEvent", "type": "main", "index": 0}]]},
+      "NormalizeEvent": {"main": [[{"node": "OnlyPurchases", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"event": " PURCHASE ", "amount": 55},
+    {"event": "click", "amount": 0}
+  ],
+  "expected": {
+    "node_outputs": {
+      "OnlyPurchases": [
+        [{"event": "purchase", "amount": 55}],
+        [{"event": "click", "amount": 0}]
+      ]
+    }
+  }
+}

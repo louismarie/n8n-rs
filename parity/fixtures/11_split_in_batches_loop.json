@@ -1,0 +1,70 @@
+{
+  "workflow": {
+    "name": "SplitInBatches Loop",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "LoopOverItems",
+        "type": "n8n-nodes-base.splitInBatches",
+        "parameters": {"batchSize": 3}
+      },
+      {
+        "id": "3",
+        "name": "ProcessBatch",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "processed": true,
+            "batchCount": "={{ $items.length }}",
+            "doubled": "={{ $json.n * 2 }}"
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "AfterLoop",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "LoopOverItems", "type": "main", "index": 0}]]},
+      "LoopOverItems": {
+        "main": [
+          [{"node": "AfterLoop", "type": "main", "index": 0}],
+          [{"node": "ProcessBatch", "type": "main", "index": 0}]
+        ]
+      },
+      "ProcessBatch": {"main": [[{"node": "LoopOverItems", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"n": 1},
+    {"n": 2},
+    {"n": 3},
+    {"n": 4},
+    {"n": 5},
+    {"n": 6},
+    {"n": 7}
+  ],
+  "expected": {
+    "node_outputs": {
+      "AfterLoop": [[
+        {"n": 1, "processed": true, "batchCount": 3, "doubled": 2},
+        {"n": 2, "processed": true, "batchCount": 3, "doubled": 4},
+        {"n": 3, "processed": true, "batchCount": 3, "doubled": 6},
+        {"n": 4, "processed": true, "batchCount": 3, "doubled": 8},
+        {"n": 5, "processed": true, "batchCount": 3, "doubled": 10},
+        {"n": 6, "processed": true, "batchCount": 3, "doubled": 12},
+        {"n": 7, "processed": true, "batchCount": 1, "doubled": 14}
+      ]]
+    },
+    "trace": {
+      "min_runs": {
+        "ProcessBatch": 3,
+        "LoopOverItems": 4
+      }
+    }
+  }
+}

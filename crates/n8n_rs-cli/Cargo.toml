@@ -11,3 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+n8n_rs-core = { path = "../n8n_rs-core" }
+serde_json.workspace = true

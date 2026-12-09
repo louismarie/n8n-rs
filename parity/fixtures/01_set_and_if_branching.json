@@ -1,6 +1,7 @@
 {
   "workflow": {
     "name": "Order Router",
+    "active": true,
     "nodes": [
       {
         "id": "1",
@@ -30,43 +31,23 @@
     ],
     "connections": {
       "Start": {
-        "main": [
-          [
-            {
-              "node": "Normalize",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
+        "main": [[{"node": "Normalize", "type": "main", "index": 0}]]
       },
       "Normalize": {
-        "main": [
-          [
-            {
-              "node": "IsVIP",
-              "type": "main",
-              "index": 0
-            }
-          ]
-        ]
+        "main": [[{"node": "IsVIP", "type": "main", "index": 0}]]
       }
     }
   },
   "input_items": [
-    {
-      "id": 1,
-      "amount": 250
-    },
-    {
-      "id": 2,
-      "amount": 40
+    {"id": 1, "amount": 250},
+    {"id": 2, "amount": 40}
+  ],
+  "expected": {
+    "node_outputs": {
+      "IsVIP": [
+        [{"id": 1, "amount": 250, "tier": "vip"}],
+        [{"id": 2, "amount": 40, "tier": "std"}]
+      ]
     }
-  ],
-  "expected_true_ids": [
-    1
-  ],
-  "expected_false_ids": [
-    2
-  ]
+  }
 }

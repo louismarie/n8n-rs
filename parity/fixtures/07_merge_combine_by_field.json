@@ -1,0 +1,74 @@
+{
+  "workflow": {
+    "name": "Merge Combine By Field",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {"id": "2", "name": "Customers", "type": "n8n-nodes-base.splitOut", "parameters": {"fieldToSplitOut": "customers"}},
+      {"id": "3", "name": "Invoices", "type": "n8n-nodes-base.splitOut", "parameters": {"fieldToSplitOut": "invoices"}},
+      {
+        "id": "4",
+        "name": "InnerJoin",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combine",
+          "combineBy": "combineByFields",
+          "mergeByFields": {"values": [{"field1": "custId", "field2": "customerId"}]},
+          "joinMode": "keepMatches"
+        }
+      },
+      {
+        "id": "5",
+        "name": "LeftJoin",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combine",
+          "combineBy": "combineByFields",
+          "mergeByFields": {"values": [{"field1": "custId", "field2": "customerId"}]},
+          "joinMode": "enrichInput1"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "Customers", "type": "main", "index": 0},
+          {"node": "Invoices", "type": "main", "index": 0}
+        ]]
+      },
+      "Customers": {
+        "main": [[
+          {"node": "InnerJoin", "type": "main", "index": 0},
+          {"node": "LeftJoin", "type": "main", "index": 0}
+        ]]
+      },
+      "Invoices": {
+        "main": [[
+          {"node": "InnerJoin", "type": "main", "index": 1},
+          {"node": "LeftJoin", "type": "main", "index": 1}
+        ]]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "customers": [
+        {"custId": 1, "name": "Acme"},
+        {"custId": 2, "name": "Globex"}
+      ],
+      "invoices": [
+        {"customerId": 1, "invoiceNo": "INV-01", "amount": 450}
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "InnerJoin": [[
+        {"custId": 1, "name": "Acme", "customerId": 1, "invoiceNo": "INV-01", "amount": 450}
+      ]],
+      "LeftJoin": [[
+        {"custId": 1, "name": "Acme", "customerId": 1, "invoiceNo": "INV-01", "amount": 450},
+        {"custId": 2, "name": "Globex"}
+      ]]
+    }
+  }
+}

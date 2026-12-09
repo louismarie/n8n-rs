@@ -1,0 +1,68 @@
+{
+  "workflow": {
+    "name": "Complex Expressions",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "Compute",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {"name": "firstSku", "value": "={{ $json.order.lines[0].sku.trim().toUpperCase() }}", "type": "string"},
+              {"name": "hasRush", "value": "={{ $json.tags.toLowerCase().includes('rush') }}", "type": "boolean"},
+              {"name": "tagCount", "value": "={{ $json.tags.trim().split(',').length }}", "type": "number"},
+              {"name": "subtotal", "value": "={{ ($json.order.lines[0].price * $json.order.lines[0].qty) - $json.discount }}", "type": "number"},
+              {"name": "idx", "value": "={{ $itemIndex }}", "type": "number"},
+              {"name": "batchSize", "value": "={{ $items.length }}", "type": "number"},
+              {"name": "summary", "value": "=Order #{{ $itemIndex + 1 }}/{{ $items.length }}: {{ $node[\"Start\"].json.customer.trim() }} ({{ $json.discount > 0 ? 'discounted' : 'full' }})", "type": "string"}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "Compute", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "customer": "  Alice  ",
+      "tags": "RUSH,eu,priority",
+      "discount": 10,
+      "order": {"lines": [{"sku": "  ab-01 ", "price": 25, "qty": 3}]}
+    },
+    {
+      "customer": "Bob",
+      "tags": "standard",
+      "discount": 0,
+      "order": {"lines": [{"sku": "cd-02", "price": 40, "qty": 2}]}
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Compute": [[
+        {
+          "firstSku": "AB-01",
+          "hasRush": true,
+          "tagCount": 3,
+          "subtotal": 65,
+          "idx": 0,
+          "batchSize": 2,
+          "summary": "Order #1/2: Alice (discounted)"
+        },
+        {
+          "firstSku": "CD-02",
+          "hasRush": false,
+          "tagCount": 1,
+          "subtotal": 80,
+          "idx": 1,
+          "batchSize": 2,
+          "summary": "Order #2/2: Bob (full)"
+        }
+      ]]
+    }
+  }
+}

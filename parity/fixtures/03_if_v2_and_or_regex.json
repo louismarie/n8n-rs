@@ -1,0 +1,74 @@
+{
+  "workflow": {
+    "name": "IF v2 Conditions",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "QualifiedLead",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "options": {"caseSensitive": false},
+            "conditions": [
+              {"leftValue": "={{ $json.email }}", "rightValue": "^[a-z0-9._%+-]+@acme\\.io$", "operator": {"type": "string", "operation": "regex"}},
+              {"leftValue": "={{ $json.score }}", "rightValue": 70, "operator": {"type": "number", "operation": "gte"}},
+              {"leftValue": "={{ $json.company }}", "rightValue": "", "operator": {"type": "string", "operation": "exists"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FallbackCheck",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "or",
+            "conditions": [
+              {"leftValue": "={{ $json.plan }}", "rightValue": "enterprise", "operator": {"type": "string", "operation": "contains"}},
+              {"leftValue": "={{ $json.score }}", "rightValue": 95, "operator": {"type": "number", "operation": "gt"}}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "QualifiedLead", "type": "main", "index": 0}]]},
+      "QualifiedLead": {
+        "main": [
+          [],
+          [{"node": "FallbackCheck", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {"id": 1, "email": "Alice@ACME.io", "score": 82, "company": "Acme", "plan": "pro"},
+    {"id": 2, "email": "bob@external.com", "score": 98, "company": "Beta", "plan": "starter"},
+    {"id": 3, "email": "carol@external.com", "score": 40, "company": "Gamma", "plan": "enterprise-plus"},
+    {"id": 4, "email": "dave@acme.io", "score": 55, "plan": "free"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "QualifiedLead": [
+        [{"id": 1, "email": "Alice@ACME.io", "score": 82, "company": "Acme", "plan": "pro"}],
+        [
+          {"id": 2, "email": "bob@external.com", "score": 98, "company": "Beta", "plan": "starter"},
+          {"id": 3, "email": "carol@external.com", "score": 40, "company": "Gamma", "plan": "enterprise-plus"},
+          {"id": 4, "email": "dave@acme.io", "score": 55, "plan": "free"}
+        ]
+      ],
+      "FallbackCheck": [
+        [
+          {"id": 2, "email": "bob@external.com", "score": 98, "company": "Beta", "plan": "starter"},
+          {"id": 3, "email": "carol@external.com", "score": 40, "company": "Gamma", "plan": "enterprise-plus"}
+        ],
+        [
+          {"id": 4, "email": "dave@acme.io", "score": 55, "plan": "free"}
+        ]
+      ]
+    }
+  }
+}

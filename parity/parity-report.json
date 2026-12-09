@@ -1,24 +1,154 @@
 {
   "repo": "n8n-rs",
   "upstream": "n8n-io/n8n (TypeScript/Node.js)",
-  "passed": 2,
-  "total": 2,
+  "passed": 16,
+  "total": 16,
   "pass_rate_pct": 100.0,
   "live_oracle": false,
   "cases": [
     {
       "id": "01_set_and_if_branching",
-      "description": "Manual trigger -> Set node -> IF node splitting true/false outputs",
+      "category": "branching",
+      "description": "Manual trigger -> Set (ternary expression) -> IF splitting true/false outputs",
       "passed": true,
-      "elapsed_us": 141,
-      "detail": "3 nodes executed"
+      "elapsed_us": 348,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
     },
     {
       "id": "02_merge_and_aggregate",
-      "description": "Parallel branches merged in deterministic order",
+      "category": "merge",
+      "description": "Parallel branches merged in deterministic input-index order (append mode)",
       "passed": true,
-      "elapsed_us": 96,
-      "detail": "4 nodes executed"
+      "elapsed_us": 136,
+      "nodes_executed": 4,
+      "detail": "4 node run(s), exact output match"
+    },
+    {
+      "id": "03_if_v2_and_or_regex",
+      "category": "branching",
+      "description": "IF v2 conditions: AND/OR combinators, regex, numeric gte/lt, contains, exists",
+      "passed": true,
+      "elapsed_us": 4179,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "04_switch_multi_output_fallback",
+      "category": "branching",
+      "description": "Switch v3 multi-output routing across 3 rules plus extra fallback output",
+      "passed": true,
+      "elapsed_us": 324,
+      "nodes_executed": 6,
+      "detail": "6 node run(s), exact output match"
+    },
+    {
+      "id": "05_complex_expressions",
+      "category": "expressions",
+      "description": "Nested JSON paths, $node refs, $itemIndex, $items.length, arithmetic, ternary, string methods",
+      "passed": true,
+      "elapsed_us": 435,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "06_set_v3_and_legacy_keep_only",
+      "category": "transform",
+      "description": "Set v3 assignments with dot-notation + keepOnlySet and legacy typed values",
+      "passed": true,
+      "elapsed_us": 180,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "07_merge_combine_by_field",
+      "category": "merge",
+      "description": "Merge combine mode by matching key (keepMatches inner join and enrichInput1 left join)",
+      "passed": true,
+      "elapsed_us": 216,
+      "nodes_executed": 5,
+      "detail": "5 node run(s), exact output match"
+    },
+    {
+      "id": "08_merge_choose_branch",
+      "category": "merge",
+      "description": "Merge chooseBranch mode selecting input1 vs input2 deterministically",
+      "passed": true,
+      "elapsed_us": 148,
+      "nodes_executed": 5,
+      "detail": "5 node run(s), exact output match"
+    },
+    {
+      "id": "09_etl_split_filter_sort_limit_aggregate",
+      "category": "etl",
+      "description": "End-to-end ETL: SplitOut -> Filter -> Sort (multi-field) -> Limit -> Aggregate",
+      "passed": true,
+      "elapsed_us": 420,
+      "nodes_executed": 6,
+      "detail": "6 node run(s), exact output match"
+    },
+    {
+      "id": "10_remove_duplicates",
+      "category": "etl",
+      "description": "RemoveDuplicates by selectedFields preserving first occurrence and routing duplicates",
+      "passed": true,
+      "elapsed_us": 134,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "11_split_in_batches_loop",
+      "category": "loop",
+      "description": "SplitInBatches looping 7 items in batches of 3 with loop-back and done output",
+      "passed": true,
+      "elapsed_us": 363,
+      "nodes_executed": 9,
+      "detail": "9 node run(s), exact output match"
+    },
+    {
+      "id": "12_disabled_node_passthrough",
+      "category": "workflow-meta",
+      "description": "Disabled node transparently passes items through without mutating payload",
+      "passed": true,
+      "elapsed_us": 97,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "13_pin_data_override",
+      "category": "workflow-meta",
+      "description": "Workflow pinData overrides trigger input with deterministic pinned n8n items",
+      "passed": true,
+      "elapsed_us": 124,
+      "nodes_executed": 2,
+      "detail": "2 node run(s), exact output match"
+    },
+    {
+      "id": "14_continue_on_fail_and_error_output",
+      "category": "error-handling",
+      "description": "stopAndError with continueOnFail and onError=continueErrorOutput error routing",
+      "passed": true,
+      "elapsed_us": 150,
+      "nodes_executed": 5,
+      "detail": "5 nodes, 2 error(s) routed"
+    },
+    {
+      "id": "15_webhook_and_noop",
+      "category": "triggers",
+      "description": "Webhook trigger -> NoOp -> Set -> Filter pipeline",
+      "passed": true,
+      "elapsed_us": 178,
+      "nodes_executed": 4,
+      "detail": "4 node run(s), exact output match"
+    },
+    {
+      "id": "16_http_request_mock_server",
+      "category": "http-io",
+      "description": "Live local TCP/HTTP mock server verifying httpRequest GET/POST headers, query, body, response mapping, and 500 continueOnFail",
+      "passed": true,
+      "elapsed_us": 1165,
+      "nodes_executed": 4,
+      "detail": "4 nodes, 3 HTTP req(s) verified"
     }
   ]
 }
