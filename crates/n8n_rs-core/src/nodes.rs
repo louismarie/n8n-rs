@@ -20,6 +20,7 @@ use crate::nodes_ext::{
     exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WaitResumeToken,
     WebhookResponseSpec,
 };
+use crate::nodes_integrations::{exec_aws_s3, exec_github, exec_redis, exec_slack, exec_stripe};
 use crate::nodes_pass3::{
     exec_compression, exec_convert_to_file, exec_email_send, exec_jwt, exec_markdown,
     exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, read_binary_entry,
@@ -258,6 +259,47 @@ pub(crate) fn execute_builtin_node_with_runtime(
             &options.credentials,
             &options.http_security_policy,
             max_items,
+        ),
+
+        // Top Production Wire-Protocol Integration Nodes
+        "n8n-nodes-base.awsS3" | "n8n-nodes-base.s3" => exec_aws_s3(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+        ),
+        "n8n-nodes-base.stripe" => exec_stripe(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+        ),
+        "n8n-nodes-base.github" => exec_github(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+        ),
+        "n8n-nodes-base.slack" => exec_slack(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+        ),
+        "n8n-nodes-base.redis" => exec_redis(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
         ),
 
         // Any other trigger or unknown passthrough node

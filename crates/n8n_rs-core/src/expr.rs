@@ -8,7 +8,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 4096;
 
 /// Runtime workflow & execution metadata exposed to n8n expressions
-/// (`$env`, `$vars`, `$execution`, `$workflow`, `$now`, `$today`).
+/// (`$env`, `$vars`, `$execution`, `$workflow`, `$runIndex`, `$now`, `$today`).
 #[derive(Debug, Clone, Default)]
 pub struct ExprRuntimeMeta {
     pub execution_id: String,
@@ -16,6 +16,7 @@ pub struct ExprRuntimeMeta {
     pub workflow_id: String,
     pub workflow_name: String,
     pub workflow_active: bool,
+    pub run_index: usize,
     pub env: BTreeMap<String, String>,
     pub vars: BTreeMap<String, Value>,
     pub now_override: Option<DateTime<Utc>>,
@@ -1181,6 +1182,9 @@ fn resolve_ident(name: &str, ctx: &ExprContext<'_>) -> Value {
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new())),
         "$itemIndex" => Value::Number(Number::from(ctx.item_index as u64)),
+        "$runIndex" => Value::Number(Number::from(
+            ctx.meta.map(|m| m.run_index as u64).unwrap_or(0),
+        )),
         "$items" => Value::Array(ctx.items.to_vec()),
         "$node" => {
             let mut map = Map::new();
@@ -1280,6 +1284,10 @@ fn build_node_proxy(node_name: &str, ctx: &ExprContext<'_>) -> Value {
     let mut item_wrap = Map::new();
     item_wrap.insert("json".to_string(), item);
     map.insert("item".to_string(), Value::Object(item_wrap));
+    map.insert(
+        "isExecuted".to_string(),
+        Value::Bool(ctx.node_outputs.contains_key(node_name)),
+    );
     map.insert(
         "__n8n_node_ref__".to_string(),
         Value::String(node_name.to_string()),
@@ -1475,6 +1483,11 @@ fn eval_call(
 
     // Global function calls
     if let Expr::Ident(name) = callee {
+        if name == "$jmespath" || name == "jmespath" {
+            let data = args.first().unwrap_or(&Value::Null);
+            let query = args.get(1).map(value_to_string).unwrap_or_default();
+            return crate::jmespath::evaluate_jmespath(data, &query);
+        }
         return Ok(match name.as_str() {
             "$" => {
                 let node_name = args.first().map(value_to_string).unwrap_or_default();
@@ -1742,7 +1755,7 @@ fn eval_method(
         }
     }
 
-    // Node/Input proxy methods: first(), last(), all()
+    // Node/Input proxy methods: first(), last(), all(), itemMatching(idx)
     if let Some(obj) = receiver.as_object() {
         if let Some(node_name) = obj.get("__n8n_node_ref__").and_then(Value::as_str) {
             let items = ctx
@@ -1751,10 +1764,10 @@ fn eval_method(
                 .and_then(|b| b.first())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            return Ok(eval_proxy_collection_method(method, items));
+            return Ok(eval_proxy_collection_method(method, items, args));
         }
         if obj.get("__n8n_input_ref__").and_then(Value::as_bool) == Some(true) {
-            return Ok(eval_proxy_collection_method(method, ctx.items));
+            return Ok(eval_proxy_collection_method(method, ctx.items, args));
         }
     }
 
@@ -1980,7 +1993,7 @@ fn eval_method(
     Ok(Value::Null)
 }
 
-fn eval_proxy_collection_method(method: &str, items: &[Value]) -> Value {
+fn eval_proxy_collection_method(method: &str, items: &[Value], args: &[Value]) -> Value {
     let wrap = |v: &Value| {
         let mut m = Map::new();
         m.insert("json".to_string(), v.clone());
@@ -1990,6 +2003,14 @@ fn eval_proxy_collection_method(method: &str, items: &[Value]) -> Value {
         "first" => items.first().map(wrap).unwrap_or(Value::Null),
         "last" => items.last().map(wrap).unwrap_or(Value::Null),
         "all" => Value::Array(items.iter().map(wrap).collect()),
+        "itemMatching" => {
+            let idx = args.first().map(value_to_f64).unwrap_or(0.0);
+            if idx < 0.0 {
+                Value::Null
+            } else {
+                items.get(idx as usize).map(wrap).unwrap_or(Value::Null)
+            }
+        }
         _ => Value::Null,
     }
 }

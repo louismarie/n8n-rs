@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
+mod mock_services;
+
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
+use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConfig, MockS3Config};
 use n8n_rs_core::{
-    build_multipart_form_data, execute_http_request, execute_http_request_bytes_with_policy,
-    execute_workflow_with_options, validate_workflow, CredentialCipher, ExecutionOptions,
-    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
-    QueueConfig, ServerConfig, Storage, WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY,
+    build_multipart_form_data, compute_hmac_sha256_hex, execute_http_request,
+    execute_http_request_bytes_with_policy, execute_workflow_with_options, validate_workflow,
+    CredentialCipher, ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec,
+    HttpSecurityPolicy, MultipartOutPart, QueueConfig, ServerConfig, Storage, WebhookServer,
+    Workflow, DEFAULT_MULTIPART_BOUNDARY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -780,7 +784,7 @@ fn verify_email_checks(
 fn eval_live_server_fixture(
     mut fixture: Value,
 ) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
-    // Optional companion mock HTTP server for workflows that call external HTTP APIs
+    // Optional companion mock HTTP, S3 SigV4, and Redis RESP servers for live webhook workflows
     let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
         let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
         let expected_reqs = fixture
@@ -789,16 +793,54 @@ fn eval_live_server_fixture(
             .map(|n| n as usize)
             .unwrap_or(routes.len());
         let server = spawn_mock_http_server(routes, expected_reqs)?;
-        if let Some(wf_val) = fixture.get_mut("workflow") {
-            replace_placeholder(wf_val, "{{MOCK_SERVER_URL}}", &server.base_url);
-        }
-        if let Some(sub_val) = fixture.get_mut("sub_workflows") {
-            replace_placeholder(sub_val, "{{MOCK_SERVER_URL}}", &server.base_url);
-        }
-        if let Some(wfs_val) = fixture.get_mut("workflows") {
-            replace_placeholder(wfs_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "workflows",
+            "encrypted_credentials",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
         }
         Some(server.handle)
+    } else {
+        None
+    };
+
+    let mock_s3 = if let Some(s3_val) = fixture.get("mock_s3") {
+        let cfg: MockS3Config = serde_json::from_value(s3_val.clone())?;
+        let srv = spawn_mock_s3_server(cfg)?;
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "workflows",
+            "encrypted_credentials",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_S3_URL}}", &srv.base_url);
+            }
+        }
+        Some(srv.handle)
+    } else {
+        None
+    };
+
+    let mock_redis = if let Some(redis_val) = fixture.get("mock_redis") {
+        let cfg: MockRedisConfig = serde_json::from_value(redis_val.clone())?;
+        let srv = spawn_mock_redis_server(cfg)?;
+        let port_str = srv.port.to_string();
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "workflows",
+            "encrypted_credentials",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_REDIS_PORT}}", &port_str);
+            }
+        }
+        Some(srv.handle)
     } else {
         None
     };
@@ -1000,6 +1042,12 @@ fn eval_live_server_fixture(
     }
 
     if let Some(handle) = mock_server {
+        let _ = handle.join();
+    }
+    if let Some(handle) = mock_s3 {
+        let _ = handle.join();
+    }
+    if let Some(handle) = mock_redis {
         let _ = handle.join();
     }
 
@@ -1339,13 +1387,54 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
             })
             .unwrap_or(routes.len());
         let server = spawn_mock_http_server(routes, expected_reqs)?;
-        if let Some(wf_val) = fixture.get_mut("workflow") {
-            replace_placeholder(wf_val, "{{MOCK_SERVER_URL}}", &server.base_url);
-        }
-        if let Some(sub_val) = fixture.get_mut("sub_workflows") {
-            replace_placeholder(sub_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "encrypted_credentials",
+            "input_items",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
         }
         Some((server.captured, server.handle))
+    } else {
+        None
+    };
+
+    let mock_s3 = if let Some(s3_val) = fixture.get("mock_s3") {
+        let cfg: MockS3Config = serde_json::from_value(s3_val.clone())?;
+        let srv = spawn_mock_s3_server(cfg)?;
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "encrypted_credentials",
+            "input_items",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_S3_URL}}", &srv.base_url);
+            }
+        }
+        Some((srv.verified_count, srv.handle))
+    } else {
+        None
+    };
+
+    let mock_redis = if let Some(redis_val) = fixture.get("mock_redis") {
+        let cfg: MockRedisConfig = serde_json::from_value(redis_val.clone())?;
+        let srv = spawn_mock_redis_server(cfg)?;
+        let port_str = srv.port.to_string();
+        for key in [
+            "workflow",
+            "sub_workflows",
+            "encrypted_credentials",
+            "input_items",
+        ] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_REDIS_PORT}}", &port_str);
+            }
+        }
+        Some(srv.handle)
     } else {
         None
     };
@@ -1561,6 +1650,13 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
     } else {
         None
     };
+
+    if let Some((_verified, handle)) = mock_s3 {
+        let _ = handle.join();
+    }
+    if let Some(handle) = mock_redis {
+        let _ = handle.join();
+    }
 
     let Some(exp_val) = fixture.get("expected") else {
         return Ok((
@@ -1941,7 +2037,172 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         return Err(format!("live PG16 errorTrigger DLQ failed: got {dlq_node:?}").into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ verified, container cleaned up)");
+    // Pass 6 End-to-End Multi-Integration Live PG16 Oracle:
+    // Webhook -> Stripe replay-window verify -> PG16 UPSERT -> Redis RESP3 cache -> S3 SigV4 archive -> AI Agent summary -> Slack Block Kit notify
+    let s3_srv = spawn_mock_s3_server(MockS3Config {
+        access_key_id: "TESTACCESSKEY0000001".to_string(),
+        secret_access_key: "test-secret-access-key-000001".to_string(),
+        verify_sigv4: true,
+        expected_requests: 1,
+    })?;
+    let redis_srv = spawn_mock_redis_server(MockRedisConfig {
+        password: None,
+        expected_connections: 2,
+    })?;
+    let http_srv = spawn_mock_http_server(
+        vec![
+            MockHttpRoute {
+                method: "POST".to_string(),
+                path_prefix: "/v1/chat/completions".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                headers: BTreeMap::new(),
+                body: json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Invoice inv_pg16_9001 ($49.00) persisted to PG16, cached in Redis, and archived to S3."}}]
+                }),
+                raw_body_repeat_bytes: None,
+                sequence: Vec::new(),
+            },
+            MockHttpRoute {
+                method: "POST".to_string(),
+                path_prefix: "/api/chat.postMessage".to_string(),
+                status: 200,
+                status_text: "OK".to_string(),
+                headers: BTreeMap::new(),
+                body: json!({"ok": true, "channel": "C-BILLING", "ts": "1770000100.000200"}),
+                raw_body_repeat_bytes: None,
+                sequence: Vec::new(),
+            },
+        ],
+        2,
+    )?;
+
+    let stripe_secret = "whsec_pg16_e2e_demo";
+    let event_ts = 1_770_000_050i64;
+    let raw_event = r#"{"id":"evt_pg16_1","type":"invoice.paid","data":{"object":{"id":"inv_pg16_9001","customer":"cus_pg16_1","amount_paid":4900}}}"#;
+    let sig_hex = compute_hmac_sha256_hex(
+        stripe_secret.as_bytes(),
+        format!("{event_ts}.{raw_event}").as_bytes(),
+    )?;
+    let stripe_sig = format!("t={event_ts},v1={sig_hex}");
+
+    let e2e_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-multi-integration-e2e",
+        "name": "PG16 Multi-Integration E2E",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "StripeHook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "stripe/e2e"}},
+            {"id": "2", "name": "VerifyStripe", "type": "n8n-nodes-base.stripe", "parameters": {
+                "resource": "webhook",
+                "operation": "verifySignature",
+                "webhookSecret": stripe_secret,
+                "toleranceSeconds": 300
+            }},
+            {"id": "3", "name": "PgUpsert", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "upsert",
+                "returning": true,
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS e2e_invoices",
+                    "CREATE TABLE e2e_invoices (id TEXT PRIMARY KEY, customer TEXT NOT NULL, amount_cents INTEGER NOT NULL)"
+                ],
+                "table": "e2e_invoices",
+                "matchingColumns": ["id"],
+                "columns": {"value": {
+                    "id": "={{ $json.event.data.object.id }}",
+                    "customer": "={{ $json.event.data.object.customer }}",
+                    "amount_cents": "={{ $json.event.data.object.amount_paid }}"
+                }}
+            }},
+            {"id": "4", "name": "RedisCacheSet", "type": "n8n-nodes-base.redis", "parameters": {
+                "host": "127.0.0.1",
+                "port": redis_srv.port,
+                "respVersion": 3,
+                "operation": "set",
+                "key": "={{ 'invoice:' + $json.id }}",
+                "value": "={{ JSON.stringify($json) }}",
+                "ttl": 3600
+            }},
+            {"id": "5", "name": "RedisCacheGet", "type": "n8n-nodes-base.redis", "parameters": {
+                "host": "127.0.0.1",
+                "port": redis_srv.port,
+                "respVersion": 3,
+                "operation": "get",
+                "key": "={{ 'invoice:' + $('PgUpsert').first().json.id }}",
+                "parseJson": true
+            }},
+            {"id": "6", "name": "S3Archive", "type": "n8n-nodes-base.awsS3", "parameters": {
+                "endpoint": s3_srv.base_url,
+                "region": "us-east-1",
+                "accessKeyId": "TESTACCESSKEY0000001",
+                "secretAccessKey": "test-secret-access-key-000001",
+                "operation": "putObject",
+                "bucketName": "billing-archive",
+                "fileKey": "={{ 'invoices/' + $('PgUpsert').first().json.id + '.json' }}",
+                "fileContent": "={{ JSON.stringify($json.value) }}",
+                "contentType": "application/json"
+            }},
+            {"id": "7", "name": "AiSummary", "type": "@n8n/n8n-nodes-langchain.agent", "parameters": {
+                "baseUrl": http_srv.base_url,
+                "model": "gpt-4o-mini",
+                "prompt": "={{ 'Summarize archived invoice ' + $json.key }}"
+            }},
+            {"id": "8", "name": "SlackNotify", "type": "n8n-nodes-base.slack", "parameters": {
+                "baseUrl": http_srv.base_url,
+                "accessToken": "test_slack_token_pg16",
+                "resource": "message",
+                "operation": "post",
+                "channel": "C-BILLING",
+                "text": "={{ $json.output }}",
+                "headerText": "Billing Sync Complete",
+                "sectionText": "={{ $json.output }}"
+            }}
+        ],
+        "connections": {
+            "StripeHook": {"main": [[{"node": "VerifyStripe", "type": "main", "index": 0}]]},
+            "VerifyStripe": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]},
+            "PgUpsert": {"main": [[{"node": "RedisCacheSet", "type": "main", "index": 0}]]},
+            "RedisCacheSet": {"main": [[{"node": "RedisCacheGet", "type": "main", "index": 0}]]},
+            "RedisCacheGet": {"main": [[{"node": "S3Archive", "type": "main", "index": 0}]]},
+            "S3Archive": {"main": [[{"node": "AiSummary", "type": "main", "index": 0}]]},
+            "AiSummary": {"main": [[{"node": "SlackNotify", "type": "main", "index": 0}]]}
+        }
+    }))?;
+    let e2e_opts = ExecutionOptions {
+        live_postgres: true,
+        now_override: Some(
+            chrono::DateTime::from_timestamp(event_ts + 25, 0).ok_or("invalid timestamp")?,
+        ),
+        ..ExecutionOptions::default()
+    };
+    let e2e_res = execute_workflow_with_options(
+        &e2e_wf,
+        vec![json!({
+            "headers": {"stripe-signature": stripe_sig},
+            "rawBody": raw_event
+        })],
+        &e2e_opts,
+    )?;
+    let _ = s3_srv.handle.join();
+    let _ = redis_srv.handle.join();
+    let _ = http_srv.handle.join();
+
+    let slack_ok = e2e_res
+        .node_outputs
+        .get("SlackNotify")
+        .and_then(|b| b.first())
+        .and_then(|v| v.first())
+        .and_then(|o| o.get("ok"))
+        .and_then(Value::as_bool);
+    let s3_verified = s3_srv.verified_count.lock().map(|g| *g).unwrap_or(0);
+    if slack_ok != Some(true) || s3_verified != 1 {
+        return Err(format!(
+            "live PG16 multi-integration E2E failed: slack_ok={slack_ok:?}, s3_sigv4_verified={s3_verified}"
+        )
+        .into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack verified, container cleaned up)");
     Ok(())
 }
 

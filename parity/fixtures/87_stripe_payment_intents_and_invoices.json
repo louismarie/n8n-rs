@@ -1,0 +1,174 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/payment_intents/pi_87/confirm",
+      "status": 200,
+      "body": {
+        "id": "pi_87",
+        "status": "succeeded"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/payment_intents",
+      "status": 200,
+      "body": {
+        "id": "pi_87",
+        "status": "requires_confirmation",
+        "amount": 7500
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/invoices/in_87/finalize",
+      "status": 200,
+      "body": {
+        "id": "in_87",
+        "status": "open"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/invoices",
+      "status": 200,
+      "body": {
+        "id": "in_87",
+        "status": "draft",
+        "customer": "cus_87"
+      }
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "workflow": {
+    "id": "wf-87",
+    "name": "Stripe PI & Invoice",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CreatePI",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo87",
+          "resource": "paymentIntents",
+          "operation": "create",
+          "amount": 7500,
+          "currency": "eur"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ConfirmPI",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo87",
+          "resource": "paymentIntents",
+          "operation": "confirm",
+          "paymentIntentId": "={{ $json.id }}"
+        }
+      },
+      {
+        "id": "4",
+        "name": "CreateInv",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo87",
+          "resource": "invoices",
+          "operation": "create",
+          "customer": "cus_87"
+        }
+      },
+      {
+        "id": "5",
+        "name": "FinalizeInv",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo87",
+          "resource": "invoices",
+          "operation": "finalize",
+          "invoiceId": "={{ $json.id }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CreatePI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreatePI": {
+        "main": [
+          [
+            {
+              "node": "ConfirmPI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ConfirmPI": {
+        "main": [
+          [
+            {
+              "node": "CreateInv",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreateInv": {
+        "main": [
+          [
+            {
+              "node": "FinalizeInv",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "ConfirmPI": [
+        [
+          {
+            "id": "pi_87",
+            "status": "succeeded"
+          }
+        ]
+      ],
+      "FinalizeInv": [
+        [
+          {
+            "id": "in_87",
+            "status": "open"
+          }
+        ]
+      ]
+    }
+  }
+}

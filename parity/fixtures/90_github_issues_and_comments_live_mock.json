@@ -1,0 +1,167 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/repos/acme/n8n-rs/issues/42/comments",
+      "status": 201,
+      "body": {
+        "id": 9001,
+        "body": "Triaged automatically"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/repos/acme/n8n-rs/issues",
+      "status": 201,
+      "body": {
+        "number": 42,
+        "title": "Fix retry jitter",
+        "state": "open"
+      }
+    },
+    {
+      "method": "PATCH",
+      "path_prefix": "/repos/acme/n8n-rs/issues/42",
+      "status": 200,
+      "body": {
+        "number": 42,
+        "state": "open",
+        "labels": [
+          "bug"
+        ]
+      }
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "id": "wf-90",
+    "name": "GitHub Issues & Comments",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CreateIssue",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo90",
+          "resource": "issue",
+          "operation": "create",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "title": "Fix retry jitter",
+          "body": "Steps to reproduce..."
+        }
+      },
+      {
+        "id": "3",
+        "name": "LabelIssue",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo90",
+          "resource": "issue",
+          "operation": "update",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "issueNumber": "={{ $json.number }}",
+          "labels": [
+            "bug"
+          ]
+        }
+      },
+      {
+        "id": "4",
+        "name": "CommentIssue",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo90",
+          "resource": "issue",
+          "operation": "createComment",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "issueNumber": "={{ $json.number }}",
+          "body": "Triaged automatically"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CreateIssue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreateIssue": {
+        "main": [
+          [
+            {
+              "node": "LabelIssue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LabelIssue": {
+        "main": [
+          [
+            {
+              "node": "CommentIssue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "CommentIssue": [
+        [
+          {
+            "id": 9001,
+            "body": "Triaged automatically"
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/repos/acme/n8n-rs/issues",
+        "headers": {
+          "Accept": "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28"
+        },
+        "status": 201
+      },
+      {
+        "method": "PATCH",
+        "url_contains": "/repos/acme/n8n-rs/issues/42",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/repos/acme/n8n-rs/issues/42/comments",
+        "status": 201
+      }
+    ]
+  }
+}

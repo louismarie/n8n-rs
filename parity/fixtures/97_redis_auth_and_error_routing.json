@@ -1,0 +1,105 @@
+{
+  "mock_redis": {
+    "password": "redis-secret-pw-97",
+    "expected_connections": 2
+  },
+  "encrypted_credentials": {
+    "encryption_key": "redis-enc-key-97",
+    "assert_zero_leak_secrets": [
+      "redis-secret-pw-97"
+    ],
+    "items": [
+      {
+        "id": "redis-cred-97",
+        "name": "Redis Main",
+        "cred_type": "redis",
+        "data": {
+          "host": "127.0.0.1",
+          "password": "redis-secret-pw-97"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "id": "wf-97",
+    "name": "Redis Auth Guard",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "PingGood",
+        "type": "n8n-nodes-base.redis",
+        "credentials": {
+          "redis": {
+            "id": "redis-cred-97",
+            "name": "Redis Main"
+          }
+        },
+        "parameters": {
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "ping"
+        }
+      },
+      {
+        "id": "3",
+        "name": "PingBad",
+        "type": "n8n-nodes-base.redis",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "password": "wrong-password-97",
+          "operation": "ping"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "PingGood",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PingGood": {
+        "main": [
+          [
+            {
+              "node": "PingBad",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": [
+      "WRONGPASS"
+    ],
+    "node_outputs": {
+      "PingGood": [
+        [
+          {
+            "reply": "PONG"
+          }
+        ]
+      ]
+    }
+  }
+}

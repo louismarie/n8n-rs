@@ -1,0 +1,141 @@
+{
+  "workflow": {
+    "id": "wf-80",
+    "name": "Cross Node References",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Seed",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Normalize",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "code",
+                "value": "={{ $json.code.toUpperCase() }}"
+              },
+              {
+                "name": "amount",
+                "value": "={{ $json.amount * 2 }}"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Combine",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "idx",
+                "value": "={{ $itemIndex }}"
+              },
+              {
+                "name": "seedItem",
+                "value": "={{ $('Seed').item.json.code }}"
+              },
+              {
+                "name": "seedFirst",
+                "value": "={{ $('Seed').first().json.code }}"
+              },
+              {
+                "name": "seedLast",
+                "value": "={{ $('Seed').last().json.code }}"
+              },
+              {
+                "name": "seedAllCount",
+                "value": "={{ $('Seed').all().length }}"
+              },
+              {
+                "name": "matched0",
+                "value": "={{ $('Normalize').itemMatching(0).json.code }}"
+              },
+              {
+                "name": "normExecuted",
+                "value": "={{ $('Normalize').isExecuted }}"
+              },
+              {
+                "name": "doubled",
+                "value": "={{ $json.amount }}"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Seed": {
+        "main": [
+          [
+            {
+              "node": "Normalize",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Normalize": {
+        "main": [
+          [
+            {
+              "node": "Combine",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "code": "us",
+      "amount": 10
+    },
+    {
+      "code": "eu",
+      "amount": 25
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Combine": [
+        [
+          {
+            "idx": 0,
+            "seedItem": "us",
+            "seedFirst": "us",
+            "seedLast": "eu",
+            "seedAllCount": 2,
+            "matched0": "US",
+            "normExecuted": true,
+            "doubled": 20
+          },
+          {
+            "idx": 1,
+            "seedItem": "eu",
+            "seedFirst": "us",
+            "seedLast": "eu",
+            "seedAllCount": 2,
+            "matched0": "US",
+            "normExecuted": true,
+            "doubled": 50
+          }
+        ]
+      ]
+    }
+  }
+}

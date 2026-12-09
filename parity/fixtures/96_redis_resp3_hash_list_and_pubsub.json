@@ -1,0 +1,194 @@
+{
+  "mock_redis": {
+    "expected_connections": 5
+  },
+  "workflow": {
+    "id": "wf-96",
+    "name": "Redis RESP3 Hash List PubSub",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "HashSet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "hset",
+          "key": "acct:96",
+          "fields": {
+            "plan": "enterprise",
+            "seats": "25"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "HashGetAll",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "hgetall",
+          "key": "acct:96"
+        }
+      },
+      {
+        "id": "4",
+        "name": "QueuePush",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "lpush",
+          "key": "jobs:96",
+          "values": [
+            "job-a",
+            "job-b"
+          ]
+        }
+      },
+      {
+        "id": "5",
+        "name": "QueuePop",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "rpop",
+          "key": "jobs:96"
+        }
+      },
+      {
+        "id": "6",
+        "name": "PubEvent",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "publish",
+          "channel": "billing.events",
+          "message": "synced"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "HashSet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HashSet": {
+        "main": [
+          [
+            {
+              "node": "HashGetAll",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "HashGetAll": {
+        "main": [
+          [
+            {
+              "node": "QueuePush",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "QueuePush": {
+        "main": [
+          [
+            {
+              "node": "QueuePop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "QueuePop": {
+        "main": [
+          [
+            {
+              "node": "PubEvent",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "HashSet": [
+        [
+          {
+            "key": "acct:96",
+            "fieldsAdded": 2
+          }
+        ]
+      ],
+      "HashGetAll": [
+        [
+          {
+            "key": "acct:96",
+            "hash": {
+              "plan": "enterprise",
+              "seats": "25"
+            }
+          }
+        ]
+      ],
+      "QueuePush": [
+        [
+          {
+            "key": "jobs:96",
+            "length": 2
+          }
+        ]
+      ],
+      "QueuePop": [
+        [
+          {
+            "key": "jobs:96",
+            "value": "job-a"
+          }
+        ]
+      ],
+      "PubEvent": [
+        [
+          {
+            "channel": "billing.events",
+            "receivers": 1
+          }
+        ]
+      ]
+    }
+  }
+}

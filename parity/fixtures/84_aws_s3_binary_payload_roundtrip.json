@@ -1,0 +1,144 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000001",
+    "secret_access_key": "test-secret-access-key-000001",
+    "verify_sigv4": true,
+    "expected_requests": 2
+  },
+  "options": {
+    "now_override": "2026-04-01T12:00:00Z"
+  },
+  "workflow": {
+    "id": "wf-84",
+    "name": "AWS S3 Binary Roundtrip",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "UploadBin",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "us-east-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "upload",
+          "bucketName": "blobs",
+          "fileKey": "backups/inv84.json.gz",
+          "binaryData": true,
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "3",
+        "name": "DownloadBin",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "us-east-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "download",
+          "bucketName": "blobs",
+          "fileKey": "backups/inv84.json.gz",
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Gunzip",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "decompress",
+          "outputFormat": "gzip",
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "5",
+        "name": "ToJson",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "binaryToJson",
+          "sourceKey": "data",
+          "setAllData": true
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "UploadBin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "UploadBin": {
+        "main": [
+          [
+            {
+              "node": "DownloadBin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DownloadBin": {
+        "main": [
+          [
+            {
+              "node": "Gunzip",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Gunzip": {
+        "main": [
+          [
+            {
+              "node": "ToJson",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "binary": {
+        "data": {
+          "data": "H4sIAAAAAAACA6tWyswry89MTlWyUvL0C9O1MFHSUUrMzS/NK1GysrQ0MKgFANP2bbAiAAAA",
+          "mimeType": "application/gzip",
+          "fileName": "inv84.json.gz"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ToJson": [
+        [
+          {
+            "invoice": "INV-84",
+            "amount": 9900
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,22 +1,31 @@
 #![forbid(unsafe_code)]
 
+pub mod aws_sigv4;
 pub mod code_node;
 pub mod conditions;
 pub mod engine;
 pub mod error;
 pub mod expr;
 pub mod http_client;
+pub mod jmespath;
 pub mod metrics;
 pub mod multipart;
 pub mod nodes;
 pub mod nodes_ai;
 pub mod nodes_ext;
+pub mod nodes_integrations;
 pub mod nodes_pass3;
 pub mod postgres_wire;
 pub mod queue;
+pub mod redis_resp;
 pub mod server;
 pub mod storage;
 pub mod workflow;
+
+pub use aws_sigv4::{
+    aws_uri_encode, derive_sigv4_signing_key, sha256_hex, sign_aws_v4, verify_aws_v4_authorization,
+    SigV4Request, SigV4SignedOutput,
+};
 
 pub use code_node::{
     execute_code_node, DEFAULT_CODE_MAX_ALLOC_BYTES, DEFAULT_CODE_MAX_INSTRUCTIONS,
@@ -37,6 +46,7 @@ pub use http_client::{
     ssrf_block_reason, HttpRequestSpec, HttpResponse, HttpSecurityPolicy, RecordedHttpRequest,
     DEFAULT_MAX_HTTP_REDIRECTS, DEFAULT_MAX_HTTP_RESPONSE_BYTES,
 };
+pub use jmespath::evaluate_jmespath;
 pub use metrics::{normalize_metric_route, MetricsRegistry};
 pub use multipart::{
     build_multipart_form_data, extract_multipart_boundary, parse_multipart_form_data,
@@ -52,6 +62,10 @@ pub use nodes_ext::{
     compute_wait_resume_token, cron_matches, parse_csv, stringify_csv, WaitResumeToken,
     WebhookResponseSpec,
 };
+pub use nodes_integrations::{
+    build_slack_blocks, stripe_form_encode, verify_github_webhook_signature,
+    verify_stripe_webhook_signature, StripeSignatureInfo, DEFAULT_STRIPE_TOLERANCE_SECONDS,
+};
 pub use nodes_pass3::{
     constant_time_eq, gunzip_bytes, gzip_bytes, html_to_markdown, make_binary_entry,
     markdown_to_html, parse_postgres_url, rewrite_postgres_placeholders, unzip_bytes, zip_entries,
@@ -59,6 +73,10 @@ pub use nodes_pass3::{
 };
 pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
 pub use queue::{ExecutionQueue, QueueConfig};
+pub use redis_resp::{
+    decode_resp_slice, encode_resp_command, encode_resp_value, read_resp_value, RedisClient,
+    RedisConfig, RespValue, MAX_RESP_BULK_BYTES, MAX_RESP_COLLECTION_LEN, MAX_RESP_DEPTH,
+};
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
     WebhookServer, WebhookServerHandle, DEFAULT_MAX_UPLOAD_BYTES,

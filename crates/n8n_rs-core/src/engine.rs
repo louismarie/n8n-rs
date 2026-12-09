@@ -400,7 +400,7 @@ fn execute_workflow_internal(
     let mut webhook_response: Option<WebhookResponseSpec> = None;
     let mut pending_resume: Option<WaitResumeToken> = None;
 
-    let runtime_meta = ExprRuntimeMeta {
+    let mut runtime_meta = ExprRuntimeMeta {
         execution_id: options
             .execution_id
             .clone()
@@ -409,6 +409,7 @@ fn execute_workflow_internal(
         workflow_id: wf.id.clone().unwrap_or_default(),
         workflow_name: wf.name.clone(),
         workflow_active: wf.active,
+        run_index: 0,
         env: options.env.clone(),
         vars: options.vars.clone(),
         now_override: options.now_override,
@@ -591,6 +592,7 @@ fn execute_workflow_internal(
                 errors,
             ));
         }
+        runtime_meta.run_index = run_index;
 
         let inputs = pending_inputs.remove(&node.name).unwrap_or_default();
         let input_count: usize = inputs

@@ -324,6 +324,7 @@ fn expression_helpers_env_vars_luxon_and_data_transforms() {
         workflow_id: "wf-1".into(),
         workflow_name: "Order Pipeline".into(),
         workflow_active: true,
+        run_index: 0,
         env,
         vars,
         now_override: Some(now),

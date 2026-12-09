@@ -103,6 +103,8 @@ pub struct HttpResponse {
     pub headers: BTreeMap<String, String>,
     pub body_text: String,
     pub body_json: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -667,6 +669,7 @@ fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<HttpResponse, Eng
         headers,
         body_text,
         body_json,
+        body_bytes: decoded_body,
     })
 }
 

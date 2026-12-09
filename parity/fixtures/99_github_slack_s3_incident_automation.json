@@ -1,0 +1,169 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000001",
+    "secret_access_key": "test-secret-access-key-000001",
+    "verify_sigv4": true,
+    "expected_requests": 1
+  },
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/repos/acme/ops/issues/99/comments",
+      "status": 201,
+      "body": {
+        "id": 9901,
+        "body": "Archived and escalated"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-INCIDENTS",
+        "ts": "1775000099.000100"
+      }
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "options": {
+    "now_override": "2026-04-01T12:00:00Z"
+  },
+  "workflow": {
+    "id": "wf-99",
+    "name": "GitHub S3 Slack Incident",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyGh",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "resource": "webhook",
+          "operation": "verifySignature",
+          "webhookSecret": "whsec_gh_incident_99"
+        }
+      },
+      {
+        "id": "3",
+        "name": "GhComment",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_99",
+          "resource": "issue",
+          "operation": "createComment",
+          "owner": "acme",
+          "repository": "ops",
+          "issueNumber": "={{ $json.event.issue.number }}",
+          "body": "Archived and escalated"
+        }
+      },
+      {
+        "id": "4",
+        "name": "S3Audit",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "us-east-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "putObject",
+          "bucketName": "incidents",
+          "fileKey": "={{ 'gh/' + $('VerifyGh').first().json.event.issue.number + '.json' }}",
+          "fileContent": "={{ JSON.stringify($('VerifyGh').first().json.event) }}",
+          "contentType": "application/json"
+        }
+      },
+      {
+        "id": "5",
+        "name": "SlackAlert",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_99",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-INCIDENTS",
+          "text": "={{ $('VerifyGh').first().json.event.issue.title }}",
+          "headerText": "Incident Escalated",
+          "sectionText": "={{ 'Archived to s3://' + $json.bucket + '/' + $json.key }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyGh",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "VerifyGh": {
+        "main": [
+          [
+            {
+              "node": "GhComment",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "GhComment": {
+        "main": [
+          [
+            {
+              "node": "S3Audit",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "S3Audit": {
+        "main": [
+          [
+            {
+              "node": "SlackAlert",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "headers": {
+        "x-hub-signature-256": "sha256=9750cde0fa6fc2ce2ff66b2f5db7ad44502b477b3b1a692e235208a95cd3b0dd"
+      },
+      "rawBody": "{\"action\":\"opened\",\"issue\":{\"number\":99,\"title\":\"DB Pool Exhausted\"}}"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SlackAlert": [
+        [
+          {
+            "ok": true,
+            "channel": "C-INCIDENTS",
+            "ts": "1775000099.000100"
+          }
+        ]
+      ]
+    }
+  }
+}

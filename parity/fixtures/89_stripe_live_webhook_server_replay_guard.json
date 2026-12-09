@@ -1,0 +1,85 @@
+{
+  "workflow": {
+    "id": "wf-89-stripe-live",
+    "name": "Live Stripe Replay Guard",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "stripe/replay-guarded",
+          "authentication": "stripeSignature",
+          "hmacSecret": "whsec_live_replay_89",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1775000100
+        }
+      },
+      {
+        "id": "2",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": {
+            "accepted": true,
+            "id": "={{ $json.body.id }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/stripe/replay-guarded",
+      "headers": {
+        "Stripe-Signature": "t=1775000050,v1=1b2d06282da9125bd676ccd503e33932857916ef785b678a64d369202426fb24",
+        "Content-Type": "application/json"
+      },
+      "raw_body": "{\"id\":\"evt_live_89\",\"amount\":2500}",
+      "expected_status": 200,
+      "expected_body": {
+        "accepted": true,
+        "id": "evt_live_89"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/stripe/replay-guarded",
+      "headers": {
+        "Stripe-Signature": "t=1774999000,v1=b5b66f443b542b5abc3dbf1504419f5f4e8f1708f8c839ac54e8d645ff221e6c",
+        "Content-Type": "application/json"
+      },
+      "raw_body": "{\"id\":\"evt_live_89\",\"amount\":2500}",
+      "expected_status": 401
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/stripe/replay-guarded",
+      "headers": {
+        "Stripe-Signature": "t=1775000050,v1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "Content-Type": "application/json"
+      },
+      "raw_body": "{\"id\":\"evt_live_89\",\"amount\":2500}",
+      "expected_status": 401
+    }
+  ],
+  "expected_persisted_executions": 1
+}

@@ -1,0 +1,152 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/repos/acme/n8n-rs/pulls",
+      "status": 201,
+      "body": {
+        "number": 108,
+        "title": "Release v0.4.0",
+        "state": "open"
+      }
+    },
+    {
+      "method": "PUT",
+      "path_prefix": "/repos/acme/n8n-rs/pulls/108/merge",
+      "status": 200,
+      "body": {
+        "merged": true,
+        "sha": "abc123def456"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/repos/acme/n8n-rs/releases",
+      "status": 201,
+      "body": {
+        "id": 501,
+        "tag_name": "v0.4.0",
+        "name": "v0.4.0"
+      }
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "id": "wf-91",
+    "name": "GitHub PR & Release",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "OpenPR",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo91",
+          "resource": "pullRequest",
+          "operation": "create",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "title": "Release v0.4.0",
+          "head": "feat/pass6",
+          "base": "main"
+        }
+      },
+      {
+        "id": "3",
+        "name": "MergePR",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo91",
+          "resource": "pullRequest",
+          "operation": "merge",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "pullNumber": "={{ $json.number }}",
+          "merge_method": "squash"
+        }
+      },
+      {
+        "id": "4",
+        "name": "PublishRelease",
+        "type": "n8n-nodes-base.github",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_gh_token_demo91",
+          "resource": "release",
+          "operation": "create",
+          "owner": "acme",
+          "repository": "n8n-rs",
+          "tagName": "v0.4.0",
+          "name": "v0.4.0"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "OpenPR",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "OpenPR": {
+        "main": [
+          [
+            {
+              "node": "MergePR",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MergePR": {
+        "main": [
+          [
+            {
+              "node": "PublishRelease",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "MergePR": [
+        [
+          {
+            "merged": true,
+            "sha": "abc123def456"
+          }
+        ]
+      ],
+      "PublishRelease": [
+        [
+          {
+            "id": 501,
+            "tag_name": "v0.4.0",
+            "name": "v0.4.0"
+          }
+        ]
+      ]
+    }
+  }
+}

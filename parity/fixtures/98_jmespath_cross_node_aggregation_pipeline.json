@@ -1,0 +1,109 @@
+{
+  "workflow": {
+    "id": "wf-98",
+    "name": "JMESPath Cross-Node Analytics",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Orders",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "OneRow",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {
+          "maxItems": 1
+        }
+      },
+      {
+        "id": "3",
+        "name": "Analytics",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "paidIds",
+                "value": "={{ $jmespath($('Orders').all(), \"[?json.status == 'paid'].json.id | sort(@) | join(',', @)\") }}"
+              },
+              {
+                "name": "paidRevenue",
+                "value": "={{ $jmespath($('Orders').all(), \"[?json.status == 'paid'].json.amount | sum(@)\") }}"
+              },
+              {
+                "name": "topCustomer",
+                "value": "={{ $jmespath($('Orders').all(), 'max_by(@, &json.amount).json.customer') }}"
+              },
+              {
+                "name": "orderCount",
+                "value": "={{ $('Orders').all().length }}"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Orders": {
+        "main": [
+          [
+            {
+              "node": "OneRow",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "OneRow": {
+        "main": [
+          [
+            {
+              "node": "Analytics",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": "O-3",
+      "customer": "Carol",
+      "amount": 320,
+      "status": "paid"
+    },
+    {
+      "id": "O-1",
+      "customer": "Alice",
+      "amount": 180,
+      "status": "paid"
+    },
+    {
+      "id": "O-2",
+      "customer": "Bob",
+      "amount": 90,
+      "status": "refunded"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Analytics": [
+        [
+          {
+            "paidIds": "O-1,O-3",
+            "paidRevenue": 500,
+            "topCustomer": "Carol",
+            "orderCount": 3
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1819,7 +1819,30 @@ fn verify_webhook_auth(
             };
 
             let valid = if hdr_name == "stripe-signature" || sig_raw.contains("v1=") {
-                verify_stripe_style_signature(secret.as_bytes(), &req.body_bytes, sig_raw)
+                let tol = params
+                    .get("toleranceSeconds")
+                    .or_else(|| {
+                        params
+                            .get("options")
+                            .and_then(|o| o.get("toleranceSeconds"))
+                    })
+                    .and_then(Value::as_u64);
+                if let Some(tolerance_secs) = tol {
+                    let now_unix = params
+                        .get("nowOverrideUnix")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_else(|| Utc::now().timestamp());
+                    crate::nodes_integrations::verify_stripe_webhook_signature(
+                        secret.as_bytes(),
+                        &req.body_bytes,
+                        sig_raw,
+                        now_unix,
+                        tolerance_secs,
+                    )
+                    .is_ok()
+                } else {
+                    verify_stripe_style_signature(secret.as_bytes(), &req.body_bytes, sig_raw)
+                }
             } else {
                 verify_github_style_signature(secret.as_bytes(), &req.body_bytes, sig_raw)
             };

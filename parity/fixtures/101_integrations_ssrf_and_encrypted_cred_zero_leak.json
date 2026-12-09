@@ -1,0 +1,76 @@
+{
+  "encrypted_credentials": {
+    "encryption_key": "old-integrations-key-101",
+    "rotate_to_key": "new-integrations-key-101",
+    "assert_zero_leak_secrets": [
+      "stripe-secret-zero-leak-101"
+    ],
+    "items": [
+      {
+        "id": "stripe-cred-101",
+        "name": "Stripe Billing",
+        "cred_type": "stripeApi",
+        "data": {
+          "secretKey": "stripe-secret-zero-leak-101"
+        }
+      }
+    ]
+  },
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true,
+      "allowed_hosts": [],
+      "max_response_bytes": 1048576,
+      "follow_redirects": true,
+      "max_redirects": 3
+    }
+  },
+  "workflow": {
+    "id": "wf-101",
+    "name": "Stripe SSRF Zero Leak",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "StripeBlocked",
+        "type": "n8n-nodes-base.stripe",
+        "credentials": {
+          "stripeApi": {
+            "id": "stripe-cred-101",
+            "name": "Stripe Billing"
+          }
+        },
+        "parameters": {
+          "baseUrl": "http://10.0.0.1:8080",
+          "resource": "customers",
+          "operation": "getAll"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "StripeBlocked",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "expect_error_contains": "SSRF blocked"
+  }
+}

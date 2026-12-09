@@ -1,0 +1,101 @@
+{
+  "workflow": {
+    "id": "wf-77",
+    "name": "JMESPath Filter Pipe Sort",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Query",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "sortedHigh",
+                "value": "={{ $jmespath($json, \"items[?price > `10`].name | sort(@)\") }}",
+                "type": "array"
+              },
+              {
+                "name": "activePro",
+                "value": "={{ $jmespath($json, \"items[?price >= `15` && active == `true`].name | sort(@)\") }}",
+                "type": "array"
+              },
+              {
+                "name": "topCount",
+                "value": "={{ $jmespath($json, \"items[?price > `10`] | length(@)\") }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Query",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "items": [
+        {
+          "name": "zeta",
+          "price": 25,
+          "active": true
+        },
+        {
+          "name": "beta",
+          "price": 8,
+          "active": true
+        },
+        {
+          "name": "alpha",
+          "price": 15,
+          "active": true
+        },
+        {
+          "name": "delta",
+          "price": 30,
+          "active": false
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Query": [
+        [
+          {
+            "sortedHigh": [
+              "alpha",
+              "delta",
+              "zeta"
+            ],
+            "activePro": [
+              "alpha",
+              "zeta"
+            ],
+            "topCount": 3
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,217 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000001",
+    "secret_access_key": "test-secret-access-key-000001",
+    "verify_sigv4": true,
+    "expected_requests": 5
+  },
+  "options": {
+    "now_override": "2026-04-01T12:00:00Z"
+  },
+  "workflow": {
+    "id": "wf-83",
+    "name": "AWS S3 CRUD",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "PutMany",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "eu-west-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "putObject",
+          "bucketName": "archive",
+          "fileKey": "={{ $json.key }}",
+          "fileContent": "={{ $json.body }}",
+          "contentType": "text/plain"
+        }
+      },
+      {
+        "id": "3",
+        "name": "OneItem",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {
+          "maxItems": 1
+        }
+      },
+      {
+        "id": "4",
+        "name": "ListV2",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "eu-west-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "listObjectsV2",
+          "bucketName": "archive",
+          "prefix": "logs/"
+        }
+      },
+      {
+        "id": "5",
+        "name": "PickFirst",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {
+          "maxItems": 1
+        }
+      },
+      {
+        "id": "6",
+        "name": "DelObj",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "eu-west-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "deleteObject",
+          "bucketName": "archive",
+          "fileKey": "={{ $json.key }}"
+        }
+      },
+      {
+        "id": "7",
+        "name": "HeadAfterDel",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "eu-west-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "headObject",
+          "bucketName": "archive",
+          "fileKey": "={{ $json.key }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "PutMany",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PutMany": {
+        "main": [
+          [
+            {
+              "node": "OneItem",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "OneItem": {
+        "main": [
+          [
+            {
+              "node": "ListV2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ListV2": {
+        "main": [
+          [
+            {
+              "node": "PickFirst",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PickFirst": {
+        "main": [
+          [
+            {
+              "node": "DelObj",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DelObj": {
+        "main": [
+          [
+            {
+              "node": "HeadAfterDel",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "key": "logs/a.txt",
+      "body": "alpha-doc"
+    },
+    {
+      "key": "logs/b.txt",
+      "body": "beta-doc"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ListV2": [
+        [
+          {
+            "key": "logs/a.txt",
+            "etag": "3c6d8aaabf2ecdd7",
+            "size": 9
+          },
+          {
+            "key": "logs/b.txt",
+            "etag": "f1217593b51f5932",
+            "size": 8
+          }
+        ]
+      ],
+      "DelObj": [
+        [
+          {
+            "deleted": true,
+            "bucket": "archive",
+            "key": "logs/a.txt",
+            "statusCode": 204
+          }
+        ]
+      ],
+      "HeadAfterDel": [
+        [
+          {
+            "exists": false,
+            "bucket": "archive",
+            "key": "logs/a.txt",
+            "etag": "",
+            "contentType": "application/octet-stream",
+            "contentLength": 0,
+            "statusCode": 404
+          }
+        ]
+      ]
+    }
+  }
+}

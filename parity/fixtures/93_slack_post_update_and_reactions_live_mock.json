@@ -1,0 +1,183 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-OPS",
+        "ts": "1775000001.000100"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.update",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-OPS",
+        "ts": "1775000001.000100",
+        "text": "Deploy succeeded"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/reactions.add",
+      "status": 200,
+      "body": {
+        "ok": true
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.delete",
+      "status": 200,
+      "body": {
+        "ok": false,
+        "error": "message_not_found"
+      }
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "workflow": {
+    "id": "wf-93",
+    "name": "Slack Post Update React",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Post",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_93",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-OPS",
+          "text": "Deploy starting..."
+        }
+      },
+      {
+        "id": "3",
+        "name": "Update",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_93",
+          "resource": "message",
+          "operation": "update",
+          "channel": "={{ $json.channel }}",
+          "ts": "={{ $json.ts }}",
+          "text": "Deploy succeeded"
+        }
+      },
+      {
+        "id": "4",
+        "name": "React",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_93",
+          "resource": "reaction",
+          "operation": "add",
+          "channel": "={{ $json.channel }}",
+          "timestamp": "={{ $json.ts }}",
+          "name": "white_check_mark"
+        }
+      },
+      {
+        "id": "5",
+        "name": "FailDelete",
+        "type": "n8n-nodes-base.slack",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_93",
+          "resource": "message",
+          "operation": "delete",
+          "channel": "C-OPS",
+          "ts": "0000.0000"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Post",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Post": {
+        "main": [
+          [
+            {
+              "node": "Update",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Update": {
+        "main": [
+          [
+            {
+              "node": "React",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "React": {
+        "main": [
+          [
+            {
+              "node": "FailDelete",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": [
+      "message_not_found"
+    ],
+    "node_outputs": {
+      "React": [
+        [
+          {
+            "ok": true
+          }
+        ]
+      ],
+      "FailDelete": [
+        [],
+        [
+          {
+            "error": "node 'FailDelete' execution failed: Slack chat.delete failed (HTTP 200): message_not_found"
+          }
+        ]
+      ]
+    }
+  }
+}

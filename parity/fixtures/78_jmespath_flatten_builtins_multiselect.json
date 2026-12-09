@@ -1,0 +1,128 @@
+{
+  "workflow": {
+    "id": "wf-78",
+    "name": "JMESPath Builtins & Flatten",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Eval",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "flatTags",
+                "value": "={{ $jmespath($json, 'groups[].tags[] | sort(@)') }}"
+              },
+              {
+                "name": "tagCsv",
+                "value": "={{ $jmespath($json, \"groups[].tags[] | sort(@) | join('-', @)\") }}"
+              },
+              {
+                "name": "hasRust",
+                "value": "={{ $jmespath($json, \"groups[].tags[] | contains(@, 'rust')\") }}"
+              },
+              {
+                "name": "metaKeys",
+                "value": "={{ $jmespath($json, 'keys(metrics)') }}"
+              },
+              {
+                "name": "metaMax",
+                "value": "={{ $jmespath($json, 'values(metrics) | max(@)') }}"
+              },
+              {
+                "name": "metaMin",
+                "value": "={{ $jmespath($json, 'values(metrics) | min(@)') }}"
+              },
+              {
+                "name": "summary",
+                "value": "={{ $jmespath($json, 'sort_by(groups, &score)[*].{g: id, s: score}') }}"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Eval",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "groups": [
+        {
+          "id": "g2",
+          "score": 90,
+          "tags": [
+            "rust",
+            "api"
+          ]
+        },
+        {
+          "id": "g1",
+          "score": 40,
+          "tags": [
+            "sql"
+          ]
+        }
+      ],
+      "metrics": {
+        "cpu": 12,
+        "mem": 64,
+        "disk": 88
+      }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Eval": [
+        [
+          {
+            "flatTags": [
+              "api",
+              "rust",
+              "sql"
+            ],
+            "tagCsv": "api-rust-sql",
+            "hasRust": true,
+            "metaKeys": [
+              "cpu",
+              "disk",
+              "mem"
+            ],
+            "metaMax": 88,
+            "metaMin": 12,
+            "summary": [
+              {
+                "g": "g1",
+                "s": 40
+              },
+              {
+                "g": "g2",
+                "s": 90
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

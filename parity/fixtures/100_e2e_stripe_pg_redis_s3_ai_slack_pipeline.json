@@ -1,0 +1,265 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000001",
+    "secret_access_key": "test-secret-access-key-000001",
+    "verify_sigv4": true,
+    "expected_requests": 1
+  },
+  "mock_redis": {
+    "expected_connections": 2
+  },
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "body": {
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "Archived inv_100 ($125.00) across Postgres, Redis, and S3."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-BILLING",
+        "ts": "1775000100.000100"
+      }
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "id": "wf-100-e2e",
+    "name": "Full Multi-Integration Billing Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "StripeHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "billing/e2e",
+          "authentication": "stripeSignature",
+          "hmacSecret": "whsec_e2e_pipeline_100",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1775000080
+        }
+      },
+      {
+        "id": "2",
+        "name": "PgUpsert",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "operation": "upsert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS e2e_billing (id TEXT PRIMARY KEY, customer TEXT NOT NULL, amount_paid INTEGER NOT NULL)"
+          ],
+          "table": "e2e_billing",
+          "matchingColumns": [
+            "id"
+          ],
+          "columns": {
+            "value": {
+              "id": "={{ $json.body.data.object.id }}",
+              "customer": "={{ $json.body.data.object.customer }}",
+              "amount_paid": "={{ $json.body.data.object.amount_paid }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "RedisSet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "set",
+          "key": "={{ 'inv:' + $json.id }}",
+          "value": "={{ JSON.stringify($json) }}",
+          "ttl": 3600
+        }
+      },
+      {
+        "id": "4",
+        "name": "RedisGet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "get",
+          "key": "={{ 'inv:' + $('PgUpsert').first().json.id }}",
+          "parseJson": true
+        }
+      },
+      {
+        "id": "5",
+        "name": "S3Archive",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "us-east-1",
+          "accessKeyId": "TESTACCESSKEY0000001",
+          "secretAccessKey": "test-secret-access-key-000001",
+          "operation": "putObject",
+          "bucketName": "billing-archive",
+          "fileKey": "={{ 'invoices/' + $('PgUpsert').first().json.id + '.json' }}",
+          "fileContent": "={{ JSON.stringify($json.value) }}",
+          "contentType": "application/json"
+        }
+      },
+      {
+        "id": "6",
+        "name": "AiSummary",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "prompt": "={{ 'Summarize archived invoice ' + $json.key }}"
+        }
+      },
+      {
+        "id": "7",
+        "name": "SlackNotify",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_100",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-BILLING",
+          "text": "={{ $json.output }}",
+          "headerText": "Billing Pipeline Synced",
+          "sectionText": "={{ $json.output }}"
+        }
+      },
+      {
+        "id": "8",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": {
+            "synced": true,
+            "invoiceId": "={{ $('PgUpsert').first().json.id }}",
+            "s3Key": "={{ $('S3Archive').first().json.key }}",
+            "summary": "={{ $('AiSummary').first().json.output }}",
+            "slackOk": "={{ $json.ok }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "StripeHook": {
+        "main": [
+          [
+            {
+              "node": "PgUpsert",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PgUpsert": {
+        "main": [
+          [
+            {
+              "node": "RedisSet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RedisSet": {
+        "main": [
+          [
+            {
+              "node": "RedisGet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RedisGet": {
+        "main": [
+          [
+            {
+              "node": "S3Archive",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "S3Archive": {
+        "main": [
+          [
+            {
+              "node": "AiSummary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AiSummary": {
+        "main": [
+          [
+            {
+              "node": "SlackNotify",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlackNotify": {
+        "main": [
+          [
+            {
+              "node": "Respond",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/billing/e2e",
+      "headers": {
+        "Stripe-Signature": "t=1775000050,v1=6d2dbc41e4614a7352292452ede68398bd523f278eb2681c8eaf690de3a11fb7",
+        "Content-Type": "application/json"
+      },
+      "raw_body": "{\"id\":\"evt_100\",\"type\":\"invoice.paid\",\"data\":{\"object\":{\"id\":\"inv_100\",\"customer\":\"cus_100\",\"amount_paid\":12500}}}",
+      "expected_status": 200,
+      "expected_body": {
+        "synced": true,
+        "invoiceId": "inv_100",
+        "s3Key": "invoices/inv_100.json",
+        "summary": "Archived inv_100 ($125.00) across Postgres, Redis, and S3.",
+        "slackOk": true
+      }
+    }
+  ],
+  "expected_persisted_executions": 1
+}

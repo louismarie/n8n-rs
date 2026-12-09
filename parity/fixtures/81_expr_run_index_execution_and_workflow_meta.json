@@ -1,0 +1,136 @@
+{
+  "workflow": {
+    "id": "wf-81-meta",
+    "name": "Batch RunIndex Telemetry",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Loop",
+        "type": "n8n-nodes-base.splitInBatches",
+        "parameters": {
+          "batchSize": 2
+        }
+      },
+      {
+        "id": "3",
+        "name": "Stamp",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "id",
+                "value": "={{ $json.id }}"
+              },
+              {
+                "name": "runIndex",
+                "value": "={{ $runIndex }}"
+              },
+              {
+                "name": "itemIndex",
+                "value": "={{ $itemIndex }}"
+              },
+              {
+                "name": "execId",
+                "value": "={{ $execution.id }}"
+              },
+              {
+                "name": "wfName",
+                "value": "={{ $workflow.name }}"
+              },
+              {
+                "name": "wfActive",
+                "value": "={{ $workflow.active }}"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Loop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Loop": {
+        "main": [
+          [],
+          [
+            {
+              "node": "Stamp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Stamp": {
+        "main": [
+          [
+            {
+              "node": "Loop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "options": {
+    "execution_id": "exec-batch-777"
+  },
+  "input_items": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Stamp": [
+        [
+          {
+            "id": 5,
+            "runIndex": 2,
+            "itemIndex": 0,
+            "execId": "exec-batch-777",
+            "wfName": "Batch RunIndex Telemetry",
+            "wfActive": true
+          }
+        ]
+      ]
+    },
+    "trace": {
+      "min_runs": {
+        "Stamp": 3
+      }
+    }
+  }
+}

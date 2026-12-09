@@ -1,0 +1,108 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-ALERTS",
+        "ts": "1775000094.000001"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-94",
+    "name": "Slack Block Kit",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SendBlocks",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_token_94",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-ALERTS",
+          "text": "Incident #94",
+          "headerText": "={{ 'Incident #' + $json.incidentId }}",
+          "sectionText": "={{ 'Severity: *' + $json.severity + '*' }}",
+          "fields": [
+            {
+              "title": "Service",
+              "value": "={{ $json.service }}"
+            }
+          ],
+          "divider": true,
+          "buttons": [
+            {
+              "text": "Acknowledge",
+              "actionId": "ack_94",
+              "value": "94",
+              "style": "primary"
+            }
+          ],
+          "contextElements": [
+            "Automated alert"
+          ]
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SendBlocks",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "incidentId": 94,
+      "severity": "HIGH",
+      "service": "checkout"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SendBlocks": [
+        [
+          {
+            "ok": true,
+            "channel": "C-ALERTS",
+            "ts": "1775000094.000001"
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/api/chat.postMessage",
+        "wire_body_contains": [
+          "\"type\":\"header\"",
+          "Incident #94",
+          "\"type\":\"divider\"",
+          "\"action_id\":\"ack_94\"",
+          "\"type\":\"context\""
+        ],
+        "status": 200
+      }
+    ]
+  }
+}

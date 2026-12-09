@@ -1,0 +1,206 @@
+{
+  "mock_redis": {
+    "expected_connections": 6
+  },
+  "workflow": {
+    "id": "wf-95",
+    "name": "Redis RESP2 KV",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SetVal",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "set",
+          "key": "session:95",
+          "value": "{\"user\":\"alice\"}",
+          "ttl": 120
+        }
+      },
+      {
+        "id": "3",
+        "name": "GetVal",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "get",
+          "key": "session:95",
+          "parseJson": true
+        }
+      },
+      {
+        "id": "4",
+        "name": "Incr1",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "incr",
+          "key": "hits:95"
+        }
+      },
+      {
+        "id": "5",
+        "name": "Incr2",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "incr",
+          "key": "hits:95",
+          "amount": 4
+        }
+      },
+      {
+        "id": "6",
+        "name": "DelKey",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "del",
+          "key": "session:95"
+        }
+      },
+      {
+        "id": "7",
+        "name": "GetAfterDel",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "operation": "get",
+          "key": "session:95"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SetVal",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SetVal": {
+        "main": [
+          [
+            {
+              "node": "GetVal",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "GetVal": {
+        "main": [
+          [
+            {
+              "node": "Incr1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Incr1": {
+        "main": [
+          [
+            {
+              "node": "Incr2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Incr2": {
+        "main": [
+          [
+            {
+              "node": "DelKey",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DelKey": {
+        "main": [
+          [
+            {
+              "node": "GetAfterDel",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "SetVal": [
+        [
+          {
+            "key": "session:95",
+            "status": "OK",
+            "ttl": 120
+          }
+        ]
+      ],
+      "GetVal": [
+        [
+          {
+            "key": "session:95",
+            "value": {
+              "user": "alice"
+            }
+          }
+        ]
+      ],
+      "Incr2": [
+        [
+          {
+            "key": "hits:95",
+            "value": 5
+          }
+        ]
+      ],
+      "DelKey": [
+        [
+          {
+            "key": "session:95",
+            "deleted": 1
+          }
+        ]
+      ],
+      "GetAfterDel": [
+        [
+          {
+            "key": "session:95",
+            "value": null
+          }
+        ]
+      ]
+    }
+  }
+}

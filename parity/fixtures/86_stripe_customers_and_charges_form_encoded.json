@@ -1,0 +1,147 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/customers",
+      "status": 200,
+      "body": {
+        "id": "cus_demo_86",
+        "email": "alice@example.com",
+        "object": "customer"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/charges",
+      "status": 200,
+      "body": {
+        "id": "ch_demo_86",
+        "customer": "cus_demo_86",
+        "amount": 4900,
+        "paid": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "id": "wf-86",
+    "name": "Stripe Customer & Charge",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CreateCustomer",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo86",
+          "resource": "customer",
+          "operation": "create",
+          "idempotencyKey": "idem-cust-86",
+          "email": "={{ $json.email }}",
+          "name": "={{ $json.name }}",
+          "metadata": {
+            "tier": "pro"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "CreateCharge",
+        "type": "n8n-nodes-base.stripe",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "apiKey": "stripe_test_token_demo86",
+          "resource": "charge",
+          "operation": "create",
+          "idempotencyKey": "idem-chg-86",
+          "customer": "={{ $json.id }}",
+          "amount": 4900,
+          "currency": "usd",
+          "metadata": {
+            "order_id": "ORD-86"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CreateCustomer",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CreateCustomer": {
+        "main": [
+          [
+            {
+              "node": "CreateCharge",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "email": "alice@example.com",
+      "name": "Alice"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "CreateCharge": [
+        [
+          {
+            "id": "ch_demo_86",
+            "customer": "cus_demo_86",
+            "amount": 4900,
+            "paid": true
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/v1/customers",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Idempotency-Key": "idem-cust-86"
+        },
+        "wire_body_contains": [
+          "email=alice%40example.com",
+          "metadata%5Btier%5D=pro"
+        ],
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/v1/charges",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Idempotency-Key": "idem-chg-86"
+        },
+        "wire_body_contains": [
+          "amount=4900",
+          "currency=usd",
+          "metadata%5Border_id%5D=ORD-86"
+        ],
+        "status": 200
+      }
+    ]
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "workflow": {
+    "id": "wf-79",
+    "name": "Input Proxy Context",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Inspect",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "current",
+                "value": "={{ $input.item.json.sku }}"
+              },
+              {
+                "name": "firstSku",
+                "value": "={{ $input.first().json.sku }}"
+              },
+              {
+                "name": "lastSku",
+                "value": "={{ $input.last().json.sku }}"
+              },
+              {
+                "name": "totalItems",
+                "value": "={{ $input.all().length }}"
+              },
+              {
+                "name": "secondPrice",
+                "value": "={{ $input.all()[1].json.price }}"
+              },
+              {
+                "name": "maxPrice",
+                "value": "={{ $jmespath($input.all(), '[*].json.price | max(@)') }}"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Inspect",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "sku": "A1",
+      "price": 10
+    },
+    {
+      "sku": "B2",
+      "price": 50
+    },
+    {
+      "sku": "C3",
+      "price": 25
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Inspect": [
+        [
+          {
+            "current": "A1",
+            "firstSku": "A1",
+            "lastSku": "C3",
+            "totalItems": 3,
+            "secondPrice": 50,
+            "maxPrice": 50
+          },
+          {
+            "current": "B2",
+            "firstSku": "A1",
+            "lastSku": "C3",
+            "totalItems": 3,
+            "secondPrice": 50,
+            "maxPrice": 50
+          },
+          {
+            "current": "C3",
+            "firstSku": "A1",
+            "lastSku": "C3",
+            "totalItems": 3,
+            "secondPrice": 50,
+            "maxPrice": 50
+          }
+        ]
+      ]
+    }
+  }
+}

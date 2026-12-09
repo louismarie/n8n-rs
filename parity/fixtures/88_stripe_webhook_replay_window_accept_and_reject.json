@@ -1,0 +1,94 @@
+{
+  "options": {
+    "now_override": "2026-03-31T23:35:00Z"
+  },
+  "workflow": {
+    "id": "wf-88",
+    "name": "Stripe Replay Window",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyStripe",
+        "type": "n8n-nodes-base.stripe",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "resource": "webhook",
+          "operation": "verifySignature",
+          "webhookSecret": "whsec_replay_demo_88",
+          "toleranceSeconds": 300
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyStripe",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "headers": {
+        "stripe-signature": "t=1775000000,v1=068f066019783a76a754c5f349b96a631002be324cc6403d17c58683b629c862"
+      },
+      "rawBody": "{\"id\":\"evt_88\",\"type\":\"invoice.paid\"}"
+    },
+    {
+      "headers": {
+        "stripe-signature": "t=1774999500,v1=2a95014cc00193d3c168e1fd71e9a630047d9fde4353f98d75b901958a4a6d6b"
+      },
+      "rawBody": "{\"id\":\"evt_88\",\"type\":\"invoice.paid\"}"
+    },
+    {
+      "headers": {
+        "stripe-signature": "t=1775000000,v1=0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "rawBody": "{\"id\":\"evt_88\",\"type\":\"invoice.paid\"}"
+    }
+  ],
+  "expected": {
+    "errors_count": 2,
+    "error_substrings": [
+      "replay tolerance window",
+      "invalid Stripe webhook v1"
+    ],
+    "node_outputs": {
+      "VerifyStripe": [
+        [
+          {
+            "verified": true,
+            "timestamp": 1775000000,
+            "ageSeconds": 100,
+            "scheme": "v1",
+            "event": {
+              "id": "evt_88",
+              "type": "invoice.paid"
+            }
+          }
+        ],
+        [
+          {
+            "error": "credential crypto error: Stripe webhook timestamp outside replay tolerance window (age=600s, tolerance=300s)"
+          },
+          {
+            "error": "credential crypto error: invalid Stripe webhook v1 HMAC-SHA256 signature"
+          }
+        ]
+      ]
+    }
+  }
+}

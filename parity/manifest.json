@@ -458,6 +458,156 @@
       "category": "security",
       "description": "SSRF guard blocking AI nodes targeting 169.254.169.254 cloud metadata + OpenAI API key zero-leak across errors and SQLite persistence",
       "fixture": "fixtures/76_ai_embeddings_ssrf_and_credential_zero_leak.json"
+    },
+    {
+      "id": "77_jmespath_filter_projection_pipe_sort",
+      "category": "expressions",
+      "description": "JMESPath filtering, projections, pipe operator, and sort(@) via $jmespath(data, query)",
+      "fixture": "fixtures/77_jmespath_filter_projection_pipe_sort.json"
+    },
+    {
+      "id": "78_jmespath_flatten_builtins_multiselect",
+      "category": "expressions",
+      "description": "JMESPath flatten [], built-in functions (length/keys/values/join/contains/max/min/sort_by), and multi-select hash",
+      "fixture": "fixtures/78_jmespath_flatten_builtins_multiselect.json"
+    },
+    {
+      "id": "79_expr_input_all_first_last_item_json",
+      "category": "expressions",
+      "description": "n8n $input.all(), $input.first(), $input.last(), and $input.item.json across multi-item flows",
+      "fixture": "fixtures/79_expr_input_all_first_last_item_json.json"
+    },
+    {
+      "id": "80_expr_cross_node_refs_and_item_index",
+      "category": "expressions",
+      "description": "Cross-node $('NodeName').first(), .all(), .item, .itemMatching(), .isExecuted, and $itemIndex",
+      "fixture": "fixtures/80_expr_cross_node_refs_and_item_index.json"
+    },
+    {
+      "id": "81_expr_run_index_execution_and_workflow_meta",
+      "category": "expressions",
+      "description": "$runIndex incrementing across SplitInBatches loop iterations plus $execution.id, $workflow.name, $workflow.active",
+      "fixture": "fixtures/81_expr_run_index_execution_and_workflow_meta.json"
+    },
+    {
+      "id": "82_aws_s3_sigv4_canonical_signing_vector",
+      "category": "integrations-s3",
+      "description": "AWS S3 SigV4 canonical request + signing verified live on embedded SigV4-checking S3 mock server (PutObject + HeadObject)",
+      "fixture": "fixtures/82_aws_s3_sigv4_canonical_signing_vector.json"
+    },
+    {
+      "id": "83_aws_s3_crud_put_list_head_delete",
+      "category": "integrations-s3",
+      "description": "Live AWS S3 SigV4 CRUD: PutObject (x2) -> ListObjectsV2 XML prefix filter -> DeleteObject -> HeadObject (404 exists=false)",
+      "fixture": "fixtures/83_aws_s3_crud_put_list_head_delete.json"
+    },
+    {
+      "id": "84_aws_s3_binary_payload_roundtrip",
+      "category": "integrations-s3",
+      "description": "Lossless non-UTF-8 binary GZIP payload round-trip through AWS S3 PutObject -> GetObject -> Compression decompress",
+      "fixture": "fixtures/84_aws_s3_binary_payload_roundtrip.json"
+    },
+    {
+      "id": "85_aws_s3_ssrf_and_credential_zero_leak",
+      "category": "security",
+      "description": "AWS S3 node SSRF guard blocks 169.254.169.254 cloud metadata endpoint with zero leak of AES-GCM AWS secretAccessKey",
+      "fixture": "fixtures/85_aws_s3_ssrf_and_credential_zero_leak.json"
+    },
+    {
+      "id": "86_stripe_customers_and_charges_form_encoded",
+      "category": "integrations-stripe",
+      "description": "Live Stripe API mock: customers & charges POST with deterministic bracket form-encoding and Idempotency-Key header",
+      "fixture": "fixtures/86_stripe_customers_and_charges_form_encoded.json"
+    },
+    {
+      "id": "87_stripe_payment_intents_and_invoices",
+      "category": "integrations-stripe",
+      "description": "Live Stripe API mock: paymentIntents create/confirm and invoices create/finalize/pay",
+      "fixture": "fixtures/87_stripe_payment_intents_and_invoices.json"
+    },
+    {
+      "id": "88_stripe_webhook_replay_window_accept_and_reject",
+      "category": "integrations-stripe",
+      "description": "Stripe webhook replay-window verifier accepts fresh valid t/v1 and rejects stale (>300s) and tampered signatures via error output",
+      "fixture": "fixtures/88_stripe_webhook_replay_window_accept_and_reject.json"
+    },
+    {
+      "id": "89_stripe_live_webhook_server_replay_guard",
+      "category": "server",
+      "description": "Live WebhookServer Stripe signature authentication enforcing 300s replay-window tolerance (200 fresh, 401 stale replay, 401 bad HMAC)",
+      "fixture": "fixtures/89_stripe_live_webhook_server_replay_guard.json"
+    },
+    {
+      "id": "90_github_issues_and_comments_live_mock",
+      "category": "integrations-github",
+      "description": "Live GitHub API mock: issue.create -> issue.update -> issue.createComment with GitHub API version and Bearer headers",
+      "fixture": "fixtures/90_github_issues_and_comments_live_mock.json"
+    },
+    {
+      "id": "91_github_pull_requests_and_releases_live_mock",
+      "category": "integrations-github",
+      "description": "Live GitHub API mock: pullRequest.create -> pullRequest.merge -> release.create",
+      "fixture": "fixtures/91_github_pull_requests_and_releases_live_mock.json"
+    },
+    {
+      "id": "92_github_webhook_x_hub_signature_256",
+      "category": "integrations-github",
+      "description": "GitHub node webhook.verifySignature constant-time X-Hub-Signature-256 verification accepting valid and rejecting tampered payloads",
+      "fixture": "fixtures/92_github_webhook_x_hub_signature_256.json"
+    },
+    {
+      "id": "93_slack_post_update_and_reactions_live_mock",
+      "category": "integrations-slack",
+      "description": "Live Slack API mock: chat.postMessage -> chat.update -> reactions.add plus Slack ok:false error routing",
+      "fixture": "fixtures/93_slack_post_update_and_reactions_live_mock.json"
+    },
+    {
+      "id": "94_slack_block_kit_json_builder",
+      "category": "integrations-slack",
+      "description": "Slack Block Kit JSON builder (header, section+fields, divider, buttons/actions, context) verified on live mock HTTP wire payload",
+      "fixture": "fixtures/94_slack_block_kit_json_builder.json"
+    },
+    {
+      "id": "95_redis_resp2_kv_set_ex_get_incr_del",
+      "category": "integrations-redis",
+      "description": "Pure-Rust RESP2 TCP Redis client verified live against embedded TCP RESP server (SET EX, GET, INCR, DEL, GET null)",
+      "fixture": "fixtures/95_redis_resp2_kv_set_ex_get_incr_del.json"
+    },
+    {
+      "id": "96_redis_resp3_hash_list_and_pubsub",
+      "category": "integrations-redis",
+      "description": "Pure-Rust RESP3 (HELLO 3) TCP client verified live: HSET/HGETALL (%Map), LPUSH/RPOP queue, and PUBLISH",
+      "fixture": "fixtures/96_redis_resp3_hash_list_and_pubsub.json"
+    },
+    {
+      "id": "97_redis_auth_and_error_routing",
+      "category": "integrations-redis",
+      "description": "Redis TCP AUTH with AES-GCM encrypted password succeeding and wrong password routed to error output with zero password leak",
+      "fixture": "fixtures/97_redis_auth_and_error_routing.json"
+    },
+    {
+      "id": "98_jmespath_cross_node_aggregation_pipeline",
+      "category": "expressions",
+      "description": "Cross-node analytics combining $('Orders').all(), $input.all(), and $jmespath sum/max_by/join/filter",
+      "fixture": "fixtures/98_jmespath_cross_node_aggregation_pipeline.json"
+    },
+    {
+      "id": "99_github_slack_s3_incident_automation",
+      "category": "saas-e2e",
+      "description": "Multi-integration incident workflow: GitHub X-Hub-Signature-256 verify -> GitHub comment -> S3 SigV4 archive -> Slack Block Kit alert",
+      "fixture": "fixtures/99_github_slack_s3_incident_automation.json"
+    },
+    {
+      "id": "100_e2e_stripe_pg_redis_s3_ai_slack_pipeline",
+      "category": "saas-e2e",
+      "description": "End-to-end live multi-integration pipeline: Webhook -> Stripe replay verify -> Postgres upsert -> Redis RESP3 cache -> AWS S3 SigV4 archive -> AI Agent summary -> Slack Block Kit notify -> RespondToWebhook",
+      "fixture": "fixtures/100_e2e_stripe_pg_redis_s3_ai_slack_pipeline.json"
+    },
+    {
+      "id": "101_integrations_ssrf_and_encrypted_cred_zero_leak",
+      "category": "security",
+      "description": "AES-256-GCM key rotation + zero-leak scrubbing + SSRF guard blocking private 10.0.0.1 target across Stripe/GitHub/Slack integration nodes",
+      "fixture": "fixtures/101_integrations_ssrf_and_encrypted_cred_zero_leak.json"
     }
   ]
 }

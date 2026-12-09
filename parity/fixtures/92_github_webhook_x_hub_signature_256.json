@@ -1,0 +1,76 @@
+{
+  "workflow": {
+    "id": "wf-92",
+    "name": "GitHub Webhook Verify",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyGh",
+        "type": "n8n-nodes-base.github",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "resource": "webhook",
+          "operation": "verifySignature",
+          "webhookSecret": "whsec_github_node_92"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyGh",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "headers": {
+        "x-hub-signature-256": "sha256=d765f76b4baf0ce6f95042e9143d1a5f78b3304f2ac4a2eab37cd6044f5d9044"
+      },
+      "rawBody": "{\"action\":\"opened\",\"issue\":{\"number\":77}}"
+    },
+    {
+      "headers": {
+        "x-hub-signature-256": "sha256=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "rawBody": "{\"action\":\"opened\",\"issue\":{\"number\":77}}"
+    }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "node_outputs": {
+      "VerifyGh": [
+        [
+          {
+            "verified": true,
+            "event": {
+              "action": "opened",
+              "issue": {
+                "number": 77
+              }
+            }
+          }
+        ],
+        [
+          {
+            "error": "credential crypto error: invalid GitHub X-Hub-Signature-256 signature"
+          }
+        ]
+      ]
+    }
+  }
+}
