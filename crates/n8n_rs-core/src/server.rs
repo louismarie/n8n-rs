@@ -1,8 +1,15 @@
-use crate::engine::{execute_workflow_from_node, execute_workflow_with_options, ExecutionOptions};
+use crate::engine::{
+    execute_workflow_capturing_failure, execute_workflow_from_node_capturing_failure,
+    ExecutionOptions,
+};
 use crate::error::EngineError;
 use crate::http_client::HttpSecurityPolicy;
+use crate::metrics::MetricsRegistry;
+use crate::multipart::{
+    extract_multipart_boundary, parse_multipart_form_data, DEFAULT_MAX_MULTIPART_PARTS,
+};
 use crate::nodes_ext::{cron_matches, extract_schedule_cron};
-use crate::nodes_pass3::constant_time_eq;
+use crate::nodes_pass3::{constant_time_eq, make_binary_entry};
 use crate::storage::{redact_credential_secrets, CredentialCipher, CredentialRecord, Storage};
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
@@ -21,7 +28,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+/// Default hard cap on incoming HTTP webhook / upload payload bytes (10 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Configuration for [`WebhookServer`].
 #[derive(Debug, Clone)]
@@ -36,6 +45,7 @@ pub struct ServerConfig {
     pub cron_poll_interval_ms: u64,
     pub cron_dry_run: bool,
     pub http_security_policy: HttpSecurityPolicy,
+    pub max_upload_bytes: usize,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +61,7 @@ impl Default for ServerConfig {
             cron_poll_interval_ms: 1_000,
             cron_dry_run: false,
             http_security_policy: HttpSecurityPolicy::default(),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
         }
     }
 }
@@ -111,6 +122,9 @@ struct ServerState {
     cron_fired_minutes: Mutex<BTreeSet<(String, String)>>,
     waiting_executions: Mutex<BTreeMap<String, PendingWaitRecord>>,
     http_security_policy: HttpSecurityPolicy,
+    max_upload_bytes: usize,
+    metrics: MetricsRegistry,
+    ready: AtomicBool,
 }
 
 /// Handle to a running background [`WebhookServer`] (ideal for tests and embedded use).
@@ -143,6 +157,31 @@ impl WebhookServerHandle {
         self.state.workflows.len()
     }
 
+    /// Renders the live Prometheus metrics text exposition snapshot.
+    pub fn render_prometheus(&self) -> String {
+        self.state.metrics.render_prometheus()
+    }
+
+    /// Saves an encrypted credential directly into this running server's SQLite store.
+    pub fn save_credential(
+        &self,
+        id: &str,
+        name: &str,
+        cred_type: &str,
+        data: &Value,
+    ) -> Result<(), EngineError> {
+        let cipher =
+            self.state.cipher.as_ref().ok_or_else(|| {
+                EngineError::Crypto("server has no encryption_key configured".into())
+            })?;
+        let guard = self
+            .state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        guard.save_credential(cipher, id, name, cred_type, data)
+    }
+
     /// Evaluates all registered `scheduleTrigger` workflows against an injected deterministic
     /// UTC timestamp `now`. When `dry_run` is `true`, reports matching workflows without
     /// executing or persisting them.
@@ -156,6 +195,7 @@ impl WebhookServerHandle {
 
     /// Gracefully stops the server listener and cron loops and joins background threads.
     pub fn shutdown(mut self) {
+        self.state.ready.store(false, Ordering::SeqCst);
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
         if let Some(handle) = self.join_handle.take() {
@@ -169,6 +209,7 @@ impl WebhookServerHandle {
 
 impl Drop for WebhookServerHandle {
     fn drop(&mut self) {
+        self.state.ready.store(false, Ordering::SeqCst);
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
         if let Some(handle) = self.join_handle.take() {
@@ -379,6 +420,11 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         .local_addr()
         .map_err(|e| EngineError::Server(format!("failed reading local_addr: {e}")))?;
 
+    let wf_count = workflows_map.len();
+    let wh_count = webhooks.len();
+    let sc_count = schedules.len();
+    let max_upload_bytes = config.max_upload_bytes.max(1);
+
     let state = Arc::new(ServerState {
         workflows: workflows_map,
         sub_workflows,
@@ -390,6 +436,9 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         cron_fired_minutes: Mutex::new(BTreeSet::new()),
         waiting_executions: Mutex::new(BTreeMap::new()),
         http_security_policy: config.http_security_policy,
+        max_upload_bytes,
+        metrics: MetricsRegistry::new(wf_count, wh_count, sc_count),
+        ready: AtomicBool::new(true),
     });
 
     Ok((listener, state))
@@ -470,25 +519,35 @@ fn evaluate_cron_tick(
 
         let started_at = tick_ts.clone();
         let t0 = Instant::now();
-        let exec_res = execute_workflow_with_options(wf, vec![trigger_item], &opts);
+        state.metrics.inc_active_queue();
+        let exec_res = execute_workflow_capturing_failure(wf, vec![trigger_item], &opts);
+        state.metrics.dec_active_queue();
         let duration_us = t0.elapsed().as_micros() as u64;
         let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
         let exec_id = match state.storage.lock() {
             Ok(guard) => match &exec_res {
-                Ok(res) => guard
-                    .record_execution(
-                        &sched.workflow_id,
-                        &sched.workflow_name,
-                        "schedule",
-                        &started_at,
-                        &finished_at,
-                        duration_us,
-                        Ok(res),
-                    )
-                    .unwrap_or_else(|_| "unpersisted".to_string()),
-                Err(e) => {
-                    let es = e.to_string();
+                Ok(res) => {
+                    state
+                        .metrics
+                        .record_workflow_execution("success", &res.trace);
+                    guard
+                        .record_execution(
+                            &sched.workflow_id,
+                            &sched.workflow_name,
+                            "schedule",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Ok(res),
+                        )
+                        .unwrap_or_else(|_| "unpersisted".to_string())
+                }
+                Err(snap) => {
+                    state
+                        .metrics
+                        .record_workflow_execution("error", &snap.trace);
+                    let es = snap.error.to_string();
                     guard
                         .record_execution(
                             &sched.workflow_id,
@@ -553,53 +612,106 @@ struct ParsedHttpRequest {
     body_bytes: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String> {
+enum ReadRequestError {
+    BadRequest(String),
+    PayloadTooLarge {
+        max_bytes: usize,
+        method: String,
+        path: String,
+    },
+}
+
+fn parse_method_and_path_from_head(head: &str) -> (String, String) {
+    let req_line = head.split("\r\n").next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("POST").to_ascii_uppercase();
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target
+        .split_once('?')
+        .map(|(p, _)| p)
+        .unwrap_or(raw_target)
+        .to_string();
+    (method, path)
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+    max_upload_bytes: usize,
+) -> Result<ParsedHttpRequest, ReadRequestError> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length = 0usize;
+    let total_wire_cap = max_upload_bytes.saturating_add(MAX_HEADER_BYTES);
 
     loop {
         let n = stream
             .read(&mut buf)
-            .map_err(|e| format!("read error: {e}"))?;
+            .map_err(|e| ReadRequestError::BadRequest(format!("read error: {e}")))?;
         if n == 0 {
             break;
         }
-        if raw.len().saturating_add(n) > MAX_REQUEST_BYTES {
-            return Err("request body exceeds 10MB limit".into());
+        if raw.len().saturating_add(n) > total_wire_cap {
+            let head_preview =
+                String::from_utf8_lossy(raw.get(..raw.len().min(512)).unwrap_or(&[]));
+            let (method, path) = parse_method_and_path_from_head(&head_preview);
+            return Err(ReadRequestError::PayloadTooLarge {
+                max_bytes: max_upload_bytes,
+                method,
+                path,
+            });
         }
         raw.extend_from_slice(buf.get(..n).unwrap_or(&[]));
         if header_end.is_none() {
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos);
                 let head = String::from_utf8_lossy(raw.get(..pos).unwrap_or(&[]));
+                let (method, path) = parse_method_and_path_from_head(&head);
                 for line in head.split("\r\n").skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_length = v.trim().parse::<usize>().unwrap_or(0);
-                            if content_length > MAX_REQUEST_BYTES {
-                                return Err("request body exceeds 10MB limit".into());
+                            if content_length > max_upload_bytes {
+                                return Err(ReadRequestError::PayloadTooLarge {
+                                    max_bytes: max_upload_bytes,
+                                    method,
+                                    path,
+                                });
                             }
                         }
                     }
                 }
+            } else if raw.len() > MAX_HEADER_BYTES {
+                return Err(ReadRequestError::BadRequest(
+                    "HTTP request headers exceed maximum allowed size".into(),
+                ));
             }
         }
         if let Some(hend) = header_end {
+            let received_body_len = raw.len().saturating_sub(hend.saturating_add(4));
+            if received_body_len > max_upload_bytes {
+                let head = String::from_utf8_lossy(raw.get(..hend).unwrap_or(&[]));
+                let (method, path) = parse_method_and_path_from_head(&head);
+                return Err(ReadRequestError::PayloadTooLarge {
+                    max_bytes: max_upload_bytes,
+                    method,
+                    path,
+                });
+            }
             if raw.len() >= hend.saturating_add(4).saturating_add(content_length) {
                 break;
             }
         }
     }
 
-    let hend = header_end.ok_or_else(|| "malformed HTTP request".to_string())?;
+    let hend =
+        header_end.ok_or_else(|| ReadRequestError::BadRequest("malformed HTTP request".into()))?;
     let head_str = String::from_utf8_lossy(raw.get(..hend).unwrap_or(&[]));
     let mut lines = head_str.split("\r\n");
     let req_line = lines
         .next()
-        .ok_or_else(|| "empty request line".to_string())?;
+        .ok_or_else(|| ReadRequestError::BadRequest("empty request line".into()))?;
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
@@ -701,6 +813,36 @@ fn write_http_response(
     resp.push_str(body);
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    // Send TCP FIN before closing; on early 4xx/5xx rejections (e.g. 413 Payload Too Large),
+    // drain a bounded amount of already-buffered unread request bytes so the OS does not
+    // emit a TCP RST that discards the HTTP error response on the client.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if status >= 400 {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        let mut drain_buf = [0u8; 4096];
+        let mut drained = 0usize;
+        while drained < 65_536 {
+            match stream.read(&mut drain_buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tracked_response(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    method: &str,
+    path: &str,
+    status: u16,
+    content_type: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body: &str,
+) {
+    state.metrics.record_http_request(method, path, status);
+    write_http_response(stream, status, content_type, extra_headers, body);
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -716,6 +858,7 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -726,12 +869,37 @@ fn status_reason(code: u16) -> &'static str {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) {
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, state.max_upload_bytes) {
         Ok(r) => r,
-        Err(msg) => {
-            let body = json!({"error": msg}).to_string();
-            write_http_response(
+        Err(ReadRequestError::PayloadTooLarge {
+            max_bytes,
+            method,
+            path,
+        }) => {
+            let body = json!({
+                "error": "Payload Too Large",
+                "maxBytes": max_bytes,
+            })
+            .to_string();
+            write_tracked_response(
                 &mut stream,
+                state,
+                &method,
+                &path,
+                413,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
+            return;
+        }
+        Err(ReadRequestError::BadRequest(msg)) => {
+            let body = json!({"error": msg}).to_string();
+            write_tracked_response(
+                &mut stream,
+                state,
+                "OTHER",
+                "/other",
                 400,
                 "application/json",
                 &BTreeMap::new(),
@@ -741,7 +909,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     };
 
-    // 1. Health endpoint
+    // 1. Health endpoint (`GET /healthz`)
     if req.method == "GET" && req.path == "/healthz" {
         let body = json!({
             "status": "ok",
@@ -751,8 +919,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             "routes": state.webhooks,
         })
         .to_string();
-        write_http_response(
+        write_tracked_response(
             &mut stream,
+            state,
+            &req.method,
+            &req.path,
             200,
             "application/json",
             &BTreeMap::new(),
@@ -761,11 +932,63 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     }
 
-    // 1b. REST API: GET /api/v1/schedules
-    if req.method == "GET" && req.path == "/api/v1/schedules" {
-        let body = json!({"data": state.schedules}).to_string();
+    // 1a. Readiness probe (`GET /readyz`)
+    if req.method == "GET" && req.path == "/readyz" {
+        let storage_ok = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|guard| guard.list_executions(None, 1).ok())
+            .is_some();
+        let is_ready = state.ready.load(Ordering::SeqCst) && storage_ok;
+        let status = if is_ready { 200 } else { 503 };
+        let body = json!({
+            "status": if is_ready { "ready" } else { "not_ready" },
+            "storage": if storage_ok { "ok" } else { "unavailable" },
+            "workflows": state.workflows.len(),
+            "webhooks": state.webhooks.len(),
+            "schedules": state.schedules.len(),
+            "activeQueueDepth": state.metrics.active_queue_depth(),
+            "waitingExecutions": state.metrics.waiting_executions(),
+        })
+        .to_string();
+        write_tracked_response(
+            &mut stream,
+            state,
+            &req.method,
+            &req.path,
+            status,
+            "application/json",
+            &BTreeMap::new(),
+            &body,
+        );
+        return;
+    }
+
+    // 1b. Prometheus metrics exposition endpoint (`GET /metrics`)
+    if req.method == "GET" && req.path == "/metrics" {
+        state
+            .metrics
+            .record_http_request(&req.method, &req.path, 200);
+        let body = state.metrics.render_prometheus();
         write_http_response(
             &mut stream,
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            &BTreeMap::new(),
+            &body,
+        );
+        return;
+    }
+
+    // 1c. REST API: GET /api/v1/schedules
+    if req.method == "GET" && req.path == "/api/v1/schedules" {
+        let body = json!({"data": state.schedules}).to_string();
+        write_tracked_response(
+            &mut stream,
+            state,
+            &req.method,
+            &req.path,
             200,
             "application/json",
             &BTreeMap::new(),
@@ -795,8 +1018,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             })
             .collect();
         let body = json!({"data": list}).to_string();
-        write_http_response(
+        write_tracked_response(
             &mut stream,
+            state,
+            &req.method,
+            &req.path,
             200,
             "application/json",
             &BTreeMap::new(),
@@ -810,8 +1036,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         if let Some(wf_id) = req.path.strip_prefix("/api/v1/workflows/") {
             if let Some(wf) = state.workflows.get(wf_id) {
                 let body = serde_json::to_string(wf).unwrap_or_else(|_| "{}".into());
-                write_http_response(
+                write_tracked_response(
                     &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
                     200,
                     "application/json",
                     &BTreeMap::new(),
@@ -819,8 +1048,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 );
             } else {
                 let body = json!({"error": format!("workflow '{wf_id}' not found")}).to_string();
-                write_http_response(
+                write_tracked_response(
                     &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
                     404,
                     "application/json",
                     &BTreeMap::new(),
@@ -846,8 +1078,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         match rows_res {
             Ok(rows) => {
                 let body = json!({"data": rows}).to_string();
-                write_http_response(
+                write_tracked_response(
                     &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
                     200,
                     "application/json",
                     &BTreeMap::new(),
@@ -856,8 +1091,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             }
             Err(e) => {
                 let body = json!({"error": e.to_string()}).to_string();
-                write_http_response(
+                write_tracked_response(
                     &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
                     500,
                     "application/json",
                     &BTreeMap::new(),
@@ -878,8 +1116,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             match row_res {
                 Ok(Some(rec)) => {
                     let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
-                    write_http_response(
+                    write_tracked_response(
                         &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
                         200,
                         "application/json",
                         &BTreeMap::new(),
@@ -889,8 +1130,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 Ok(None) => {
                     let body =
                         json!({"error": format!("execution '{exec_id}' not found")}).to_string();
-                    write_http_response(
+                    write_tracked_response(
                         &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
                         404,
                         "application/json",
                         &BTreeMap::new(),
@@ -899,8 +1143,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 Err(e) => {
                     let body = json!({"error": e.to_string()}).to_string();
-                    write_http_response(
+                    write_tracked_response(
                         &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
                         500,
                         "application/json",
                         &BTreeMap::new(),
@@ -915,16 +1162,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     // 5b. Wait Resume-Webhook endpoint: `/webhook-waiting/:token` (or `/webhook-waiting/:token/...`)
     if let Some(rest) = req.path.strip_prefix("/webhook-waiting/") {
         let token = rest.split('/').next().unwrap_or("").trim();
-        let pending_opt = state
-            .waiting_executions
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(token));
+        let (pending_opt, remaining_waiting) = match state.waiting_executions.lock() {
+            Ok(mut map) => {
+                let p = map.remove(token);
+                (p, map.len())
+            }
+            Err(_) => (None, 0),
+        };
+        state.metrics.set_waiting_executions(remaining_waiting);
         let Some(pending) = pending_opt else {
             let body = json!({"error": "waiting execution token not found or already resumed"})
                 .to_string();
-            write_http_response(
+            write_tracked_response(
                 &mut stream,
+                state,
+                &req.method,
+                &req.path,
                 404,
                 "application/json",
                 &BTreeMap::new(),
@@ -934,8 +1187,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         };
         let Some(wf) = state.workflows.get(&pending.workflow_id) else {
             let body = json!({"error": "registered workflow missing"}).to_string();
-            write_http_response(
+            write_tracked_response(
                 &mut stream,
+                state,
+                &req.method,
+                &req.path,
                 500,
                 "application/json",
                 &BTreeMap::new(),
@@ -964,17 +1220,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         };
         let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let t0 = Instant::now();
-        let exec_res = execute_workflow_from_node(
+        state.metrics.inc_active_queue();
+        let exec_res = execute_workflow_from_node_capturing_failure(
             wf,
             &pending.node_name,
             pending.prior_outputs,
             pending.paused_items,
             &opts,
         );
+        state.metrics.dec_active_queue();
         let duration_us = t0.elapsed().as_micros() as u64;
         let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         match exec_res {
             Ok(res) => {
+                state
+                    .metrics
+                    .record_workflow_execution("success", &res.trace);
                 let exec_id = match state.storage.lock() {
                     Ok(guard) => guard
                         .record_execution(
@@ -992,8 +1253,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 if let Some(resp_spec) = res.webhook_response {
                     let mut hdrs = resp_spec.headers;
                     hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                    write_http_response(
+                    write_tracked_response(
                         &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
                         resp_spec.status_code,
                         &resp_spec.content_type,
                         &hdrs,
@@ -1016,11 +1280,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     let mut hdrs = BTreeMap::new();
                     hdrs.insert("X-Execution-Id".to_string(), exec_id);
                     let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
-                    write_http_response(&mut stream, 200, "application/json", &hdrs, &body);
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        200,
+                        "application/json",
+                        &hdrs,
+                        &body,
+                    );
                 }
             }
-            Err(err) => {
-                let safe_err = redact_credential_secrets(&err.to_string(), &credentials);
+            Err(snap) => {
+                state
+                    .metrics
+                    .record_workflow_execution("error", &snap.trace);
+                let safe_err = redact_credential_secrets(&snap.error.to_string(), &credentials);
                 let exec_id = match state.storage.lock() {
                     Ok(guard) => guard
                         .record_execution(
@@ -1038,7 +1314,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let mut hdrs = BTreeMap::new();
                 hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
                 let body = json!({"error": safe_err, "executionId": exec_id}).to_string();
-                write_http_response(&mut stream, 500, "application/json", &hdrs, &body);
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    500,
+                    "application/json",
+                    &hdrs,
+                    &body,
+                );
             }
         }
         return;
@@ -1059,8 +1344,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     let Some(wh) = matched else {
         let body = json!({"error": "webhook or API route not found", "path": req.path}).to_string();
-        write_http_response(
+        write_tracked_response(
             &mut stream,
+            state,
+            &req.method,
+            &req.path,
             404,
             "application/json",
             &BTreeMap::new(),
@@ -1071,8 +1359,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     let Some(wf) = state.workflows.get(&wh.workflow_id) else {
         let body = json!({"error": "registered workflow missing"}).to_string();
-        write_http_response(
+        write_tracked_response(
             &mut stream,
+            state,
+            &req.method,
+            &req.path,
             500,
             "application/json",
             &BTreeMap::new(),
@@ -1096,20 +1387,21 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 "reason": reason,
             })
             .to_string();
-            write_http_response(&mut stream, 401, "application/json", &hdrs, &body);
+            write_tracked_response(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                401,
+                "application/json",
+                &hdrs,
+                &body,
+            );
             return;
         }
     }
 
-    // Build n8n webhook payload item
-    let body_text = String::from_utf8_lossy(&req.body_bytes).to_string();
-    let parsed_body = if body_text.trim().is_empty() {
-        Value::Object(Map::new())
-    } else {
-        serde_json::from_str::<Value>(&body_text)
-            .unwrap_or_else(|_| Value::String(body_text.clone()))
-    };
-
+    // Build n8n webhook payload item (supporting JSON, plain text, and `multipart/form-data` binary uploads)
     let mut headers_obj = Map::new();
     for (k, v) in &req.headers {
         headers_obj.insert(k.clone(), Value::String(v.clone()));
@@ -1118,15 +1410,90 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     for (k, v) in &req.query {
         query_obj.insert(k.clone(), Value::String(v.clone()));
     }
-    let webhook_item = json!({
-        "headers": Value::Object(headers_obj),
-        "params": {},
-        "query": Value::Object(query_obj),
-        "body": parsed_body,
-        "rawBody": body_text,
-        "webhookUrl": format!("http://{}{}", state.listen_addr, req.path),
-        "executionMode": "production",
-    });
+
+    let content_type_hdr = req
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+
+    let mut binary_obj: Option<Map<String, Value>> = None;
+    let (parsed_body, raw_body_str) = if let Some(boundary) =
+        extract_multipart_boundary(content_type_hdr)
+    {
+        match parse_multipart_form_data(&req.body_bytes, &boundary, DEFAULT_MAX_MULTIPART_PARTS) {
+            Ok(parsed) => {
+                let mut fields_map = Map::new();
+                for (k, v) in parsed.fields {
+                    fields_map.insert(k, v);
+                }
+                let mut bin_map = Map::new();
+                for file in parsed.files {
+                    let base_key = if file.field_name.is_empty() {
+                        "data".to_string()
+                    } else {
+                        file.field_name.clone()
+                    };
+                    let mut key = base_key.clone();
+                    let mut dup_idx = 1usize;
+                    while bin_map.contains_key(&key) {
+                        key = format!("{base_key}_{dup_idx}");
+                        dup_idx += 1;
+                    }
+                    bin_map.insert(
+                        key,
+                        make_binary_entry(&file.bytes, &file.mime_type, &file.file_name),
+                    );
+                }
+                if !bin_map.is_empty() {
+                    binary_obj = Some(bin_map);
+                }
+                (Value::Object(fields_map), String::new())
+            }
+            Err(e) => {
+                let body = json!({"error": e.to_string()}).to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    400,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+                return;
+            }
+        }
+    } else {
+        let body_text = String::from_utf8_lossy(&req.body_bytes).to_string();
+        let parsed = if body_text.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_str::<Value>(&body_text)
+                .unwrap_or_else(|_| Value::String(body_text.clone()))
+        };
+        (parsed, body_text)
+    };
+
+    let mut wh_map = Map::new();
+    wh_map.insert("headers".to_string(), Value::Object(headers_obj));
+    wh_map.insert("params".to_string(), Value::Object(Map::new()));
+    wh_map.insert("query".to_string(), Value::Object(query_obj));
+    wh_map.insert("body".to_string(), parsed_body);
+    wh_map.insert("rawBody".to_string(), Value::String(raw_body_str));
+    wh_map.insert(
+        "webhookUrl".to_string(),
+        Value::String(format!("http://{}{}", state.listen_addr, req.path)),
+    );
+    wh_map.insert(
+        "executionMode".to_string(),
+        Value::String("production".to_string()),
+    );
+    if let Some(bin) = binary_obj {
+        wh_map.insert("binary".to_string(), Value::Object(bin));
+    }
+    let webhook_item = Value::Object(wh_map);
 
     let opts = ExecutionOptions {
         sub_workflows: state.sub_workflows.clone(),
@@ -1139,12 +1506,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let t0 = Instant::now();
-    let exec_res = execute_workflow_with_options(wf, vec![webhook_item], &opts);
+    state.metrics.inc_active_queue();
+    let exec_res = execute_workflow_capturing_failure(wf, vec![webhook_item], &opts);
+    state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
     let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
     match exec_res {
         Ok(res) => {
+            let status_label = if res.pending_resume.is_some() {
+                "waiting"
+            } else {
+                "success"
+            };
+            state
+                .metrics
+                .record_workflow_execution(status_label, &res.trace);
             let exec_id = match state.storage.lock() {
                 Ok(guard) => guard
                     .record_execution(
@@ -1161,7 +1538,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             };
 
             if let Some(wait_tok) = res.pending_resume {
-                if let Ok(mut map) = state.waiting_executions.lock() {
+                let waiting_len = if let Ok(mut map) = state.waiting_executions.lock() {
                     map.insert(
                         wait_tok.token.clone(),
                         PendingWaitRecord {
@@ -1173,7 +1550,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                             paused_items: wait_tok.paused_items.clone(),
                         },
                     );
-                }
+                    map.len()
+                } else {
+                    0
+                };
+                state.metrics.set_waiting_executions(waiting_len);
                 let mut hdrs = BTreeMap::new();
                 hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
                 let body = json!({
@@ -1183,12 +1564,24 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "resumeUrl": wait_tok.resume_url,
                 })
                 .to_string();
-                write_http_response(&mut stream, 202, "application/json", &hdrs, &body);
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    202,
+                    "application/json",
+                    &hdrs,
+                    &body,
+                );
             } else if let Some(resp_spec) = res.webhook_response {
                 let mut hdrs = resp_spec.headers;
                 hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                write_http_response(
+                write_tracked_response(
                     &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
                     resp_spec.status_code,
                     &resp_spec.content_type,
                     &hdrs,
@@ -1211,11 +1604,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let mut hdrs = BTreeMap::new();
                 hdrs.insert("X-Execution-Id".to_string(), exec_id);
                 let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
-                write_http_response(&mut stream, 200, "application/json", &hdrs, &body);
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    200,
+                    "application/json",
+                    &hdrs,
+                    &body,
+                );
             }
         }
-        Err(err) => {
-            let err_str = redact_credential_secrets(&err.to_string(), &credentials);
+        Err(snap) => {
+            state
+                .metrics
+                .record_workflow_execution("error", &snap.trace);
+            let err_str = redact_credential_secrets(&snap.error.to_string(), &credentials);
             let exec_id = match state.storage.lock() {
                 Ok(guard) => guard
                     .record_execution(
@@ -1233,7 +1638,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             let mut hdrs = BTreeMap::new();
             hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
             let body = json!({"error": err_str, "executionId": exec_id}).to_string();
-            write_http_response(&mut stream, 500, "application/json", &hdrs, &body);
+            write_tracked_response(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                500,
+                "application/json",
+                &hdrs,
+                &body,
+            );
         }
     }
 }

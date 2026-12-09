@@ -1,0 +1,172 @@
+{
+  "description": "End-to-end live RAG pipeline calling mock /v1/embeddings -> vectorStoreInMemory -> top-K context retrieval -> grounded AI Agent /v1/chat/completions",
+  "mock_http_expected_count": 4,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/embeddings",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "object": "list",
+            "data": [{ "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] }]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "object": "list",
+            "data": [{ "index": 0, "embedding": [0.0, 1.0, 0.0, 0.0] }]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "object": "list",
+            "data": [{ "index": 0, "embedding": [0.8, 0.6, 0.0, 0.0] }]
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-rag-grounded",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "{\"answer\":\"n8n-rs forbids unsafe code and enforces zero panics.\",\"sourceId\":\"kb-rust#chunk-0\"}"
+            },
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    }
+  ],
+  "workflow": {
+    "id": "wf-rag-e2e-live",
+    "name": "Live OpenAI RAG Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Split",
+        "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+        "parameters": {
+          "chunkSize": 200,
+          "chunkOverlap": 0
+        }
+      },
+      {
+        "id": "3",
+        "name": "EmbedDocs",
+        "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "model": "text-embedding-3-small"
+        }
+      },
+      {
+        "id": "4",
+        "name": "IngestVec",
+        "type": "@n8n/n8n-nodes-langchain.vectorStoreInMemory",
+        "parameters": {
+          "mode": "insert",
+          "memoryKey": "rag-live"
+        }
+      },
+      {
+        "id": "5",
+        "name": "RetrieveTop1",
+        "type": "@n8n/n8n-nodes-langchain.vectorStoreInMemory",
+        "parameters": {
+          "mode": "retrieve",
+          "memoryKey": "rag-live",
+          "prompt": "What are the Rust safety guarantees?",
+          "embeddingsBaseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "topK": 1,
+          "combineContext": true,
+          "options": {
+            "executeOnce": true
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "GroundedAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "model": "gpt-4o-mini",
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "text": "=Question: {{ $json.query }}\nContext: {{ $json.context }}",
+          "structuredOutput": true
+        }
+      },
+      {
+        "id": "7",
+        "name": "FinalOut",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "answer": "={{ $json.output.answer }}",
+            "sourceId": "={{ $json.output.sourceId }}",
+            "topMatchId": "={{ $node[\"RetrieveTop1\"].json.matches[0].id }}",
+            "topScore": "={{ $node[\"RetrieveTop1\"].json.matches[0].score }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "Split", "type": "main", "index": 0 }]] },
+      "Split": { "main": [[{ "node": "EmbedDocs", "type": "main", "index": 0 }]] },
+      "EmbedDocs": { "main": [[{ "node": "IngestVec", "type": "main", "index": 0 }]] },
+      "IngestVec": { "main": [[{ "node": "RetrieveTop1", "type": "main", "index": 0 }]] },
+      "RetrieveTop1": { "main": [[{ "node": "GroundedAgent", "type": "main", "index": 0 }]] },
+      "GroundedAgent": { "main": [[{ "node": "FinalOut", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "id": "kb-rust",
+      "pageContent": "n8n-rs enforces #![forbid(unsafe_code)] and zero panics in library code.",
+      "metadata": { "topic": "rust" }
+    },
+    {
+      "id": "kb-lunch",
+      "pageContent": "Cafeteria menu serves pasta on Tuesdays.",
+      "metadata": { "topic": "office" }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "FinalOut": [
+        [
+          {
+            "answer": "n8n-rs forbids unsafe code and enforces zero panics.",
+            "sourceId": "kb-rust#chunk-0",
+            "topMatchId": "kb-rust#chunk-0",
+            "topScore": 0.8
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      { "method": "POST", "url_contains": "/v1/embeddings", "status": 200 },
+      { "method": "POST", "url_contains": "/v1/embeddings", "status": 200 },
+      { "method": "POST", "url_contains": "/v1/embeddings", "status": 200 },
+      { "method": "POST", "url_contains": "/v1/chat/completions", "status": 200 }
+    ]
+  }
+}

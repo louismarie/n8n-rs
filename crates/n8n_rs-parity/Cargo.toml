@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 n8n_rs-core = { path = "../n8n_rs-core" }
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 serde.workspace = true

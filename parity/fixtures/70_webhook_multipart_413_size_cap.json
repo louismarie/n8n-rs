@@ -1,0 +1,77 @@
+{
+  "description": "Live WebhookServer enforcing strict max_upload_bytes cap returning 200 for small multipart upload and 413 Payload Too Large for oversized upload",
+  "server_max_upload_bytes": 512,
+  "workflow": {
+    "id": "wf-upload-cap-guard",
+    "name": "Upload Byte Cap Guard",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "upload-capped"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Ack",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "accepted": true,
+            "fileSize": "={{ $json.binary.doc.fileSize }}"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "firstIncomingItem",
+          "options": {
+            "responseCode": 200
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Hook": { "main": [[{ "node": "Ack", "type": "main", "index": 0 }]] },
+      "Ack": { "main": [[{ "node": "Respond", "type": "main", "index": 0 }]] }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/upload-capped",
+      "multipart_parts": [
+        {
+          "name": "doc",
+          "file_name": "small.txt",
+          "mime_type": "text/plain",
+          "value": "hello-world"
+        }
+      ],
+      "expected_status": 200,
+      "expected_body": {
+        "accepted": true,
+        "fileSize": 11
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/upload-capped",
+      "raw_body_repeat_bytes": 2048,
+      "expected_status": 413,
+      "expected_body": {
+        "error": "Payload Too Large",
+        "maxBytes": 512
+      }
+    }
+  ],
+  "expected_persisted_executions": 1
+}

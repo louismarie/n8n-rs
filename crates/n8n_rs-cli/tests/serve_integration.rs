@@ -182,6 +182,21 @@ fn cli_serve_boots_ephemeral_server_handles_get_post_and_persists_sqlite() {
     assert_eq!(health.status, 200);
     assert_eq!(health.body_json["status"], json!("ok"));
 
+    // 1b. Hit GET /readyz
+    let ready = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{base_url}/readyz"),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("readyz failed: {e}"));
+    assert_eq!(ready.status, 200);
+    assert_eq!(ready.body_json["status"], json!("ready"));
+    assert_eq!(ready.body_json["storage"], json!("ok"));
+
     // 2. Hit GET /webhook/ping?who=n8n-rs
     let mut query = BTreeMap::new();
     query.insert("who".into(), "n8n-rs".into());
@@ -237,6 +252,32 @@ fn cli_serve_boots_ephemeral_server_handles_get_post_and_persists_sqlite() {
         api_execs.body_json["data"].as_array().map(Vec::len),
         Some(2)
     );
+
+    // 4b. Verify Prometheus /metrics exposition format & zero secret leaks
+    let metrics_resp = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{base_url}/metrics"),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("GET /metrics failed: {e}"));
+    assert_eq!(metrics_resp.status, 200);
+    assert!(
+        metrics_resp
+            .body_text
+            .contains("n8n_rs_workflow_executions_total{status=\"success\"} 2"),
+        "expected 2 successful executions in /metrics:\n{}",
+        metrics_resp.body_text
+    );
+    assert!(metrics_resp.body_text.contains("n8n_rs_active_queue_depth"));
+    assert!(metrics_resp
+        .body_text
+        .contains("n8n_rs_node_duration_seconds_count"));
+    assert!(!metrics_resp.body_text.contains("secret-cli-token"));
+    assert!(!metrics_resp.body_text.contains("cli-test-rotated-key-v2"));
 
     // 5. Open SQLite DB file directly on disk and verify persisted execution history
     let storage = Storage::open(&db_path).unwrap_or_else(|e| panic!("open sqlite failed: {e}"));

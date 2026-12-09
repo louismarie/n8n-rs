@@ -1,0 +1,143 @@
+{
+  "description": "AI Agent dynamically calling InMemoryVectorStore as a retrieval tool during multi-turn chat completions",
+  "mock_http_expected_count": 2,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call_kb_1",
+                      "type": "function",
+                      "function": {
+                        "name": "search_kb",
+                        "arguments": "{\"query\":\"kubernetes readiness probe metrics\"}"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "{\"endpoints\":[\"/healthz\",\"/readyz\",\"/metrics\"],\"grounded\":true}"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "workflow": {
+    "id": "wf-ai-agent-vector-tool",
+    "name": "AI Agent with VectorStore Tool",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SeedKB",
+        "type": "@n8n/n8n-nodes-langchain.vectorStoreInMemory",
+        "parameters": {
+          "mode": "insert",
+          "memoryKey": "ops-kb",
+          "clearStore": true
+        }
+      },
+      {
+        "id": "3",
+        "name": "AskOnce",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {
+          "maxItems": 1
+        }
+      },
+      {
+        "id": "4",
+        "name": "OpsAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "model": "gpt-4o-mini",
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "text": "Which observability endpoints does n8n-rs expose for Kubernetes?",
+          "structuredOutput": true,
+          "tools": [
+            {
+              "name": "search_kb",
+              "description": "Search operations knowledge base",
+              "type": "vectorStore",
+              "memoryKey": "ops-kb",
+              "topK": 1
+            }
+          ]
+        }
+      },
+      {
+        "id": "5",
+        "name": "Result",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "endpoints": "={{ $json.output.endpoints }}",
+            "grounded": "={{ $json.output.grounded }}",
+            "retrievedDocId": "={{ $json.intermediateSteps[0].output[0].id }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "SeedKB", "type": "main", "index": 0 }]] },
+      "SeedKB": { "main": [[{ "node": "AskOnce", "type": "main", "index": 0 }]] },
+      "AskOnce": { "main": [[{ "node": "OpsAgent", "type": "main", "index": 0 }]] },
+      "OpsAgent": { "main": [[{ "node": "Result", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "id": "ops-k8s",
+      "pageContent": "Kubernetes readiness probe uses /readyz, liveness uses /healthz, Prometheus scrapes /metrics.",
+      "metadata": { "area": "ops" }
+    },
+    {
+      "id": "ops-backup",
+      "pageContent": "Nightly snapshots run at 02:00 UTC.",
+      "metadata": { "area": "ops" }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Result": [
+        [
+          {
+            "endpoints": ["/healthz", "/readyz", "/metrics"],
+            "grounded": true,
+            "retrievedDocId": "ops-k8s"
+          }
+        ]
+      ]
+    }
+  }
+}

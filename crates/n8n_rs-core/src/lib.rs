@@ -6,7 +6,10 @@ pub mod engine;
 pub mod error;
 pub mod expr;
 pub mod http_client;
+pub mod metrics;
+pub mod multipart;
 pub mod nodes;
+pub mod nodes_ai;
 pub mod nodes_ext;
 pub mod nodes_pass3;
 pub mod postgres_wire;
@@ -30,9 +33,20 @@ pub use expr::{
     eval_raw_expression, evaluate_string, evaluate_value, ExprContext, ExprRuntimeMeta,
 };
 pub use http_client::{
-    execute_http_request, execute_http_request_with_policy, ssrf_block_reason, HttpRequestSpec,
-    HttpResponse, HttpSecurityPolicy, RecordedHttpRequest, DEFAULT_MAX_HTTP_REDIRECTS,
-    DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+    execute_http_request, execute_http_request_bytes_with_policy, execute_http_request_with_policy,
+    ssrf_block_reason, HttpRequestSpec, HttpResponse, HttpSecurityPolicy, RecordedHttpRequest,
+    DEFAULT_MAX_HTTP_REDIRECTS, DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+};
+pub use metrics::{normalize_metric_route, MetricsRegistry};
+pub use multipart::{
+    build_multipart_form_data, extract_multipart_boundary, parse_multipart_form_data,
+    MultipartFile, MultipartOutPart, ParsedMultipart, DEFAULT_MAX_MULTIPART_PARTS,
+    DEFAULT_MULTIPART_BOUNDARY,
+};
+pub use nodes_ai::{
+    cosine_similarity, deterministic_local_embedding, split_text_recursive, InMemoryVectorStore,
+    TextChunk, VectorDocument, VectorSearchHit, DEFAULT_AGENT_MAX_ITERATIONS,
+    DEFAULT_LOCAL_EMBEDDING_DIMS, MAX_AGENT_ITERATIONS_CAP,
 };
 pub use nodes_ext::{
     compute_wait_resume_token, cron_matches, parse_csv, stringify_csv, WaitResumeToken,
@@ -47,7 +61,7 @@ pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
 pub use queue::{ExecutionQueue, QueueConfig};
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
-    WebhookServer, WebhookServerHandle,
+    WebhookServer, WebhookServerHandle, DEFAULT_MAX_UPLOAD_BYTES,
 };
 pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_secrets_in_value,

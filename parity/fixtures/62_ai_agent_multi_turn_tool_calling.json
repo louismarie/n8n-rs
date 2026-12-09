@@ -1,0 +1,256 @@
+{
+  "description": "AI Agent multi-turn tool calling against live OpenAI-compatible mock server (HTTP tool + sandboxed Code tool + structured JSON output + OpenAI key zero-leak)",
+  "mock_http_expected_count": 4,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "id": "chatcmpl-turn-1",
+            "choices": [
+              {
+                "index": 0,
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call_order_1",
+                      "type": "function",
+                      "function": {
+                        "name": "lookup_order",
+                        "arguments": "{\"orderId\":\"ORD-42\"}"
+                      }
+                    }
+                  ]
+                },
+                "finish_reason": "tool_calls"
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "chatcmpl-turn-2",
+            "choices": [
+              {
+                "index": 0,
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call_calc_2",
+                      "type": "function",
+                      "function": {
+                        "name": "calculate_refund",
+                        "arguments": "{\"subtotal\":120,\"feeRate\":0.1}"
+                      }
+                    }
+                  ]
+                },
+                "finish_reason": "tool_calls"
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "id": "chatcmpl-turn-3",
+            "choices": [
+              {
+                "index": 0,
+                "message": {
+                  "role": "assistant",
+                  "content": "```json\n{\"orderId\":\"ORD-42\",\"approved\":true,\"refundAmount\":108}\n```"
+                },
+                "finish_reason": "stop"
+              }
+            ],
+            "usage": {
+              "prompt_tokens": 120,
+              "completion_tokens": 24,
+              "total_tokens": 144
+            }
+          }
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path_prefix": "/orders/ORD-42",
+      "status": 200,
+      "body": {
+        "orderId": "ORD-42",
+        "subtotal": 120,
+        "status": "delivered"
+      }
+    }
+  ],
+  "encrypted_credentials": {
+    "encryption_key": "ai-agent-master-key-pass5",
+    "assert_zero_leak_secrets": [
+      "sk-test-openai-ultra-secret-42"
+    ],
+    "items": [
+      {
+        "id": "openai-cred-1",
+        "name": "OpenAI Prod Key",
+        "cred_type": "openAiApi",
+        "data": {
+          "apiKey": "sk-test-openai-ultra-secret-42"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "id": "wf-ai-agent-multiturn",
+    "name": "AI Agent Multi-Turn Refund Desk",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RefundAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "credentials": {
+          "openAiApi": {
+            "id": "openai-cred-1",
+            "name": "OpenAI Prod Key"
+          }
+        },
+        "parameters": {
+          "model": "gpt-4o-mini",
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "text": "=Process refund request for order {{ $json.orderId }}",
+          "hasOutputParser": true,
+          "options": {
+            "systemMessage": "You are a refund specialist. Always verify the order and calculate net refund.",
+            "maxIterations": 5
+          },
+          "tools": [
+            {
+              "name": "lookup_order",
+              "description": "Fetch order details by orderId",
+              "type": "http",
+              "method": "GET",
+              "url": "{{MOCK_SERVER_URL}}/orders/{{orderId}}",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "orderId": { "type": "string" }
+                },
+                "required": ["orderId"]
+              }
+            },
+            {
+              "name": "calculate_refund",
+              "description": "Compute refund after restocking fee",
+              "type": "code",
+              "jsCode": "const d = $input.item.json; return { json: { refundAmount: d.subtotal - (d.subtotal * d.feeRate) } };",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "subtotal": { "type": "number" },
+                  "feeRate": { "type": "number" }
+                },
+                "required": ["subtotal", "feeRate"]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "3",
+        "name": "Summary",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "orderId": "={{ $json.output.orderId }}",
+            "approved": "={{ $json.output.approved }}",
+            "refundAmount": "={{ $json.output.refundAmount }}",
+            "iterations": "={{ $json.iterations }}",
+            "toolCount": "={{ $json.intermediateSteps.length }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[{ "node": "RefundAgent", "type": "main", "index": 0 }]]
+      },
+      "RefundAgent": {
+        "main": [[{ "node": "Summary", "type": "main", "index": 0 }]]
+      }
+    }
+  },
+  "input_items": [
+    { "orderId": "ORD-42" }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Summary": [
+        [
+          {
+            "approved": true,
+            "iterations": 3,
+            "orderId": "ORD-42",
+            "refundAmount": 108,
+            "toolCount": 2
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "headers": {
+          "Authorization": "[REDACTED]"
+        },
+        "wire_headers": {
+          "Authorization": "Bearer sk-test-openai-ultra-secret-42"
+        },
+        "status": 200
+      },
+      {
+        "method": "GET",
+        "url_contains": "/orders/ORD-42",
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "headers": {
+          "Authorization": "[REDACTED]"
+        },
+        "wire_headers": {
+          "Authorization": "Bearer sk-test-openai-ultra-secret-42"
+        },
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "headers": {
+          "Authorization": "[REDACTED]"
+        },
+        "wire_headers": {
+          "Authorization": "Bearer sk-test-openai-ultra-secret-42"
+        },
+        "status": 200
+      }
+    ]
+  }
+}

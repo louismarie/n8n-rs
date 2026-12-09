@@ -1,0 +1,150 @@
+{
+  "description": "AI Agent invoking a registered child sub-workflow tool with dynamic expression system/user templates",
+  "mock_http_expected_count": 2,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {
+                      "id": "call_wf_1",
+                      "type": "function",
+                      "function": {
+                        "name": "risk_scorer",
+                        "arguments": "{\"customer\":\"Acme\",\"amount\":950}"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "choices": [
+              {
+                "message": {
+                  "role": "assistant",
+                  "content": "{\"customer\":\"Acme\",\"riskLevel\":\"high\",\"score\":95}"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "sub_workflows": {
+    "wf-risk-tool": {
+      "id": "wf-risk-tool",
+      "name": "Risk Scorer Subworkflow",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "SubStart",
+          "type": "n8n-nodes-base.executeWorkflowTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "ComputeRisk",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "values": {
+              "customer": "={{ $json.customer }}",
+              "score": "={{ $json.amount / 10 }}",
+              "riskLevel": "={{ $json.amount >= 500 ? 'high' : 'low' }}"
+            }
+          }
+        }
+      ],
+      "connections": {
+        "SubStart": {
+          "main": [[{ "node": "ComputeRisk", "type": "main", "index": 0 }]]
+        }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-ai-agent-subworkflow-tool",
+    "name": "AI Agent Subworkflow Tool",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RiskAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "model": "gpt-4o-mini",
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "text": "=Evaluate risk for {{ $json.customer }} with amount {{ $json.amount }}",
+          "structuredOutput": true,
+          "options": {
+            "systemMessage": "=Tenant {{ $json.tenant }} risk compliance assistant",
+            "maxIterations": 4
+          },
+          "tools": [
+            {
+              "name": "risk_scorer",
+              "description": "Invoke deterministic risk scoring sub-workflow",
+              "type": "workflow",
+              "workflowId": "wf-risk-tool"
+            }
+          ]
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[{ "node": "RiskAgent", "type": "main", "index": 0 }]]
+      }
+    }
+  },
+  "input_items": [
+    { "tenant": "eu-west", "customer": "Acme", "amount": 950 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "RiskAgent": [
+        [
+          {
+            "intermediateSteps": [
+              {
+                "input": { "amount": 950, "customer": "Acme" },
+                "iteration": 1,
+                "output": { "customer": "Acme", "riskLevel": "high", "score": 95 },
+                "tool": "risk_scorer",
+                "toolCallId": "call_wf_1"
+              }
+            ],
+            "iterations": 2,
+            "model": "gpt-4o-mini",
+            "output": {
+              "customer": "Acme",
+              "riskLevel": "high",
+              "score": 95
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

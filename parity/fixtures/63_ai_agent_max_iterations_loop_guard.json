@@ -1,0 +1,111 @@
+{
+  "description": "AI Agent maxIterations safety cap terminates infinite tool_calls loop cleanly and routes via continueErrorOutput",
+  "mock_http_expected_count": 3,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "body": {
+        "id": "chatcmpl-infinite",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_loop",
+                  "type": "function",
+                  "function": {
+                    "name": "ping_tool",
+                    "arguments": "{\"step\":1}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": "tool_calls"
+          }
+        ]
+      }
+    }
+  ],
+  "workflow": {
+    "id": "wf-ai-agent-loop-guard",
+    "name": "AI Agent Infinite Loop Guard",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RunawayAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "model": "gpt-4o-mini",
+          "baseUrl": "{{MOCK_SERVER_URL}}/v1",
+          "text": "Keep calling ping forever",
+          "options": {
+            "maxIterations": 3
+          },
+          "tools": [
+            {
+              "name": "ping_tool",
+              "description": "Always returns pong",
+              "type": "static",
+              "response": { "pong": true }
+            }
+          ]
+        }
+      },
+      {
+        "id": "3",
+        "name": "FallbackAlert",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "guarded": true,
+            "reason": "={{ $json.error }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[{ "node": "RunawayAgent", "type": "main", "index": 0 }]]
+      },
+      "RunawayAgent": {
+        "main": [
+          [],
+          [{ "node": "FallbackAlert", "type": "main", "index": 0 }]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    { "question": "infinite" }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": [
+      "exceeded maxIterations limit (3)"
+    ],
+    "node_outputs": {
+      "FallbackAlert": [
+        [
+          {
+            "guarded": true,
+            "reason": "AI agent node 'RunawayAgent' exceeded maxIterations limit (3)"
+          }
+        ]
+      ]
+    }
+  }
+}

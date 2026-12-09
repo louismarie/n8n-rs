@@ -60,6 +60,9 @@ pub enum EngineError {
     #[error("sub-workflow cycle detected at node '{node}': {cycle}")]
     SubworkflowCycleDetected { node: String, cycle: String },
 
+    #[error("AI agent node '{node}' exceeded maxIterations limit ({max_iterations})")]
+    AgentMaxIterationsExceeded { node: String, max_iterations: usize },
+
     #[error("storage error: {0}")]
     Storage(String),
 

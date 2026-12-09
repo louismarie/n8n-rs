@@ -1,0 +1,84 @@
+{
+  "description": "RecursiveCharacterTextSplitter deterministic chunking with chunkSize, chunkOverlap, multi-paragraph & Unicode handling",
+  "workflow": {
+    "id": "wf-rag-text-splitter",
+    "name": "RAG Recursive Text Splitter",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SplitDocs",
+        "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+        "parameters": {
+          "chunkSize": 32,
+          "chunkOverlap": 8
+        }
+      },
+      {
+        "id": "3",
+        "name": "ProjectChunks",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "id": "={{ $json.id }}",
+            "text": "={{ $json.pageContent }}",
+            "chunkIndex": "={{ $json.chunkIndex }}",
+            "totalChunks": "={{ $json.totalChunks }}",
+            "category": "={{ $json.metadata.category }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[{ "node": "SplitDocs", "type": "main", "index": 0 }]]
+      },
+      "SplitDocs": {
+        "main": [[{ "node": "ProjectChunks", "type": "main", "index": 0 }]]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": "guide-1",
+      "pageContent": "Rust safety guarantees.\n\nZero unsafe blocks allowed.\n\nCafé naïve résumé pipeline.",
+      "metadata": { "category": "engineering" }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ProjectChunks": [
+        [
+          {
+            "category": "engineering",
+            "chunkIndex": 0,
+            "id": "guide-1#chunk-0",
+            "text": "Rust safety guarantees.",
+            "totalChunks": 3
+          },
+          {
+            "category": "engineering",
+            "chunkIndex": 1,
+            "id": "guide-1#chunk-1",
+            "text": "Zero unsafe blocks allowed.",
+            "totalChunks": 3
+          },
+          {
+            "category": "engineering",
+            "chunkIndex": 2,
+            "id": "guide-1#chunk-2",
+            "text": "Café naïve résumé pipeline.",
+            "totalChunks": 3
+          }
+        ]
+      ]
+    }
+  }
+}

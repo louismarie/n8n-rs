@@ -7,8 +7,13 @@ use crate::expr::{
     set_dot_path, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta,
 };
 use crate::http_client::{
-    execute_http_request_with_policy, percent_encode, HttpRequestSpec, HttpSecurityPolicy,
-    RecordedHttpRequest,
+    execute_http_request_bytes_with_policy, execute_http_request_with_policy, percent_encode,
+    HttpRequestSpec, HttpSecurityPolicy, RecordedHttpRequest,
+};
+use crate::multipart::{build_multipart_form_data, MultipartOutPart, DEFAULT_MULTIPART_BOUNDARY};
+use crate::nodes_ai::{
+    exec_ai_agent, exec_embeddings_openai, exec_text_splitter, exec_vector_store_in_memory,
+    InMemoryVectorStore,
 };
 use crate::nodes_ext::{
     exec_compare_datasets, exec_crypto, exec_csv_node, exec_date_time, exec_html,
@@ -17,8 +22,8 @@ use crate::nodes_ext::{
 };
 use crate::nodes_pass3::{
     exec_compression, exec_convert_to_file, exec_email_send, exec_jwt, exec_markdown,
-    exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, RecordedEmail,
-    SqlConnectionPool,
+    exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, read_binary_entry,
+    RecordedEmail, SqlConnectionPool,
 };
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::workflow::{OnErrorMode, WorkflowNode};
@@ -96,10 +101,19 @@ pub fn execute_builtin_node_with_options(
     options: &ExecutionOptions,
 ) -> Result<NodeExecOutcome, EngineError> {
     let sql_pool = SqlConnectionPool::new();
-    execute_builtin_node_with_runtime(node, inputs, node_outputs, options, None, &sql_pool)
+    let vector_store = InMemoryVectorStore::new();
+    execute_builtin_node_with_runtime(
+        node,
+        inputs,
+        node_outputs,
+        options,
+        None,
+        &sql_pool,
+        &vector_store,
+    )
 }
 
-/// Executes a built-in node with execution-scoped runtime metadata and SQL connection pool.
+/// Executes a built-in node with execution-scoped runtime metadata, SQL pool, and vector store.
 pub(crate) fn execute_builtin_node_with_runtime(
     node: &WorkflowNode,
     inputs: &BTreeMap<usize, Vec<Value>>,
@@ -107,6 +121,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
     options: &ExecutionOptions,
     meta: Option<&ExprRuntimeMeta>,
     sql_pool: &SqlConnectionPool,
+    vector_store: &InMemoryVectorStore,
 ) -> Result<NodeExecOutcome, EngineError> {
     let primary_items = inputs.get(&0).cloned().unwrap_or_default();
     let max_items = options.max_items;
@@ -207,6 +222,43 @@ pub(crate) fn execute_builtin_node_with_runtime(
         "n8n-nodes-base.stopAndError" => {
             exec_stop_and_error(node, &primary_items, node_outputs, meta)
         }
+
+        // Modern n8n AI Agent & RAG Pipeline Nodes
+        "@n8n/n8n-nodes-langchain.agent"
+        | "@n8n/n8n-nodes-langchain.chainLlm"
+        | "n8n-nodes-langchain.agent" => exec_ai_agent(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            options,
+            vector_store,
+        ),
+        "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter"
+        | "n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter" => {
+            exec_text_splitter(node, &primary_items, node_outputs, meta, max_items)
+        }
+        "@n8n/n8n-nodes-langchain.embeddingsOpenAi" | "n8n-nodes-langchain.embeddingsOpenAi" => {
+            exec_embeddings_openai(
+                node,
+                &primary_items,
+                node_outputs,
+                meta,
+                &options.credentials,
+                &options.http_security_policy,
+            )
+        }
+        "@n8n/n8n-nodes-langchain.vectorStoreInMemory"
+        | "n8n-nodes-langchain.vectorStoreInMemory" => exec_vector_store_in_memory(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            vector_store,
+            &options.credentials,
+            &options.http_security_policy,
+            max_items,
+        ),
 
         // Any other trigger or unknown passthrough node
         other if other.to_ascii_lowercase().contains("trigger") => {
@@ -1399,10 +1451,10 @@ fn exec_http_request(
                     || params.get("bodyParameters").is_some()
             });
 
-        let (body_str, body_json) = if send_body {
-            build_http_body(params, &ctx, &mut headers)?
+        let (body_str, body_bytes_opt, body_json) = if send_body {
+            build_http_body(node, item, params, &ctx, &mut headers)?
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let timeout_ms = params
@@ -1444,7 +1496,10 @@ fn exec_http_request(
         let logged_url = redact_credential_secrets(&spec.url, credentials);
 
         for attempt in 1..=max_tries {
-            match execute_http_request_with_policy(&spec, security_policy) {
+            let raw_body_ref = body_bytes_opt
+                .as_deref()
+                .or_else(|| spec.body.as_deref().map(str::as_bytes));
+            match execute_http_request_bytes_with_policy(&spec, raw_body_ref, security_policy) {
                 Ok(resp) if resp.status < 400 || never_error => {
                     let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
                     recorded.push(RecordedHttpRequest {
@@ -1975,11 +2030,15 @@ fn resolve_http_credential_headers(
     out
 }
 
+type BuiltHttpBody = (Option<String>, Option<Vec<u8>>, Option<Value>);
+
 fn build_http_body(
+    node: &WorkflowNode,
+    item: &Value,
     params: &Value,
     ctx: &ExprContext<'_>,
     headers: &mut BTreeMap<String, String>,
-) -> Result<(Option<String>, Option<Value>), EngineError> {
+) -> Result<BuiltHttpBody, EngineError> {
     let content_type = params
         .get("contentType")
         .and_then(Value::as_str)
@@ -1998,6 +2057,81 @@ fn build_http_body(
     let has_ct = headers
         .keys()
         .any(|k| k.eq_ignore_ascii_case("content-type"));
+
+    if matches!(
+        content_type,
+        "multipart-form-data" | "form-data" | "multipart"
+    ) {
+        let mut parts: Vec<MultipartOutPart> = Vec::new();
+        let mut summary = Map::new();
+        let boundary = params
+            .get("options")
+            .and_then(|o| o.get("boundary"))
+            .or_else(|| params.get("boundary"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_MULTIPART_BOUNDARY);
+
+        if let Some(plist) = params
+            .get("bodyParameters")
+            .and_then(|b| b.get("parameters"))
+            .and_then(Value::as_array)
+        {
+            for entry in plist {
+                let param_type = entry
+                    .get("parameterType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("formData");
+                let name = value_to_string(&evaluate_value(
+                    entry.get("name").unwrap_or(&Value::Null),
+                    ctx,
+                )?);
+                if name.is_empty() {
+                    continue;
+                }
+                if param_type == "formBinaryData" || param_type == "binary" {
+                    let bin_prop = entry
+                        .get("inputDataFieldName")
+                        .or_else(|| entry.get("binaryPropertyName"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("data");
+                    let (bytes, mime_type, file_name) =
+                        read_binary_entry(item, bin_prop, &node.name)?;
+                    let file_size = bytes.len() as u64;
+                    parts.push(MultipartOutPart::File {
+                        name: name.clone(),
+                        file_name: file_name.clone(),
+                        mime_type: mime_type.clone(),
+                        bytes,
+                    });
+                    summary.insert(
+                        name,
+                        serde_json::json!({
+                            "type": "binary",
+                            "fileName": file_name,
+                            "mimeType": mime_type,
+                            "fileSize": file_size,
+                        }),
+                    );
+                } else {
+                    let val = value_to_string(&evaluate_value(
+                        entry.get("value").unwrap_or(&Value::Null),
+                        ctx,
+                    )?);
+                    parts.push(MultipartOutPart::Field {
+                        name: name.clone(),
+                        value: val.clone(),
+                    });
+                    summary.insert(name, Value::String(val));
+                }
+            }
+        }
+
+        let (ct_header, raw_bytes) = build_multipart_form_data(&parts, boundary);
+        headers.insert("Content-Type".to_string(), ct_header);
+        return Ok((None, Some(raw_bytes), Some(Value::Object(summary))));
+    }
 
     if content_type == "form-urlencoded" {
         if !has_ct {
@@ -2028,16 +2162,16 @@ fn build_http_body(
                 }
             }
         }
-        return Ok((Some(pairs.join("&")), Some(Value::Object(obj))));
+        return Ok((Some(pairs.join("&")), None, Some(Value::Object(obj))));
     }
 
     if content_type == "raw" {
         if let Some(raw_val) = params.get("body") {
             let evaluated = evaluate_value(raw_val, ctx)?;
             let s = value_to_string(&evaluated);
-            return Ok((Some(s), Some(evaluated)));
+            return Ok((Some(s), None, Some(evaluated)));
         }
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
 
     // JSON body
@@ -2055,7 +2189,7 @@ fn build_http_body(
                 other => other,
             };
             let serialized = serde_json::to_string(&parsed_val).unwrap_or_default();
-            return Ok((Some(serialized), Some(parsed_val)));
+            return Ok((Some(serialized), None, Some(parsed_val)));
         }
     }
 
@@ -2077,16 +2211,16 @@ fn build_http_body(
         }
         let val = Value::Object(obj);
         let serialized = serde_json::to_string(&val).unwrap_or_default();
-        return Ok((Some(serialized), Some(val)));
+        return Ok((Some(serialized), None, Some(val)));
     }
 
     if let Some(body) = params.get("body") {
         let evaluated = evaluate_value(body, ctx)?;
         let serialized = serde_json::to_string(&evaluated).unwrap_or_default();
-        return Ok((Some(serialized), Some(evaluated)));
+        return Ok((Some(serialized), None, Some(evaluated)));
     }
 
-    Ok((None, None))
+    Ok((None, None, None))
 }
 
 // ============================================================================

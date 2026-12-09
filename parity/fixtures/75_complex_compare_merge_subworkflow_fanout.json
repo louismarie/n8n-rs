@@ -1,0 +1,194 @@
+{
+  "description": "Complex multi-branch ETL: CompareDatasets 4-way split -> parallel ExecuteWorkflow sub-workflow fan-out -> Merge append -> Sort -> Summarize",
+  "sub_workflows": {
+    "wf-tag-action": {
+      "id": "wf-tag-action",
+      "name": "Tag Sync Action",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "SubStart",
+          "type": "n8n-nodes-base.executeWorkflowTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "Enrich",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "values": {
+              "sku": "={{ $json.sku }}",
+              "action": "={{ $json.action }}",
+              "deltaValue": "={{ $json.price * $vars.fx_rate }}"
+            }
+          }
+        }
+      ],
+      "connections": {
+        "SubStart": { "main": [[{ "node": "Enrich", "type": "main", "index": 0 }]] }
+      }
+    }
+  },
+  "options": {
+    "vars": {
+      "fx_rate": 2
+    }
+  },
+  "workflow": {
+    "id": "wf-complex-fanout",
+    "name": "Catalog Sync Compare + Subworkflow Fan-Out",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SourceA",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "catalogA"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SourceB",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "catalogB"
+        }
+      },
+      {
+        "id": "4",
+        "name": "DiffCatalogs",
+        "type": "n8n-nodes-base.compareDatasets",
+        "parameters": {
+          "mergeByFields": {
+            "values": [
+              { "field1": "sku", "field2": "sku" }
+            ]
+          },
+          "resolve": "preferInput2"
+        }
+      },
+      {
+        "id": "5",
+        "name": "MarkCreate",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": { "action": "create" }
+        }
+      },
+      {
+        "id": "6",
+        "name": "MarkUpdate",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": { "action": "update" }
+        }
+      },
+      {
+        "id": "7",
+        "name": "RunCreateSub",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": {
+          "workflowId": "wf-tag-action",
+          "mode": "each"
+        }
+      },
+      {
+        "id": "8",
+        "name": "RunUpdateSub",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": {
+          "workflowId": "wf-tag-action",
+          "mode": "each"
+        }
+      },
+      {
+        "id": "9",
+        "name": "MergeChanges",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "10",
+        "name": "SortChanges",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              { "fieldName": "sku", "order": "ascending" }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          { "node": "SourceA", "type": "main", "index": 0 },
+          { "node": "SourceB", "type": "main", "index": 0 }
+        ]]
+      },
+      "SourceA": {
+        "main": [[{ "node": "DiffCatalogs", "type": "main", "index": 0 }]]
+      },
+      "SourceB": {
+        "main": [[{ "node": "DiffCatalogs", "type": "main", "index": 1 }]]
+      },
+      "DiffCatalogs": {
+        "main": [
+          [{ "node": "MarkCreate", "type": "main", "index": 0 }],
+          [],
+          [{ "node": "MarkUpdate", "type": "main", "index": 0 }],
+          []
+        ]
+      },
+      "MarkCreate": {
+        "main": [[{ "node": "RunCreateSub", "type": "main", "index": 0 }]]
+      },
+      "MarkUpdate": {
+        "main": [[{ "node": "RunUpdateSub", "type": "main", "index": 0 }]]
+      },
+      "RunCreateSub": {
+        "main": [[{ "node": "MergeChanges", "type": "main", "index": 0 }]]
+      },
+      "RunUpdateSub": {
+        "main": [[{ "node": "MergeChanges", "type": "main", "index": 1 }]]
+      },
+      "MergeChanges": {
+        "main": [[{ "node": "SortChanges", "type": "main", "index": 0 }]]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "catalogA": [
+        { "sku": "SKU-1", "price": 10 },
+        { "sku": "SKU-2", "price": 20 },
+        { "sku": "SKU-3", "price": 30 }
+      ],
+      "catalogB": [
+        { "sku": "SKU-2", "price": 25 },
+        { "sku": "SKU-3", "price": 30 }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SortChanges": [
+        [
+          { "action": "create", "deltaValue": 20, "sku": "SKU-1" },
+          { "action": "update", "deltaValue": 50, "sku": "SKU-2" }
+        ]
+      ]
+    }
+  }
+}

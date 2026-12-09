@@ -1,0 +1,103 @@
+{
+  "description": "ConvertToFile -> HTTP Request multipart/form-data binary file upload verified end-to-end on live mock HTTP server wire payload",
+  "mock_http_expected_count": 1,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/files/upload",
+      "status": 201,
+      "body": {
+        "uploaded": true,
+        "bucket": "exports"
+      }
+    }
+  ],
+  "workflow": {
+    "id": "wf-http-multipart-upload",
+    "name": "HTTP Multipart Binary Upload",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "BuildCsv",
+        "type": "n8n-nodes-base.convertToFile",
+        "parameters": {
+          "operation": "csv",
+          "binaryPropertyName": "exportFile",
+          "options": {
+            "fileName": "orders.csv"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "UploadMultipart",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/files/upload",
+          "sendBody": true,
+          "contentType": "multipart-form-data",
+          "bodyParameters": {
+            "parameters": [
+              {
+                "parameterType": "formData",
+                "name": "folder",
+                "value": "monthly-exports"
+              },
+              {
+                "parameterType": "formBinaryData",
+                "name": "attachment",
+                "inputDataFieldName": "exportFile"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "BuildCsv", "type": "main", "index": 0 }]] },
+      "BuildCsv": { "main": [[{ "node": "UploadMultipart", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "orderId": "ORD-1", "amount": 49 },
+    { "orderId": "ORD-2", "amount": 99 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "UploadMultipart": [
+        [
+          {
+            "bucket": "exports",
+            "uploaded": true
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/files/upload",
+        "wire_headers": {
+          "Content-Type": "multipart/form-data; boundary=----n8nRsBoundary7MA4YWxkTrZu0gW"
+        },
+        "wire_body_contains": [
+          "Content-Disposition: form-data; name=\"folder\"\r\n\r\nmonthly-exports",
+          "Content-Disposition: form-data; name=\"attachment\"; filename=\"orders.csv\"",
+          "Content-Type: text/csv",
+          "amount,orderId",
+          "49,ORD-1",
+          "99,ORD-2"
+        ],
+        "status": 201
+      }
+    ]
+  }
+}

@@ -1,17 +1,17 @@
 {
   "repo": "n8n-rs",
   "upstream": "n8n-io/n8n (TypeScript/Node.js)",
-  "passed": 61,
-  "total": 61,
+  "passed": 76,
+  "total": 76,
   "pass_rate_pct": 100.0,
-  "live_oracle": false,
+  "live_oracle": true,
   "cases": [
     {
       "id": "01_set_and_if_branching",
       "category": "branching",
       "description": "Manual trigger -> Set (ternary expression) -> IF splitting true/false outputs",
       "passed": true,
-      "elapsed_us": 604,
+      "elapsed_us": 661,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -20,7 +20,7 @@
       "category": "merge",
       "description": "Parallel branches merged in deterministic input-index order (append mode)",
       "passed": true,
-      "elapsed_us": 167,
+      "elapsed_us": 176,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -29,7 +29,7 @@
       "category": "branching",
       "description": "IF v2 conditions: AND/OR combinators, regex, numeric gte/lt, contains, exists",
       "passed": true,
-      "elapsed_us": 5410,
+      "elapsed_us": 5792,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -38,7 +38,7 @@
       "category": "branching",
       "description": "Switch v3 multi-output routing across 3 rules plus extra fallback output",
       "passed": true,
-      "elapsed_us": 623,
+      "elapsed_us": 374,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -47,7 +47,7 @@
       "category": "expressions",
       "description": "Nested JSON paths, $node refs, $itemIndex, $items.length, arithmetic, ternary, string methods",
       "passed": true,
-      "elapsed_us": 812,
+      "elapsed_us": 521,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -56,7 +56,7 @@
       "category": "transform",
       "description": "Set v3 assignments with dot-notation + keepOnlySet and legacy typed values",
       "passed": true,
-      "elapsed_us": 212,
+      "elapsed_us": 216,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -65,7 +65,7 @@
       "category": "merge",
       "description": "Merge combine mode by matching key (keepMatches inner join and enrichInput1 left join)",
       "passed": true,
-      "elapsed_us": 264,
+      "elapsed_us": 287,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -74,7 +74,7 @@
       "category": "merge",
       "description": "Merge chooseBranch mode selecting input1 vs input2 deterministically",
       "passed": true,
-      "elapsed_us": 171,
+      "elapsed_us": 179,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -83,7 +83,7 @@
       "category": "etl",
       "description": "End-to-end ETL: SplitOut -> Filter -> Sort (multi-field) -> Limit -> Aggregate",
       "passed": true,
-      "elapsed_us": 508,
+      "elapsed_us": 584,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -92,7 +92,7 @@
       "category": "etl",
       "description": "RemoveDuplicates by selectedFields preserving first occurrence and routing duplicates",
       "passed": true,
-      "elapsed_us": 154,
+      "elapsed_us": 165,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -101,7 +101,7 @@
       "category": "loop",
       "description": "SplitInBatches looping 7 items in batches of 3 with loop-back and done output",
       "passed": true,
-      "elapsed_us": 411,
+      "elapsed_us": 432,
       "nodes_executed": 9,
       "detail": "9 node run(s), exact output match"
     },
@@ -110,7 +110,7 @@
       "category": "workflow-meta",
       "description": "Disabled node transparently passes items through without mutating payload",
       "passed": true,
-      "elapsed_us": 117,
+      "elapsed_us": 207,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -119,7 +119,7 @@
       "category": "workflow-meta",
       "description": "Workflow pinData overrides trigger input with deterministic pinned n8n items",
       "passed": true,
-      "elapsed_us": 136,
+      "elapsed_us": 183,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -128,7 +128,7 @@
       "category": "error-handling",
       "description": "stopAndError with continueOnFail and onError=continueErrorOutput error routing",
       "passed": true,
-      "elapsed_us": 257,
+      "elapsed_us": 203,
       "nodes_executed": 5,
       "detail": "5 nodes, 2 error(s) routed"
     },
@@ -137,7 +137,7 @@
       "category": "triggers",
       "description": "Webhook trigger -> NoOp -> Set -> Filter pipeline",
       "passed": true,
-      "elapsed_us": 260,
+      "elapsed_us": 207,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -146,7 +146,7 @@
       "category": "http-io",
       "description": "Live local TCP/HTTP mock server verifying httpRequest GET/POST headers, query, body, response mapping, and 500 continueOnFail",
       "passed": true,
-      "elapsed_us": 1181,
+      "elapsed_us": 1342,
       "nodes_executed": 4,
       "detail": "4 nodes, 3 HTTP req(s) verified"
     },
@@ -155,7 +155,7 @@
       "category": "code-sandbox",
       "description": "Sandboxed JS Code node (runOnceForAllItems): $input.all(), .map/.filter/.reduce, template literals",
       "passed": true,
-      "elapsed_us": 1419,
+      "elapsed_us": 1834,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -164,7 +164,7 @@
       "category": "code-sandbox",
       "description": "Sandboxed JS Code node (runOnceForEachItem): $input.item, for..of, JSON.parse/stringify, Math, Date, string methods",
       "passed": true,
-      "elapsed_us": 561,
+      "elapsed_us": 480,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -173,7 +173,7 @@
       "category": "code-sandbox",
       "description": "Sandboxed JS Code node terminates infinite loop at hard instruction budget and routes via continueErrorOutput",
       "passed": true,
-      "elapsed_us": 303,
+      "elapsed_us": 309,
       "nodes_executed": 3,
       "detail": "3 nodes, 1 error(s) routed"
     },
@@ -182,7 +182,7 @@
       "category": "triggers",
       "description": "ScheduleTrigger 5-field cron matcher (*/15 9-17 * * MON-FRI) across weekday/weekend timestamps",
       "passed": true,
-      "elapsed_us": 569,
+      "elapsed_us": 403,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -191,7 +191,7 @@
       "category": "http-io",
       "description": "Webhook -> Set -> RespondToWebhook custom 201 status, headers, and JSON response payload",
       "passed": true,
-      "elapsed_us": 351,
+      "elapsed_us": 253,
       "nodes_executed": 3,
       "detail": "3 nodes, webhook response verified"
     },
@@ -200,7 +200,7 @@
       "category": "subworkflow",
       "description": "ExecuteWorkflow invoking a registered child sub-workflow and merging terminal outputs",
       "passed": true,
-      "elapsed_us": 307,
+      "elapsed_us": 290,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -209,7 +209,7 @@
       "category": "subworkflow",
       "description": "ExecuteWorkflow recursion depth guard halts self-invoking sub-workflow cycles cleanly",
       "passed": true,
-      "elapsed_us": 222,
+      "elapsed_us": 208,
       "nodes_executed": 1,
       "detail": "guard/error matched expected 'sub-workflow recursion depth limit (3) exceeded'"
     },
@@ -218,7 +218,7 @@
       "category": "datetime",
       "description": "DateTime node: addToDate, subtractFromDate, timezone-shifted formatDate, and getTimeBetweenDates",
       "passed": true,
-      "elapsed_us": 308,
+      "elapsed_us": 302,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -227,7 +227,7 @@
       "category": "crypto",
       "description": "Crypto node: HMAC-SHA256 webhook signature verification, SHA-256, MD5, Base64 encode",
       "passed": true,
-      "elapsed_us": 739,
+      "elapsed_us": 541,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -236,7 +236,7 @@
       "category": "parsing",
       "description": "HTML node: CSS selector extraction (id, class, attribute, array) and convertToHtmlTable",
       "passed": true,
-      "elapsed_us": 348,
+      "elapsed_us": 287,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -245,7 +245,7 @@
       "category": "parsing",
       "description": "XML node: XML -> JSON parsing with attributes/repeated elements/entities -> JSON -> XML",
       "passed": true,
-      "elapsed_us": 327,
+      "elapsed_us": 179,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -254,7 +254,7 @@
       "category": "parsing",
       "description": "ExtractFromFile (RFC 4180 CSV with quoted commas/escapes) -> Filter -> SpreadsheetFile CSV output",
       "passed": true,
-      "elapsed_us": 257,
+      "elapsed_us": 416,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -263,7 +263,7 @@
       "category": "merge",
       "description": "CompareDatasets 4-way split: inAOnly (0), same (1), different (2), inBOnly (3)",
       "passed": true,
-      "elapsed_us": 331,
+      "elapsed_us": 545,
       "nodes_executed": 8,
       "detail": "8 node run(s), exact output match"
     },
@@ -272,7 +272,7 @@
       "category": "security",
       "description": "AES-256-GCM encrypted credentials injected into live mock HTTP server while redacted as [REDACTED] in logs",
       "passed": true,
-      "elapsed_us": 2317,
+      "elapsed_us": 2219,
       "nodes_executed": 3,
       "detail": "3 nodes, 2 HTTP req(s) verified"
     },
@@ -281,7 +281,7 @@
       "category": "server",
       "description": "Live WebhookServer round-trip: POST JSON -> Code -> RespondToWebhook 201 + SQLite /api/v1/executions persistence",
       "passed": true,
-      "elapsed_us": 3739,
+      "elapsed_us": 4115,
       "nodes_executed": 1,
       "detail": "1 live webhook round-trip(s) + 1 SQLite execution(s) verified"
     },
@@ -290,7 +290,7 @@
       "category": "flow",
       "description": "Wait node bounded timeInterval pause preserving items through pipeline",
       "passed": true,
-      "elapsed_us": 1256,
+      "elapsed_us": 1354,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -299,7 +299,7 @@
       "category": "sql",
       "description": "Postgres/SQLite parameterized SQL ($1 bindings) ETL with SQL-injection payload safely bound as literal data",
       "passed": true,
-      "elapsed_us": 1201,
+      "elapsed_us": 1255,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -308,7 +308,7 @@
       "category": "binary",
       "description": "ConvertToFile (CSV -> item.binary) -> Compression (gzip compress + decompress) -> ExtractFromFile round-trip",
       "passed": true,
-      "elapsed_us": 791,
+      "elapsed_us": 779,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -317,7 +317,7 @@
       "category": "binary",
       "description": "MoveBinaryData (jsonToBinary) -> Compression (PKZIP DEFLATE + CRC-32 compress + decompress) -> MoveBinaryData (binaryToJson)",
       "passed": true,
-      "elapsed_us": 619,
+      "elapsed_us": 646,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -326,7 +326,7 @@
       "category": "etl",
       "description": "Summarize group-by region with count, countUnique, sum, average, min, max, and concatenate aggregations",
       "passed": true,
-      "elapsed_us": 485,
+      "elapsed_us": 410,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -335,7 +335,7 @@
       "category": "transform",
       "description": "ItemLists (splitOut/sort/limit) + RenameKeys (dot-notation & regex) + EditFields pipeline",
       "passed": true,
-      "elapsed_us": 739,
+      "elapsed_us": 1178,
       "nodes_executed": 6,
       "detail": "6 node run(s), exact output match"
     },
@@ -344,7 +344,7 @@
       "category": "expressions",
       "description": "Expression helpers: $binary, $env, $vars, $execution.id, $workflow.name, $now/$today Luxon .plus/.minus/.toISO/.toFormat, .isEmpty(), .parseJson(), .toJsonString()",
       "passed": true,
-      "elapsed_us": 530,
+      "elapsed_us": 685,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -353,7 +353,7 @@
       "category": "error-handling",
       "description": "Automatic settings.errorWorkflow dispatch to ErrorTrigger workflow recording incident alert via EmailSend",
       "passed": true,
-      "elapsed_us": 420,
+      "elapsed_us": 583,
       "nodes_executed": 2,
       "detail": "2 nodes, 1 error(s) routed"
     },
@@ -362,7 +362,7 @@
       "category": "messaging",
       "description": "Markdown <-> HTML newsletter pipeline with binary attachment recorded by EmailSend SMTP mock sink",
       "passed": true,
-      "elapsed_us": 21044,
+      "elapsed_us": 26338,
       "nodes_executed": 5,
       "detail": "5 node run(s), exact output match"
     },
@@ -371,7 +371,7 @@
       "category": "security",
       "description": "JWT HS256 sign with standard claims/expiresIn, verify valid token, and reject tampered signature via continueErrorOutput",
       "passed": true,
-      "elapsed_us": 576,
+      "elapsed_us": 512,
       "nodes_executed": 4,
       "detail": "4 nodes, 1 error(s) routed"
     },
@@ -380,7 +380,7 @@
       "category": "http-io",
       "description": "httpRequest retryOnFail exponential backoff against live mock HTTP server returning 503 -> 503 -> 200",
       "passed": true,
-      "elapsed_us": 46305,
+      "elapsed_us": 46393,
       "nodes_executed": 2,
       "detail": "2 nodes, 3 HTTP req(s) verified"
     },
@@ -389,7 +389,7 @@
       "category": "security",
       "description": "Live WebhookServer auth guard: X-Hub-Signature-256, Stripe-Signature, and BasicAuth returning 200 valid & 401 invalid",
       "passed": true,
-      "elapsed_us": 7220,
+      "elapsed_us": 6644,
       "nodes_executed": 6,
       "detail": "6 live webhook round-trip(s) + 3 SQLite execution(s) verified"
     },
@@ -398,7 +398,7 @@
       "category": "scheduler",
       "description": "Background Cron Trigger Runner evaluated with deterministic clock injection (dry-run + live execution + SQLite persistence)",
       "passed": true,
-      "elapsed_us": 5669,
+      "elapsed_us": 4460,
       "nodes_executed": 4,
       "detail": "4 deterministic cron tick(s) (3 live + dry-run verified)"
     },
@@ -407,7 +407,7 @@
       "category": "saas-e2e",
       "description": "10-node live E-Commerce Order Sync SaaS workflow: Webhook + HMAC-SHA256 -> EditFields -> IF -> Postgres Upsert -> HTTP Retry -> Switch -> Markdown -> EmailSend -> SQLite Audit -> RespondToWebhook",
       "passed": true,
-      "elapsed_us": 18490,
+      "elapsed_us": 17614,
       "nodes_executed": 2,
       "detail": "2 live webhook round-trip(s) + 1 SQLite execution(s) verified"
     },
@@ -416,7 +416,7 @@
       "category": "sql",
       "description": "Postgres connection URI parser + named SQL parameter bindings (:status, :min_amount) -> Summarize revenue report",
       "passed": true,
-      "elapsed_us": 1431,
+      "elapsed_us": 1112,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -425,7 +425,7 @@
       "category": "subworkflow",
       "description": "ExecuteWorkflow mutual cycle guard (wf-a -> wf-b -> wf-a) returning typed SubworkflowCycleDetected error",
       "passed": true,
-      "elapsed_us": 221,
+      "elapsed_us": 169,
       "nodes_executed": 1,
       "detail": "guard/error matched expected 'sub-workflow cycle detected at node 'CallBackToA': wf-a -> wf-b -> wf-a'"
     },
@@ -434,7 +434,7 @@
       "category": "subworkflow",
       "description": "ExecuteWorkflow mode='each' marshalling items with shared $env/$vars context and sorting merged outputs",
       "passed": true,
-      "elapsed_us": 754,
+      "elapsed_us": 370,
       "nodes_executed": 3,
       "detail": "3 node run(s), exact output match"
     },
@@ -443,7 +443,7 @@
       "category": "merge",
       "description": "CompareDatasets 4-way split (inAOnly/same/different/inBOnly) with fuzzyCompare, skipFields, and resolve='mix'",
       "passed": true,
-      "elapsed_us": 952,
+      "elapsed_us": 482,
       "nodes_executed": 4,
       "detail": "4 node run(s), exact output match"
     },
@@ -452,7 +452,7 @@
       "category": "parsing",
       "description": "HTML extractHtmlContent with :first-child, :nth-child(2), [attr^=prefix], returnArray, and skipSelectors",
       "passed": true,
-      "elapsed_us": 727,
+      "elapsed_us": 322,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -461,7 +461,7 @@
       "category": "http-io",
       "description": "GraphQL node executing query + variables + Bearer credential ([REDACTED] in logs) and routing GraphQL errors via continueErrorOutput",
       "passed": true,
-      "elapsed_us": 4047,
+      "elapsed_us": 2522,
       "nodes_executed": 3,
       "detail": "3 nodes, 2 HTTP req(s) verified"
     },
@@ -470,7 +470,7 @@
       "category": "server",
       "description": "Wait node webhook mode generating deterministic resume token + live WebhookServer /webhook-waiting/:token resume completing downstream flow",
       "passed": true,
-      "elapsed_us": 5067,
+      "elapsed_us": 4420,
       "nodes_executed": 2,
       "detail": "2 live webhook round-trip(s) + 2 SQLite execution(s) verified"
     },
@@ -479,7 +479,7 @@
       "category": "security",
       "description": "SSRF guard blocking 169.254.169.254 cloud metadata, 10.0.0.1, 192.168.1.1, [::1], and 127.0.0.1 across HTTP Request & GraphQL nodes",
       "passed": true,
-      "elapsed_us": 770,
+      "elapsed_us": 411,
       "nodes_executed": 3,
       "detail": "3 nodes, 8 HTTP req(s) verified"
     },
@@ -488,7 +488,7 @@
       "category": "security",
       "description": "SSRF guard with allowlisted 127.0.0.1 blocking 302 redirect bypass to 169.254.169.254 cloud metadata",
       "passed": true,
-      "elapsed_us": 608,
+      "elapsed_us": 406,
       "nodes_executed": 1,
       "detail": "guard/error matched expected 'SSRF blocked request to 'http://169.254.169.254/latest/meta-data/iam/security-credentials/''"
     },
@@ -497,7 +497,7 @@
       "category": "security",
       "description": "Hard HTTP response byte cap rejecting oversized server response cleanly without unbounded memory allocation",
       "passed": true,
-      "elapsed_us": 452,
+      "elapsed_us": 363,
       "nodes_executed": 1,
       "detail": "guard/error matched expected 'http response exceeded maximum allowed size (512 bytes)'"
     },
@@ -506,7 +506,7 @@
       "category": "code-sandbox",
       "description": "Code node Array.prototype helpers (flatMap, reduce, some, every, find) and Object.entries / Object.fromEntries ETL",
       "passed": true,
-      "elapsed_us": 5557,
+      "elapsed_us": 2542,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -515,7 +515,7 @@
       "category": "security",
       "description": "Code node sandbox immunity against __proto__, constructor.prototype, JSON.parse, Object.assign, and Object.fromEntries prototype pollution",
       "passed": true,
-      "elapsed_us": 714,
+      "elapsed_us": 331,
       "nodes_executed": 2,
       "detail": "2 node run(s), exact output match"
     },
@@ -524,7 +524,7 @@
       "category": "security",
       "description": "Code node sandbox defense against giant string doubling OOM, catastrophic regex backtracking, and nested loop DoS",
       "passed": true,
-      "elapsed_us": 13410,
+      "elapsed_us": 9363,
       "nodes_executed": 4,
       "detail": "4 nodes, 2 error(s) routed"
     },
@@ -533,7 +533,7 @@
       "category": "security",
       "description": "AES-256-GCM credential key rotation (old -> new key) + zero-leak guarantee across failed HTTP/Postgres traces and SQLite history",
       "passed": true,
-      "elapsed_us": 4786,
+      "elapsed_us": 2833,
       "nodes_executed": 3,
       "detail": "3 nodes, 1 HTTP req(s) verified"
     },
@@ -542,7 +542,7 @@
       "category": "queue",
       "description": "Bounded worker-pool ExecutionQueue with SQLite status transitions and failed-node retry reusing cached upstream outputs",
       "passed": true,
-      "elapsed_us": 7392,
+      "elapsed_us": 4481,
       "nodes_executed": 6,
       "detail": "4 concurrent jobs + failed-node retry ('GateStep') verified"
     },
@@ -551,9 +551,144 @@
       "category": "sql",
       "description": "Postgres CRUD (insert/update/delete/select) with RETURNING * and atomic transaction rollback on CHECK constraint violation",
       "passed": true,
-      "elapsed_us": 1993,
+      "elapsed_us": 1160,
       "nodes_executed": 6,
       "detail": "6 nodes, 1 error(s) routed"
+    },
+    {
+      "id": "62_ai_agent_multi_turn_tool_calling",
+      "category": "ai-agent",
+      "description": "AI Agent multi-turn tool calling against live OpenAI-compatible /v1/chat/completions (HTTP tool + sandboxed Code tool + structured JSON output + OpenAI key redaction)",
+      "passed": true,
+      "elapsed_us": 4499,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 4 HTTP req(s) verified"
+    },
+    {
+      "id": "63_ai_agent_max_iterations_loop_guard",
+      "category": "ai-agent",
+      "description": "AI Agent maxIterations safety cap terminating infinite tool_calls loops cleanly via continueErrorOutput",
+      "passed": true,
+      "elapsed_us": 1409,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 3 HTTP req(s) verified"
+    },
+    {
+      "id": "64_ai_agent_subworkflow_tool_and_templates",
+      "category": "ai-agent",
+      "description": "AI Agent invoking a registered sub-workflow tool with expression system/user prompt templates",
+      "passed": true,
+      "elapsed_us": 1074,
+      "nodes_executed": 2,
+      "detail": "2 nodes, 2 HTTP req(s) verified"
+    },
+    {
+      "id": "65_rag_text_splitter_recursive_chunks",
+      "category": "ai-rag",
+      "description": "RecursiveCharacterTextSplitter deterministic multi-paragraph & Unicode chunking with chunkSize + chunkOverlap",
+      "passed": true,
+      "elapsed_us": 435,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "66_rag_embeddings_and_vector_store_topk",
+      "category": "ai-rag",
+      "description": "RAG pipeline: textSplitter -> local deterministic embeddingsOpenAi -> vectorStoreInMemory upsert -> cosine top-K retrieval with metadata filter",
+      "passed": true,
+      "elapsed_us": 1102,
+      "nodes_executed": 6,
+      "detail": "6 node run(s), exact output match"
+    },
+    {
+      "id": "67_rag_end_to_end_openai_grounded_answer",
+      "category": "ai-rag",
+      "description": "Live RAG pipeline calling /v1/embeddings -> vectorStoreInMemory -> top-K context retrieval -> grounded AI Agent /v1/chat/completions",
+      "passed": true,
+      "elapsed_us": 1854,
+      "nodes_executed": 7,
+      "detail": "7 nodes, 4 HTTP req(s) verified"
+    },
+    {
+      "id": "68_ai_agent_vector_store_tool_rag",
+      "category": "ai-rag",
+      "description": "AI Agent using vectorStoreInMemory directly as a dynamic retrieval tool during multi-turn tool calling",
+      "passed": true,
+      "elapsed_us": 1662,
+      "nodes_executed": 5,
+      "detail": "5 nodes, 2 HTTP req(s) verified"
+    },
+    {
+      "id": "69_webhook_multipart_binary_upload",
+      "category": "server",
+      "description": "Live WebhookServer receiving multipart/form-data binary uploads into item.binary -> ExtractFromFile CSV + RespondToWebhook",
+      "passed": true,
+      "elapsed_us": 4212,
+      "nodes_executed": 1,
+      "detail": "1 live webhook round-trip(s) + 1 SQLite execution(s) verified"
+    },
+    {
+      "id": "70_webhook_multipart_413_size_cap",
+      "category": "security",
+      "description": "Live WebhookServer enforcing strict max_upload_bytes cap (200 small upload, 413 Payload Too Large oversized upload)",
+      "passed": true,
+      "elapsed_us": 3659,
+      "nodes_executed": 2,
+      "detail": "2 live webhook round-trip(s) + 1 SQLite execution(s) verified"
+    },
+    {
+      "id": "71_http_request_multipart_binary_upload",
+      "category": "http-io",
+      "description": "ConvertToFile -> HTTP Request multipart/form-data binary file upload verified on live mock HTTP server wire payload",
+      "passed": true,
+      "elapsed_us": 781,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 1 HTTP req(s) verified"
+    },
+    {
+      "id": "72_observability_healthz_readyz_prometheus_metrics",
+      "category": "observability",
+      "description": "Live WebhookServer /healthz, /readyz, and Prometheus /metrics exposition format (counters, gauges, node duration summary, zero secret leaks)",
+      "passed": true,
+      "elapsed_us": 6286,
+      "nodes_executed": 6,
+      "detail": "6 live webhook round-trip(s) + 2 SQLite execution(s) verified"
+    },
+    {
+      "id": "73_postgres_batch_upsert_and_join_etl",
+      "category": "sql",
+      "description": "Postgres batch INSERT ... ON CONFLICT DO UPDATE UPSERT + multi-table INNER JOIN GROUP BY ETL pipeline",
+      "passed": true,
+      "elapsed_us": 1103,
+      "nodes_executed": 3,
+      "detail": "3 node run(s), exact output match"
+    },
+    {
+      "id": "74_postgres_error_trigger_dead_letter_routing",
+      "category": "error-handling",
+      "description": "Postgres CHECK constraint failure automatically dispatching via settings.errorWorkflow to ErrorTrigger dead-letter SQL audit + email alert",
+      "passed": true,
+      "elapsed_us": 932,
+      "nodes_executed": 2,
+      "detail": "2 nodes, 1 error(s) routed"
+    },
+    {
+      "id": "75_complex_compare_merge_subworkflow_fanout",
+      "category": "saas-e2e",
+      "description": "Complex multi-branch ETL: CompareDatasets 4-way split -> parallel ExecuteWorkflow sub-workflow fan-out -> Merge -> Sort",
+      "passed": true,
+      "elapsed_us": 643,
+      "nodes_executed": 10,
+      "detail": "10 node run(s), exact output match"
+    },
+    {
+      "id": "76_ai_embeddings_ssrf_and_credential_zero_leak",
+      "category": "security",
+      "description": "SSRF guard blocking AI nodes targeting 169.254.169.254 cloud metadata + OpenAI API key zero-leak across errors and SQLite persistence",
+      "passed": true,
+      "elapsed_us": 2049,
+      "nodes_executed": 3,
+      "detail": "3 nodes, 1 HTTP req(s) verified"
     }
   ]
 }

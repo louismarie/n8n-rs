@@ -368,6 +368,96 @@
       "category": "sql",
       "description": "Postgres CRUD (insert/update/delete/select) with RETURNING * and atomic transaction rollback on CHECK constraint violation",
       "fixture": "fixtures/61_postgres_crud_returning_and_tx_rollback.json"
+    },
+    {
+      "id": "62_ai_agent_multi_turn_tool_calling",
+      "category": "ai-agent",
+      "description": "AI Agent multi-turn tool calling against live OpenAI-compatible /v1/chat/completions (HTTP tool + sandboxed Code tool + structured JSON output + OpenAI key redaction)",
+      "fixture": "fixtures/62_ai_agent_multi_turn_tool_calling.json"
+    },
+    {
+      "id": "63_ai_agent_max_iterations_loop_guard",
+      "category": "ai-agent",
+      "description": "AI Agent maxIterations safety cap terminating infinite tool_calls loops cleanly via continueErrorOutput",
+      "fixture": "fixtures/63_ai_agent_max_iterations_loop_guard.json"
+    },
+    {
+      "id": "64_ai_agent_subworkflow_tool_and_templates",
+      "category": "ai-agent",
+      "description": "AI Agent invoking a registered sub-workflow tool with expression system/user prompt templates",
+      "fixture": "fixtures/64_ai_agent_subworkflow_tool_and_templates.json"
+    },
+    {
+      "id": "65_rag_text_splitter_recursive_chunks",
+      "category": "ai-rag",
+      "description": "RecursiveCharacterTextSplitter deterministic multi-paragraph & Unicode chunking with chunkSize + chunkOverlap",
+      "fixture": "fixtures/65_rag_text_splitter_recursive_chunks.json"
+    },
+    {
+      "id": "66_rag_embeddings_and_vector_store_topk",
+      "category": "ai-rag",
+      "description": "RAG pipeline: textSplitter -> local deterministic embeddingsOpenAi -> vectorStoreInMemory upsert -> cosine top-K retrieval with metadata filter",
+      "fixture": "fixtures/66_rag_embeddings_and_vector_store_topk.json"
+    },
+    {
+      "id": "67_rag_end_to_end_openai_grounded_answer",
+      "category": "ai-rag",
+      "description": "Live RAG pipeline calling /v1/embeddings -> vectorStoreInMemory -> top-K context retrieval -> grounded AI Agent /v1/chat/completions",
+      "fixture": "fixtures/67_rag_end_to_end_openai_grounded_answer.json"
+    },
+    {
+      "id": "68_ai_agent_vector_store_tool_rag",
+      "category": "ai-rag",
+      "description": "AI Agent using vectorStoreInMemory directly as a dynamic retrieval tool during multi-turn tool calling",
+      "fixture": "fixtures/68_ai_agent_vector_store_tool_rag.json"
+    },
+    {
+      "id": "69_webhook_multipart_binary_upload",
+      "category": "server",
+      "description": "Live WebhookServer receiving multipart/form-data binary uploads into item.binary -> ExtractFromFile CSV + RespondToWebhook",
+      "fixture": "fixtures/69_webhook_multipart_binary_upload.json"
+    },
+    {
+      "id": "70_webhook_multipart_413_size_cap",
+      "category": "security",
+      "description": "Live WebhookServer enforcing strict max_upload_bytes cap (200 small upload, 413 Payload Too Large oversized upload)",
+      "fixture": "fixtures/70_webhook_multipart_413_size_cap.json"
+    },
+    {
+      "id": "71_http_request_multipart_binary_upload",
+      "category": "http-io",
+      "description": "ConvertToFile -> HTTP Request multipart/form-data binary file upload verified on live mock HTTP server wire payload",
+      "fixture": "fixtures/71_http_request_multipart_binary_upload.json"
+    },
+    {
+      "id": "72_observability_healthz_readyz_prometheus_metrics",
+      "category": "observability",
+      "description": "Live WebhookServer /healthz, /readyz, and Prometheus /metrics exposition format (counters, gauges, node duration summary, zero secret leaks)",
+      "fixture": "fixtures/72_observability_healthz_readyz_prometheus_metrics.json"
+    },
+    {
+      "id": "73_postgres_batch_upsert_and_join_etl",
+      "category": "sql",
+      "description": "Postgres batch INSERT ... ON CONFLICT DO UPDATE UPSERT + multi-table INNER JOIN GROUP BY ETL pipeline",
+      "fixture": "fixtures/73_postgres_batch_upsert_and_join_etl.json"
+    },
+    {
+      "id": "74_postgres_error_trigger_dead_letter_routing",
+      "category": "error-handling",
+      "description": "Postgres CHECK constraint failure automatically dispatching via settings.errorWorkflow to ErrorTrigger dead-letter SQL audit + email alert",
+      "fixture": "fixtures/74_postgres_error_trigger_dead_letter_routing.json"
+    },
+    {
+      "id": "75_complex_compare_merge_subworkflow_fanout",
+      "category": "saas-e2e",
+      "description": "Complex multi-branch ETL: CompareDatasets 4-way split -> parallel ExecuteWorkflow sub-workflow fan-out -> Merge -> Sort",
+      "fixture": "fixtures/75_complex_compare_merge_subworkflow_fanout.json"
+    },
+    {
+      "id": "76_ai_embeddings_ssrf_and_credential_zero_leak",
+      "category": "security",
+      "description": "SSRF guard blocking AI nodes targeting 169.254.169.254 cloud metadata + OpenAI API key zero-leak across errors and SQLite persistence",
+      "fixture": "fixtures/76_ai_embeddings_ssrf_and_credential_zero_leak.json"
     }
   ]
 }

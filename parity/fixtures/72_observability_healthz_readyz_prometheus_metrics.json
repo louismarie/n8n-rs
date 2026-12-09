@@ -1,0 +1,167 @@
+{
+  "description": "Live WebhookServer observability endpoints: GET /healthz, GET /readyz, and GET /metrics (Prometheus text exposition format with counters, gauges, node duration summary, and zero secret leaks)",
+  "encrypted_credentials": {
+    "encryption_key": "obs-master-secret-key-2026",
+    "items": [
+      {
+        "id": "hdr-cred-obs",
+        "name": "Obs Secret Header",
+        "cred_type": "httpHeaderAuth",
+        "data": {
+          "name": "x-obs-token",
+          "value": "super-secret-obs-token-never-in-metrics"
+        }
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "id": "wf-obs-ok",
+      "name": "Obs Success Workflow",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "OkHook",
+          "type": "n8n-nodes-base.webhook",
+          "credentials": {
+            "httpHeaderAuth": {
+              "id": "hdr-cred-obs",
+              "name": "Obs Secret Header"
+            }
+          },
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "obs-ok",
+            "authentication": "headerAuth"
+          }
+        },
+        {
+          "id": "2",
+          "name": "Echo",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "values": {
+              "ok": true
+            }
+          }
+        },
+        {
+          "id": "3",
+          "name": "Reply",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "firstIncomingItem",
+            "options": { "responseCode": 200 }
+          }
+        }
+      ],
+      "connections": {
+        "OkHook": { "main": [[{ "node": "Echo", "type": "main", "index": 0 }]] },
+        "Echo": { "main": [[{ "node": "Reply", "type": "main", "index": 0 }]] }
+      }
+    },
+    {
+      "id": "wf-obs-fail",
+      "name": "Obs Failing Workflow",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "FailHook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "obs-fail"
+          }
+        },
+        {
+          "id": "2",
+          "name": "Boom",
+          "type": "n8n-nodes-base.stopAndError",
+          "parameters": {
+            "errorMessage": "simulated downstream outage"
+          }
+        }
+      ],
+      "connections": {
+        "FailHook": { "main": [[{ "node": "Boom", "type": "main", "index": 0 }]] }
+      }
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "expected_status": 200,
+      "expected_body_contains": ["\"status\":\"ok\"", "\"workflows\":2"]
+    },
+    {
+      "method": "GET",
+      "path": "/readyz",
+      "expected_status": 200,
+      "expected_body": {
+        "activeQueueDepth": 0,
+        "schedules": 0,
+        "status": "ready",
+        "storage": "ok",
+        "waitingExecutions": 0,
+        "webhooks": 2,
+        "workflows": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/obs-ok",
+      "headers": {
+        "x-obs-token": "wrong-token"
+      },
+      "body": { "ping": 1 },
+      "expected_status": 401
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/obs-ok",
+      "headers": {
+        "x-obs-token": "super-secret-obs-token-never-in-metrics"
+      },
+      "body": { "ping": 2 },
+      "expected_status": 200,
+      "expected_body": { "ok": true }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/obs-fail",
+      "body": { "trigger": "boom" },
+      "expected_status": 500
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_headers": {
+        "content-type": "text/plain; version=0.0.4; charset=utf-8"
+      },
+      "expected_body_contains": [
+        "# TYPE n8n_rs_workflow_executions_total counter",
+        "n8n_rs_workflow_executions_total{status=\"success\"} 1",
+        "n8n_rs_workflow_executions_total{status=\"error\"} 1",
+        "# TYPE n8n_rs_active_queue_depth gauge",
+        "n8n_rs_active_queue_depth 0",
+        "n8n_rs_http_requests_total{method=\"GET\",route=\"/healthz\",status=\"200\"} 1",
+        "n8n_rs_http_requests_total{method=\"GET\",route=\"/readyz\",status=\"200\"} 1",
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"401\"} 1",
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"200\"} 1",
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"500\"} 1",
+        "# TYPE n8n_rs_node_duration_seconds summary",
+        "n8n_rs_node_duration_seconds_count{node_type=\"n8n-nodes-base.set\"} 1"
+      ],
+      "expected_body_not_contains": [
+        "super-secret-obs-token-never-in-metrics",
+        "obs-master-secret-key-2026"
+      ]
+    }
+  ],
+  "expected_persisted_executions": 2
+}

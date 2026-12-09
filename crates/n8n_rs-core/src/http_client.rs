@@ -408,12 +408,23 @@ pub fn execute_http_request_with_policy(
     spec: &HttpRequestSpec,
     policy: &HttpSecurityPolicy,
 ) -> Result<HttpResponse, EngineError> {
+    execute_http_request_bytes_with_policy(spec, spec.body.as_deref().map(str::as_bytes), policy)
+}
+
+/// Executes an HTTP/1.1 request over `TcpStream` with an optional raw binary request body
+/// (e.g. `multipart/form-data` binary uploads) while enforcing SSRF protection, redirect
+/// re-validation, and a hard response byte cap.
+pub fn execute_http_request_bytes_with_policy(
+    spec: &HttpRequestSpec,
+    raw_body: Option<&[u8]>,
+    policy: &HttpSecurityPolicy,
+) -> Result<HttpResponse, EngineError> {
     let timeout = Duration::from_millis(spec.timeout_ms.clamp(100, 120_000));
     let mut current_url = spec.url.clone();
     let mut current_query = spec.query.clone();
     let mut current_method = spec.method.trim().to_ascii_uppercase();
     let mut current_headers = spec.headers.clone();
-    let mut current_body = spec.body.clone();
+    let mut current_body: Option<Vec<u8>> = raw_body.map(|b| b.to_vec());
     let max_hops = if policy.follow_redirects {
         policy.max_redirects
     } else {
@@ -464,7 +475,7 @@ pub fn execute_http_request_with_policy(
             sock_addr,
             &current_method,
             &current_headers,
-            current_body.as_deref().unwrap_or(""),
+            current_body.as_deref().unwrap_or(&[]),
             timeout,
             policy.max_response_bytes,
         )?;
@@ -514,7 +525,7 @@ fn send_single_http_request(
     sock_addr: SocketAddr,
     method: &str,
     headers: &BTreeMap<String, String>,
-    body: &str,
+    body_bytes: &[u8],
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<HttpResponse, EngineError> {
@@ -522,8 +533,6 @@ fn send_single_http_request(
         .map_err(|e| EngineError::Http(format!("connection to '{sock_addr}' failed: {e}")))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-
-    let body_bytes = body.as_bytes();
 
     let mut has_host = false;
     let mut has_connection = false;
@@ -576,9 +585,15 @@ fn send_single_http_request(
     let mut raw_resp = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| EngineError::Http(format!("failed reading HTTP response: {e}")))?;
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !raw_resp.is_empty() => 0,
+            Err(e) => {
+                return Err(EngineError::Http(format!(
+                    "failed reading HTTP response: {e}"
+                )))
+            }
+        };
         if n == 0 {
             break;
         }

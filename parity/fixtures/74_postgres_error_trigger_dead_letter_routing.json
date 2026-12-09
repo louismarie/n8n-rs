@@ -1,0 +1,113 @@
+{
+  "description": "Postgres CHECK constraint failure automatically routing via settings.errorWorkflow to ErrorTrigger dead-letter SQL audit + alert email",
+  "error_workflows": {
+    "wf-sql-dlq": {
+      "id": "wf-sql-dlq",
+      "name": "SQL Dead-Letter Queue",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "ErrTrig",
+          "type": "n8n-nodes-base.errorTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "PersistDlq",
+          "type": "n8n-nodes-base.postgres",
+          "parameters": {
+            "operation": "insert",
+            "returning": true,
+            "setupQueries": [
+              "CREATE TABLE dlq_events (id TEXT PRIMARY KEY, source_workflow TEXT NOT NULL, failed_node TEXT NOT NULL)"
+            ],
+            "table": "dlq_events",
+            "columns": {
+              "value": {
+                "id": "DLQ-404",
+                "source_workflow": "={{ $json.workflow.name }}",
+                "failed_node": "={{ $json.execution.lastNodeExecuted }}"
+              }
+            }
+          }
+        },
+        {
+          "id": "3",
+          "name": "NotifyOncall",
+          "type": "n8n-nodes-base.emailSend",
+          "parameters": {
+            "fromEmail": "alerts@example.com",
+            "toEmail": "oncall@example.com",
+            "subject": "=DLQ recorded for {{ $json.source_workflow }}",
+            "text": "=Failed node: {{ $json.failed_node }}"
+          }
+        }
+      ],
+      "connections": {
+        "ErrTrig": { "main": [[{ "node": "PersistDlq", "type": "main", "index": 0 }]] },
+        "PersistDlq": { "main": [[{ "node": "NotifyOncall", "type": "main", "index": 0 }]] }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-pg-strict-ledger",
+    "name": "Strict Payments Ledger",
+    "settings": {
+      "errorWorkflow": "wf-sql-dlq"
+    },
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "InsertLedger",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "operation": "insert",
+          "setupQueries": [
+            "CREATE TABLE strict_ledger (id TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount > 0))"
+          ],
+          "table": "strict_ledger",
+          "columns": {
+            "value": {
+              "id": "={{ $json.id }}",
+              "amount": "={{ $json.amount }}"
+            }
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "InsertLedger", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "id": "TX-INVALID", "amount": -25 }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_workflow_outputs": {
+      "PersistDlq": [
+        [
+          {
+            "failed_node": "InsertLedger",
+            "id": "DLQ-404",
+            "source_workflow": "Strict Payments Ledger"
+          }
+        ]
+      ]
+    },
+    "error_workflow_emails": [
+      {
+        "from": "alerts@example.com",
+        "to": ["oncall@example.com"],
+        "subject": "DLQ recorded for Strict Payments Ledger",
+        "text_contains": "Failed node: InsertLedger"
+      }
+    ]
+  }
+}

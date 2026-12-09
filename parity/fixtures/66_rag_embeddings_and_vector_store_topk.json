@@ -1,0 +1,120 @@
+{
+  "description": "RAG pipeline: textSplitter -> local deterministic embeddingsOpenAi -> vectorStoreInMemory upsert -> cosine top-K retrieval with metadata filter",
+  "workflow": {
+    "id": "wf-rag-vector-topk",
+    "name": "RAG Ingest & Filtered Cosine Top-K Retrieval",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ChunkDocs",
+        "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+        "parameters": {
+          "chunkSize": 120,
+          "chunkOverlap": 0
+        }
+      },
+      {
+        "id": "3",
+        "name": "EmbedLocal",
+        "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+        "parameters": {
+          "mode": "local",
+          "model": "text-embedding-3-small",
+          "dimensions": 32
+        }
+      },
+      {
+        "id": "4",
+        "name": "UpsertStore",
+        "type": "@n8n/n8n-nodes-langchain.vectorStoreInMemory",
+        "parameters": {
+          "mode": "insert",
+          "memoryKey": "kb-docs",
+          "clearStore": true
+        }
+      },
+      {
+        "id": "5",
+        "name": "SearchBilling",
+        "type": "@n8n/n8n-nodes-langchain.vectorStoreInMemory",
+        "parameters": {
+          "mode": "load",
+          "memoryKey": "kb-docs",
+          "prompt": "invoice refund credit card billing policy",
+          "topK": 2,
+          "metadataFilter": {
+            "dept": "billing"
+          },
+          "options": {
+            "executeOnce": true
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "TopIds",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "id": "={{ $json.id }}",
+            "rank": "={{ $json.rank }}",
+            "dept": "={{ $json.metadata.dept }}",
+            "hasScore": "={{ $json.score > 0 }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "ChunkDocs", "type": "main", "index": 0 }]] },
+      "ChunkDocs": { "main": [[{ "node": "EmbedLocal", "type": "main", "index": 0 }]] },
+      "EmbedLocal": { "main": [[{ "node": "UpsertStore", "type": "main", "index": 0 }]] },
+      "UpsertStore": { "main": [[{ "node": "SearchBilling", "type": "main", "index": 0 }]] },
+      "SearchBilling": { "main": [[{ "node": "TopIds", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "id": "doc-refund",
+      "pageContent": "Billing policy: invoice refund to credit card within 30 days.",
+      "metadata": { "dept": "billing" }
+    },
+    {
+      "id": "doc-tax",
+      "pageContent": "Billing FAQ: quarterly VAT invoice statements and receipts.",
+      "metadata": { "dept": "billing" }
+    },
+    {
+      "id": "doc-eng",
+      "pageContent": "Invoice refund credit card billing policy internal architecture notes.",
+      "metadata": { "dept": "engineering" }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "TopIds": [
+        [
+          {
+            "dept": "billing",
+            "hasScore": true,
+            "id": "doc-refund#chunk-0",
+            "rank": 1
+          },
+          {
+            "dept": "billing",
+            "hasScore": true,
+            "id": "doc-tax#chunk-0",
+            "rank": 2
+          }
+        ]
+      ]
+    }
+  }
+}

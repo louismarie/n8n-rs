@@ -1,0 +1,84 @@
+{
+  "description": "Postgres batch INSERT ... ON CONFLICT DO UPDATE UPSERT + multi-table INNER JOIN GROUP BY ETL pipeline",
+  "workflow": {
+    "id": "wf-pg-upsert-join-etl",
+    "name": "Postgres Batch Upsert & Multi-Table JOIN ETL",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "BatchUpsertProducts",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "operation": "upsert",
+          "returning": true,
+          "useTransaction": true,
+          "setupQueries": [
+            "CREATE TABLE etl_products (sku TEXT PRIMARY KEY, category TEXT NOT NULL, unit_price INTEGER NOT NULL)",
+            "INSERT INTO etl_products (sku, category, unit_price) VALUES ('P-1', 'hardware', 100), ('P-2', 'software', 50)",
+            "CREATE TABLE etl_sales (id TEXT PRIMARY KEY, sku TEXT NOT NULL, qty INTEGER NOT NULL, region TEXT NOT NULL)",
+            "INSERT INTO etl_sales (id, sku, qty, region) VALUES ('S-1', 'P-1', 3, 'eu'), ('S-2', 'P-2', 4, 'eu'), ('S-3', 'P-3', 2, 'us')"
+          ],
+          "table": "etl_products",
+          "matchingColumns": ["sku"],
+          "columns": {
+            "value": {
+              "sku": "={{ $json.sku }}",
+              "category": "={{ $json.category }}",
+              "unit_price": "={{ $json.unit_price }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "JoinRevenueByCategory",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "operation": "executeQuery",
+          "options": {
+            "executeOnce": true
+          },
+          "query": "SELECT p.category AS category, SUM(s.qty) AS units_sold, SUM(s.qty * p.unit_price) AS revenue FROM etl_products p INNER JOIN etl_sales s ON s.sku = p.sku WHERE s.region = :region GROUP BY p.category ORDER BY revenue DESC",
+          "params": {
+            "region": "eu"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[{ "node": "BatchUpsertProducts", "type": "main", "index": 0 }]]
+      },
+      "BatchUpsertProducts": {
+        "main": [[{ "node": "JoinRevenueByCategory", "type": "main", "index": 0 }]]
+      }
+    }
+  },
+  "input_items": [
+    { "sku": "P-1", "category": "hardware", "unit_price": 120 },
+    { "sku": "P-3", "category": "cloud", "unit_price": 200 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "BatchUpsertProducts": [
+        [
+          { "category": "hardware", "sku": "P-1", "unit_price": 120 },
+          { "category": "cloud", "sku": "P-3", "unit_price": 200 }
+        ]
+      ],
+      "JoinRevenueByCategory": [
+        [
+          { "category": "hardware", "revenue": 360, "units_sold": 3 },
+          { "category": "software", "revenue": 200, "units_sold": 4 }
+        ]
+      ]
+    }
+  }
+}

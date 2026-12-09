@@ -3,6 +3,7 @@ use crate::error::EngineError;
 use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta};
 use crate::http_client::{HttpSecurityPolicy, RecordedHttpRequest};
 use crate::nodes::execute_builtin_node_with_runtime;
+use crate::nodes_ai::InMemoryVectorStore;
 use crate::nodes_ext::{WaitResumeToken, WebhookResponseSpec};
 use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
 use crate::storage::{redact_credential_secrets, CredentialRecord};
@@ -413,6 +414,7 @@ fn execute_workflow_internal(
         now_override: options.now_override,
     };
     let sql_pool = SqlConnectionPool::new();
+    let vector_store = InMemoryVectorStore::new();
 
     let mut pending_inputs: BTreeMap<String, BTreeMap<usize, Vec<Value>>> = BTreeMap::new();
     let mut ready_queue: VecDeque<String> = VecDeque::new();
@@ -955,6 +957,7 @@ fn execute_workflow_internal(
             options,
             Some(&runtime_meta),
             &sql_pool,
+            &vector_store,
         );
         for attempt in 1..max_node_tries {
             match &exec_res {
@@ -974,6 +977,7 @@ fn execute_workflow_internal(
                         options,
                         Some(&runtime_meta),
                         &sql_pool,
+                        &vector_store,
                     );
                 }
             }

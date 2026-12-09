@@ -440,4 +440,252 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
         !auth_err_str.contains(secret_bad_pw),
         "decrypted PG password leaked in connection error: {auth_err_str}"
     );
+
+    // 4. Batch `INSERT ... ON CONFLICT DO UPDATE` UPSERT with exact RETURNING * parity vs SQLite
+    let build_upsert_wf = |conn_url: &str| {
+        parse_wf(json!({
+            "name": "Live PG16 Batch Upsert Parity",
+            "nodes": [
+                { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                {
+                    "id": "2",
+                    "name": "BatchUpsert",
+                    "type": "n8n-nodes-base.postgres",
+                    "parameters": {
+                        "connectionString": conn_url,
+                        "operation": "upsert",
+                        "returning": true,
+                        "useTransaction": true,
+                        "setupQueries": [
+                            "DROP TABLE IF EXISTS live_inventory",
+                            "CREATE TABLE live_inventory (sku TEXT PRIMARY KEY, title TEXT NOT NULL, stock INTEGER NOT NULL, price_cents INTEGER NOT NULL)",
+                            "INSERT INTO live_inventory (sku, title, stock, price_cents) VALUES ('SKU-A', 'Widget Old', 10, 1500), ('SKU-B', 'Gadget', 5, 2900)"
+                        ],
+                        "table": "live_inventory",
+                        "matchingColumns": ["sku"],
+                        "columns": {
+                            "value": {
+                                "sku": "={{ $json.sku }}",
+                                "title": "={{ $json.title }}",
+                                "stock": "={{ $json.stock }}",
+                                "price_cents": "={{ $json.price_cents }}"
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "3",
+                    "name": "ReadInventory",
+                    "type": "n8n-nodes-base.postgres",
+                    "parameters": {
+                        "connectionString": conn_url,
+                        "operation": "select",
+                        "options": { "executeOnce": true },
+                        "table": "live_inventory",
+                        "orderBy": "sku"
+                    }
+                }
+            ],
+            "connections": {
+                "Start": { "main": [[{ "node": "BatchUpsert", "type": "main", "index": 0 }]] },
+                "BatchUpsert": { "main": [[{ "node": "ReadInventory", "type": "main", "index": 0 }]] }
+            }
+        }))
+    };
+    let upsert_items = vec![
+        json!({ "sku": "SKU-A", "title": "Widget v2", "stock": 42, "price_cents": 1999 }),
+        json!({ "sku": "SKU-C", "title": "Gizmo New", "stock": 18, "price_cents": 4500 }),
+    ];
+    let live_upsert =
+        execute_workflow_with_options(&build_upsert_wf(&url), upsert_items.clone(), &live_opts)
+            .unwrap_or_else(|e| panic!("live PG16 batch upsert failed: {e}"));
+    let sqlite_upsert =
+        execute_workflow_with_options(&build_upsert_wf(&url), upsert_items, &sqlite_opts)
+            .unwrap_or_else(|e| panic!("SQLite parity batch upsert failed: {e}"));
+    assert_eq!(
+        live_upsert.node_outputs.get("BatchUpsert"),
+        sqlite_upsert.node_outputs.get("BatchUpsert"),
+        "live PG16 vs SQLite UPSERT RETURNING * mismatch"
+    );
+    assert_eq!(
+        live_upsert.node_outputs.get("ReadInventory"),
+        sqlite_upsert.node_outputs.get("ReadInventory"),
+        "live PG16 vs SQLite UPSERT final table mismatch"
+    );
+    assert_eq!(
+        live_upsert.node_outputs["ReadInventory"][0],
+        vec![
+            json!({ "sku": "SKU-A", "title": "Widget v2", "stock": 42, "price_cents": 1999 }),
+            json!({ "sku": "SKU-B", "title": "Gadget", "stock": 5, "price_cents": 2900 }),
+            json!({ "sku": "SKU-C", "title": "Gizmo New", "stock": 18, "price_cents": 4500 }),
+        ]
+    );
+
+    // 5. Multi-Table JOIN + GROUP BY ETL with exact differential parity vs SQLite
+    let build_join_etl_wf = |conn_url: &str| {
+        parse_wf(json!({
+            "name": "Live PG16 Multi-Table JOIN ETL",
+            "nodes": [
+                { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                {
+                    "id": "2",
+                    "name": "JoinRevenue",
+                    "type": "n8n-nodes-base.postgres",
+                    "parameters": {
+                        "connectionString": conn_url,
+                        "operation": "executeQuery",
+                        "options": { "executeOnce": true },
+                        "setupQueries": [
+                            "DROP TABLE IF EXISTS live_join_orders",
+                            "DROP TABLE IF EXISTS live_join_customers",
+                            "CREATE TABLE live_join_customers (id TEXT PRIMARY KEY, name TEXT NOT NULL, tier TEXT NOT NULL)",
+                            "CREATE TABLE live_join_orders (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES live_join_customers(id), amount INTEGER NOT NULL, status TEXT NOT NULL)",
+                            "INSERT INTO live_join_customers (id, name, tier) VALUES ('C1', 'Acme', 'enterprise'), ('C2', 'Beta', 'pro'), ('C3', 'Gamma', 'enterprise')",
+                            "INSERT INTO live_join_orders (id, customer_id, amount, status) VALUES ('O1', 'C1', 500, 'paid'), ('O2', 'C1', 300, 'paid'), ('O3', 'C2', 200, 'paid'), ('O4', 'C3', 700, 'paid'), ('O5', 'C2', 999, 'refunded')"
+                        ],
+                        "query": "SELECT c.tier AS tier, COUNT(o.id) AS order_count, SUM(o.amount) AS total_revenue FROM live_join_customers c INNER JOIN live_join_orders o ON o.customer_id = c.id WHERE o.status = :st GROUP BY c.tier ORDER BY total_revenue DESC",
+                        "params": {
+                            "st": "paid"
+                        }
+                    }
+                },
+                {
+                    "id": "3",
+                    "name": "TagReport",
+                    "type": "n8n-nodes-base.set",
+                    "parameters": {
+                        "assignments": {
+                            "assignments": [
+                                { "id": "a1", "name": "avgOrder", "value": "={{ $json.total_revenue / $json.order_count }}", "type": "number" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "connections": {
+                "Start": { "main": [[{ "node": "JoinRevenue", "type": "main", "index": 0 }]] },
+                "JoinRevenue": { "main": [[{ "node": "TagReport", "type": "main", "index": 0 }]] }
+            }
+        }))
+    };
+    let live_join =
+        execute_workflow_with_options(&build_join_etl_wf(&url), vec![json!({})], &live_opts)
+            .unwrap_or_else(|e| panic!("live PG16 multi-table JOIN ETL failed: {e}"));
+    let sqlite_join =
+        execute_workflow_with_options(&build_join_etl_wf(&url), vec![json!({})], &sqlite_opts)
+            .unwrap_or_else(|e| panic!("SQLite parity multi-table JOIN ETL failed: {e}"));
+    assert_eq!(
+        live_join.node_outputs.get("JoinRevenue"),
+        sqlite_join.node_outputs.get("JoinRevenue"),
+        "live PG16 vs SQLite JOIN query mismatch"
+    );
+    assert_eq!(
+        live_join.node_outputs.get("TagReport"),
+        sqlite_join.node_outputs.get("TagReport"),
+        "live PG16 vs SQLite JOIN downstream Set mismatch"
+    );
+    assert_eq!(
+        live_join.node_outputs["TagReport"][0],
+        vec![
+            json!({ "tier": "enterprise", "order_count": 3, "total_revenue": 1500, "avgOrder": 500 }),
+            json!({ "tier": "pro", "order_count": 1, "total_revenue": 200, "avgOrder": 200 }),
+        ]
+    );
+
+    // 6. Error-Trigger Dead-Letter Routing persisting failed event to live PG16 `live_dlq` table
+    let dlq_wf = parse_wf(json!({
+        "id": "pg16-dlq-handler",
+        "name": "PG16 Dead-Letter Handler",
+        "nodes": [
+            { "id": "1", "name": "ErrTrigger", "type": "n8n-nodes-base.errorTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "WriteDlq",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "insert",
+                    "returning": true,
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS live_dlq",
+                        "CREATE TABLE live_dlq (id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, failed_node TEXT NOT NULL, err_summary TEXT NOT NULL)"
+                    ],
+                    "table": "live_dlq",
+                    "columns": {
+                        "value": {
+                            "id": "DLQ-1",
+                            "workflow_name": "={{ $json.workflow.name }}",
+                            "failed_node": "={{ $json.execution.lastNodeExecuted }}",
+                            "err_summary": "={{ $json.execution.error.message }}"
+                        }
+                    }
+                }
+            }
+        ],
+        "connections": {
+            "ErrTrigger": { "main": [[{ "node": "WriteDlq", "type": "main", "index": 0 }]] }
+        }
+    }));
+
+    let failing_primary_wf = parse_wf(json!({
+        "id": "pg16-primary-ingest",
+        "name": "PG16 Primary Ingest",
+        "settings": { "errorWorkflow": "pg16-dlq-handler" },
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "StrictInsert",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "insert",
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS live_strict_payments",
+                        "CREATE TABLE live_strict_payments (id TEXT PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount > 0))"
+                    ],
+                    "table": "live_strict_payments",
+                    "columns": {
+                        "value": {
+                            "id": "={{ $json.id }}",
+                            "amount": "={{ $json.amount }}"
+                        }
+                    }
+                }
+            }
+        ],
+        "connections": {
+            "Start": { "main": [[{ "node": "StrictInsert", "type": "main", "index": 0 }]] }
+        }
+    }));
+
+    let mut dlq_opts = ExecutionOptions {
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    dlq_opts
+        .error_workflows
+        .insert("pg16-dlq-handler".to_string(), dlq_wf);
+
+    let dlq_res = execute_workflow_with_options(
+        &failing_primary_wf,
+        vec![json!({ "id": "PAY-BAD", "amount": -50 })],
+        &dlq_opts,
+    )
+    .unwrap_or_else(|e| {
+        panic!("primary workflow with errorWorkflow should dispatch DLQ cleanly: {e}")
+    });
+    let err_wf_res = dlq_res
+        .error_workflow_result
+        .as_deref()
+        .unwrap_or_else(|| panic!("expected error_workflow_result to be populated"));
+    let dlq_rows = &err_wf_res.node_outputs["WriteDlq"][0];
+    assert_eq!(dlq_rows.len(), 1);
+    assert_eq!(dlq_rows[0]["workflow_name"], json!("PG16 Primary Ingest"));
+    assert_eq!(dlq_rows[0]["failed_node"], json!("StrictInsert"));
+    let dlq_err_text = dlq_rows[0]["err_summary"].as_str().unwrap_or("");
+    assert!(
+        !dlq_err_text.is_empty() && !dlq_err_text.contains(PG_PASS),
+        "DLQ error message must be non-empty and never leak PG password: {dlq_err_text}"
+    );
 }

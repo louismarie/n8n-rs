@@ -1,0 +1,107 @@
+{
+  "description": "Live WebhookServer receiving multipart/form-data binary file upload -> populating item.binary (filename/mimeType/fileSize) -> ExtractFromFile CSV + RespondToWebhook",
+  "workflow": {
+    "id": "wf-multipart-webhook-upload",
+    "name": "Multipart Binary Webhook Upload",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "UploadHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "upload-report"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ParseCsv",
+        "type": "n8n-nodes-base.extractFromFile",
+        "parameters": {
+          "operation": "csv",
+          "binaryPropertyName": "report"
+        }
+      },
+      {
+        "id": "3",
+        "name": "AggregateRows",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "rows"
+        }
+      },
+      {
+        "id": "4",
+        "name": "FormatSummary",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "values": {
+            "uploader": "={{ $node[\"UploadHook\"].json.body.uploader }}",
+            "fileName": "={{ $node[\"UploadHook\"].json.binary.report.fileName }}",
+            "mimeType": "={{ $node[\"UploadHook\"].json.binary.report.mimeType }}",
+            "fileSize": "={{ $node[\"UploadHook\"].json.binary.report.fileSize }}",
+            "badgeFileName": "={{ $node[\"UploadHook\"].json.binary.badge.fileName }}",
+            "badgeSize": "={{ $node[\"UploadHook\"].json.binary.badge.fileSize }}",
+            "rowCount": "={{ $json.rows.length }}",
+            "firstItem": "={{ $json.rows[0].sku }}"
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "firstIncomingItem",
+          "options": {
+            "responseCode": 201
+          }
+        }
+      }
+    ],
+    "connections": {
+      "UploadHook": { "main": [[{ "node": "ParseCsv", "type": "main", "index": 0 }]] },
+      "ParseCsv": { "main": [[{ "node": "AggregateRows", "type": "main", "index": 0 }]] },
+      "AggregateRows": { "main": [[{ "node": "FormatSummary", "type": "main", "index": 0 }]] },
+      "FormatSummary": { "main": [[{ "node": "Reply", "type": "main", "index": 0 }]] }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/upload-report",
+      "multipart_parts": [
+        {
+          "name": "uploader",
+          "value": "alice"
+        },
+        {
+          "name": "report",
+          "file_name": "sales.csv",
+          "mime_type": "text/csv",
+          "value": "sku,qty\nSKU-1,4\nSKU-2,7\n"
+        },
+        {
+          "name": "badge",
+          "file_name": "pixel.png",
+          "mime_type": "image/png",
+          "content_base64": "iVBORw0KGgoAAAAB"
+        }
+      ],
+      "expected_status": 201,
+      "expected_body": {
+        "badgeFileName": "pixel.png",
+        "badgeSize": 12,
+        "fileName": "sales.csv",
+        "fileSize": 24,
+        "firstItem": "SKU-1",
+        "mimeType": "text/csv",
+        "rowCount": 2,
+        "uploader": "alice"
+      }
+    }
+  ]
+}

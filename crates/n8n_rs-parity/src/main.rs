@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    execute_http_request, execute_workflow_with_options, validate_workflow, CredentialCipher,
-    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
-    QueueConfig, ServerConfig, Storage, WebhookServer, Workflow,
+    build_multipart_form_data, execute_http_request, execute_http_request_bytes_with_policy,
+    execute_workflow_with_options, validate_workflow, CredentialCipher, ExecutionOptions,
+    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
+    QueueConfig, ServerConfig, Storage, WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -137,6 +139,19 @@ struct FixtureOptions {
 }
 
 #[derive(Debug, Deserialize)]
+struct FixtureMultipartPart {
+    name: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LiveWebhookRequestSpec {
     method: String,
     #[serde(default)]
@@ -149,6 +164,14 @@ struct LiveWebhookRequestSpec {
     query: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<Value>,
+    #[serde(default)]
+    raw_body: Option<String>,
+    #[serde(default)]
+    raw_body_repeat_bytes: Option<usize>,
+    #[serde(default)]
+    multipart_boundary: Option<String>,
+    #[serde(default)]
+    multipart_parts: Vec<FixtureMultipartPart>,
     expected_status: u16,
     #[serde(default)]
     expected_headers: BTreeMap<String, String>,
@@ -156,6 +179,8 @@ struct LiveWebhookRequestSpec {
     expected_body: Option<Value>,
     #[serde(default)]
     expected_body_contains: Vec<String>,
+    #[serde(default)]
+    expected_body_not_contains: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +230,8 @@ struct ExpectedHttpCheck {
     query: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<Value>,
+    #[serde(default)]
+    wire_body_contains: Vec<String>,
     #[serde(default)]
     status: Option<u16>,
 }
@@ -626,12 +653,22 @@ fn verify_assertions(
                     }
                 }
                 if let Some(ref exp_body) = exp_req.body {
-                    let wire_json: Value = serde_json::from_str(&srv.raw_body).map_err(|e| {
-                        format!("mock HTTP server wire req {i} body not valid JSON: {e}")
-                    })?;
-                    if &wire_json != exp_body {
+                    if exp_req.wire_body_contains.is_empty() {
+                        let wire_json: Value =
+                            serde_json::from_str(&srv.raw_body).map_err(|e| {
+                                format!("mock HTTP server wire req {i} body not valid JSON: {e}")
+                            })?;
+                        if &wire_json != exp_body {
+                            return Err(format!(
+                                "mock HTTP server wire req {i} JSON body mismatch: expected {exp_body}, got {wire_json}"
+                            ));
+                        }
+                    }
+                }
+                for needle in &exp_req.wire_body_contains {
+                    if !srv.raw_body.contains(needle) {
                         return Err(format!(
-                            "mock HTTP server wire req {i} JSON body mismatch: expected {exp_body}, got {wire_json}"
+                            "mock HTTP server wire req {i} body did not contain '{needle}'"
                         ));
                     }
                 }
@@ -755,6 +792,9 @@ fn eval_live_server_fixture(
         if let Some(wf_val) = fixture.get_mut("workflow") {
             replace_placeholder(wf_val, "{{MOCK_SERVER_URL}}", &server.base_url);
         }
+        if let Some(sub_val) = fixture.get_mut("sub_workflows") {
+            replace_placeholder(sub_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        }
         if let Some(wfs_val) = fixture.get_mut("workflows") {
             replace_placeholder(wfs_val, "{{MOCK_SERVER_URL}}", &server.base_url);
         }
@@ -774,33 +814,97 @@ fn eval_live_server_fixture(
     let requests: Vec<LiveWebhookRequestSpec> =
         serde_json::from_value(fixture["live_webhook_requests"].clone())?;
 
+    let max_upload_bytes = fixture
+        .get("server_max_upload_bytes")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(n8n_rs_core::DEFAULT_MAX_UPLOAD_BYTES);
+
+    let enc_creds_opt: Option<FixtureEncryptedCredentials> = fixture
+        .get("encrypted_credentials")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+    let encryption_key = enc_creds_opt.as_ref().map(|c| c.encryption_key.clone());
+
     let server = WebhookServer::start(ServerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         workflows_dir: None,
         inline_workflows: workflows,
         db_path: None,
-        encryption_key: None,
+        encryption_key,
         enable_cron_runner: false,
+        max_upload_bytes,
         ..ServerConfig::default()
     })?;
+    if let Some(ref creds) = enc_creds_opt {
+        for item in &creds.items {
+            server.save_credential(&item.id, &item.name, &item.cred_type, &item.data)?;
+        }
+    }
     let base = server.base_url();
 
     let mut prev_resume_url: Option<String> = None;
 
     for (idx, req_spec) in requests.iter().enumerate() {
         let mut headers = req_spec.headers.clone();
-        let body_str = req_spec
-            .body
-            .as_ref()
-            .map(|b| serde_json::to_string(b).unwrap_or_default());
-        if body_str.is_some()
-            && !headers
+        let (body_str, raw_bytes_opt) = if !req_spec.multipart_parts.is_empty() {
+            let mut parts = Vec::with_capacity(req_spec.multipart_parts.len());
+            for p in &req_spec.multipart_parts {
+                if let Some(ref fname) = p.file_name {
+                    let bytes = if let Some(ref b64) = p.content_base64 {
+                        base64::engine::general_purpose::STANDARD.decode(b64.trim())?
+                    } else {
+                        p.value.clone().unwrap_or_default().into_bytes()
+                    };
+                    parts.push(MultipartOutPart::File {
+                        name: p.name.clone(),
+                        file_name: fname.clone(),
+                        mime_type: p
+                            .mime_type
+                            .clone()
+                            .unwrap_or_else(|| "application/octet-stream".to_string()),
+                        bytes,
+                    });
+                } else {
+                    parts.push(MultipartOutPart::Field {
+                        name: p.name.clone(),
+                        value: p.value.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            let boundary = req_spec
+                .multipart_boundary
+                .as_deref()
+                .unwrap_or(DEFAULT_MULTIPART_BOUNDARY);
+            let (ct, bytes) = build_multipart_form_data(&parts, boundary);
+            headers.insert("Content-Type".into(), ct);
+            (None, Some(bytes))
+        } else if let Some(repeat_n) = req_spec.raw_body_repeat_bytes {
+            let bytes = vec![b'A'; repeat_n];
+            if !headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("content-type"))
-        {
-            headers.insert("Content-Type".into(), "application/json".into());
-        }
+            {
+                headers.insert("Content-Type".into(), "application/octet-stream".into());
+            }
+            (None, Some(bytes))
+        } else if let Some(ref raw_s) = req_spec.raw_body {
+            (Some(raw_s.clone()), None)
+        } else {
+            let s = req_spec
+                .body
+                .as_ref()
+                .map(|b| serde_json::to_string(b).unwrap_or_default());
+            if s.is_some()
+                && !headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+            {
+                headers.insert("Content-Type".into(), "application/json".into());
+            }
+            (s, None)
+        };
         let target_path = if req_spec.use_prev_resume_url {
             match prev_resume_url.as_deref() {
                 Some(p) => p.to_string(),
@@ -825,7 +929,11 @@ fn eval_live_server_fixture(
             body_json: req_spec.body.clone(),
             timeout_ms: 5_000,
         };
-        let resp = execute_http_request(&spec)?;
+        let raw_ref = raw_bytes_opt
+            .as_deref()
+            .or_else(|| spec.body.as_deref().map(str::as_bytes));
+        let resp =
+            execute_http_request_bytes_with_policy(&spec, raw_ref, &HttpSecurityPolicy::default())?;
         if resp.status != req_spec.expected_status {
             server.shutdown();
             return Ok((
@@ -876,6 +984,16 @@ fn eval_live_server_fixture(
                 ));
             }
         }
+        for forbidden in &req_spec.expected_body_not_contains {
+            if resp.body_text.contains(forbidden) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!("live webhook req {idx} body leaked forbidden substring '{forbidden}'"),
+                ));
+            }
+        }
         if let Some(ru) = resp.body_json.get("resumeUrl").and_then(Value::as_str) {
             prev_resume_url = Some(ru.to_string());
         }
@@ -910,7 +1028,10 @@ fn eval_live_server_fixture(
         .unwrap_or_else(|| {
             requests
                 .iter()
-                .filter(|r| r.expected_status != 401 && r.expected_status != 404)
+                .filter(|r| {
+                    !matches!(r.expected_status, 400 | 401 | 404 | 413)
+                        && !matches!(r.path.as_str(), "/healthz" | "/readyz" | "/metrics")
+                })
                 .count()
         });
 
@@ -1220,6 +1341,9 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         let server = spawn_mock_http_server(routes, expected_reqs)?;
         if let Some(wf_val) = fixture.get_mut("workflow") {
             replace_placeholder(wf_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        }
+        if let Some(sub_val) = fixture.get_mut("sub_workflows") {
+            replace_placeholder(sub_val, "{{MOCK_SERVER_URL}}", &server.base_url);
         }
         Some((server.captured, server.handle))
     } else {
@@ -1713,7 +1837,111 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
     {
         return Err("live PG16 oracle output differed from embedded SQLite parity model".into());
     }
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx parity verified, container cleaned up)");
+
+    // Expanded Pass 5 Live PG16 Oracle: Batch UPSERT + Multi-Table JOIN ETL + ErrorTrigger DLQ
+    let upsert_join_wf: Workflow = serde_json::from_value(json!({
+        "name": "PG16 Live Upsert & Multi-Table JOIN ETL Oracle",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "UpsertSku", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "upsert",
+                "returning": true,
+                "useTransaction": true,
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS parity_orders",
+                    "DROP TABLE IF EXISTS parity_skus",
+                    "CREATE TABLE parity_skus (sku TEXT PRIMARY KEY, tier TEXT NOT NULL, price INTEGER NOT NULL)",
+                    "INSERT INTO parity_skus (sku, tier, price) VALUES ('S1', 'pro', 100)",
+                    "CREATE TABLE parity_orders (id TEXT PRIMARY KEY, sku TEXT NOT NULL REFERENCES parity_skus(sku), qty INTEGER NOT NULL)",
+                    "INSERT INTO parity_orders (id, sku, qty) VALUES ('O1', 'S1', 2)"
+                ],
+                "table": "parity_skus",
+                "matchingColumns": ["sku"],
+                "columns": {"value": {"sku": "={{ $json.sku }}", "tier": "={{ $json.tier }}", "price": "={{ $json.price }}"}}
+            }},
+            {"id": "3", "name": "JoinAgg", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "options": {"executeOnce": true},
+                "query": "SELECT s.tier AS tier, SUM(o.qty * s.price) AS revenue FROM parity_skus s INNER JOIN parity_orders o ON o.sku = s.sku GROUP BY s.tier ORDER BY tier ASC"
+            }}
+        ],
+        "connections": {
+            "Start": {"main": [[{"node": "UpsertSku", "type": "main", "index": 0}]]},
+            "UpsertSku": {"main": [[{"node": "JoinAgg", "type": "main", "index": 0}]]}
+        }
+    }))?;
+    let upsert_items = vec![
+        json!({"sku": "S1", "tier": "enterprise", "price": 250}),
+        json!({"sku": "S2", "tier": "starter", "price": 50}),
+    ];
+    let pg_uj = execute_workflow_with_options(&upsert_join_wf, upsert_items.clone(), &live_opts)?;
+    let sq_uj =
+        execute_workflow_with_options(&upsert_join_wf, upsert_items, &ExecutionOptions::default())?;
+    if pg_uj.node_outputs.get("UpsertSku") != sq_uj.node_outputs.get("UpsertSku")
+        || pg_uj.node_outputs.get("JoinAgg") != sq_uj.node_outputs.get("JoinAgg")
+    {
+        return Err("live PG16 UPSERT/JOIN oracle output differed from SQLite parity model".into());
+    }
+
+    // ErrorTrigger dead-letter routing on PG16 constraint violation
+    let dlq_wf: Workflow = serde_json::from_value(json!({
+        "id": "parity-pg16-dlq",
+        "name": "Parity PG16 DLQ",
+        "nodes": [
+            {"id": "1", "name": "ErrTrig", "type": "n8n-nodes-base.errorTrigger", "parameters": {}},
+            {"id": "2", "name": "RecordDlq", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "insert",
+                "returning": true,
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS parity_dlq",
+                    "CREATE TABLE parity_dlq (id TEXT PRIMARY KEY, failed_node TEXT NOT NULL)"
+                ],
+                "table": "parity_dlq",
+                "columns": {"value": {"id": "D1", "failed_node": "={{ $json.execution.lastNodeExecuted }}"}}
+            }}
+        ],
+        "connections": {"ErrTrig": {"main": [[{"node": "RecordDlq", "type": "main", "index": 0}]]}}
+    }))?;
+    let fail_wf: Workflow = serde_json::from_value(json!({
+        "id": "parity-pg16-fail",
+        "name": "Parity PG16 Fail",
+        "settings": {"errorWorkflow": "parity-pg16-dlq"},
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "BadIns", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "insert",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS parity_strict",
+                    "CREATE TABLE parity_strict (id TEXT PRIMARY KEY, amt INTEGER NOT NULL CHECK (amt > 0))"
+                ],
+                "table": "parity_strict",
+                "columns": {"value": {"id": "X1", "amt": -5}}
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "BadIns", "type": "main", "index": 0}]]}}
+    }))?;
+    let mut dlq_opts = live_opts;
+    dlq_opts
+        .error_workflows
+        .insert("parity-pg16-dlq".to_string(), dlq_wf);
+    let dlq_exec = execute_workflow_with_options(&fail_wf, vec![json!({})], &dlq_opts)?;
+    let dlq_node = dlq_exec
+        .error_workflow_result
+        .as_deref()
+        .and_then(|r| r.node_outputs.get("RecordDlq"))
+        .and_then(|b| b.first())
+        .and_then(|v| v.first())
+        .and_then(|o| o.get("failed_node"))
+        .and_then(Value::as_str);
+    if dlq_node != Some("BadIns") {
+        return Err(format!("live PG16 errorTrigger DLQ failed: got {dlq_node:?}").into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ verified, container cleaned up)");
     Ok(())
 }
 
