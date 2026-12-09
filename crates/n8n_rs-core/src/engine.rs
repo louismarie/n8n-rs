@@ -1,13 +1,15 @@
 use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
 use crate::error::EngineError;
-use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext};
+use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta};
 use crate::http_client::RecordedHttpRequest;
-use crate::nodes::execute_builtin_node_with_options;
+use crate::nodes::execute_builtin_node_with_runtime;
 use crate::nodes_ext::WebhookResponseSpec;
+use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
 use crate::storage::CredentialRecord;
 use crate::workflow::{parse_workflow, unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
@@ -24,7 +26,14 @@ pub struct ExecutionOptions {
     pub max_subworkflow_depth: usize,
     pub current_subworkflow_depth: usize,
     pub sub_workflows: BTreeMap<String, Workflow>,
+    pub error_workflows: BTreeMap<String, Workflow>,
     pub credentials: BTreeMap<String, CredentialRecord>,
+    pub env: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, Value>,
+    pub execution_id: Option<String>,
+    pub execution_mode: String,
+    pub now_override: Option<DateTime<Utc>>,
+    pub sql_db_path: Option<String>,
 }
 
 impl Default for ExecutionOptions {
@@ -38,7 +47,14 @@ impl Default for ExecutionOptions {
             max_subworkflow_depth: 10,
             current_subworkflow_depth: 0,
             sub_workflows: BTreeMap::new(),
+            error_workflows: BTreeMap::new(),
             credentials: BTreeMap::new(),
+            env: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            execution_id: None,
+            execution_mode: "manual".to_string(),
+            now_override: None,
+            sql_db_path: None,
         }
     }
 }
@@ -195,8 +211,12 @@ pub struct ExecutionResult {
     pub trace: Vec<NodeExecutionTrace>,
     pub errors: Vec<ExecutionErrorRecord>,
     pub http_requests: Vec<RecordedHttpRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_emails: Vec<RecordedEmail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_response: Option<WebhookResponseSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_workflow_result: Option<Box<ExecutionResult>>,
     pub total_duration_us: u64,
 }
 
@@ -240,7 +260,23 @@ pub fn execute_workflow_with_options(
     let mut trace: Vec<NodeExecutionTrace> = Vec::new();
     let mut errors: Vec<ExecutionErrorRecord> = Vec::new();
     let mut http_requests: Vec<RecordedHttpRequest> = Vec::new();
+    let mut sent_emails: Vec<RecordedEmail> = Vec::new();
     let mut webhook_response: Option<WebhookResponseSpec> = None;
+
+    let runtime_meta = ExprRuntimeMeta {
+        execution_id: options
+            .execution_id
+            .clone()
+            .unwrap_or_else(|| "exec-local".to_string()),
+        execution_mode: options.execution_mode.clone(),
+        workflow_id: wf.id.clone().unwrap_or_default(),
+        workflow_name: wf.name.clone(),
+        workflow_active: wf.active,
+        env: options.env.clone(),
+        vars: options.vars.clone(),
+        now_override: options.now_override,
+    };
+    let sql_pool = SqlConnectionPool::new();
 
     let mut pending_inputs: BTreeMap<String, BTreeMap<usize, Vec<Value>>> = BTreeMap::new();
     let mut ready_queue: VecDeque<String> = VecDeque::new();
@@ -396,6 +432,7 @@ pub fn execute_workflow_with_options(
                 primary,
                 has_loop,
                 &node_outputs,
+                Some(&runtime_meta),
                 batch_states.entry(node.name.clone()).or_default(),
                 options.max_items,
             )?;
@@ -434,12 +471,14 @@ pub fn execute_workflow_with_options(
         // 4. Execute sub-workflow node (`n8n-nodes-base.executeWorkflow`) with cycle depth guard
         if node.node_type == "n8n-nodes-base.executeWorkflow" {
             let primary = inputs.get(&0).cloned().unwrap_or_default();
-            let sub_res = exec_subworkflow_node(node, &primary, &node_outputs, options);
+            let sub_res =
+                exec_subworkflow_node(node, &primary, &node_outputs, Some(&runtime_meta), options);
             let duration_us = node_t0.elapsed().as_micros() as u64;
             match sub_res {
-                Ok((produced_items, sub_http, sub_errs)) => {
+                Ok((produced_items, sub_http, sub_emails, sub_errs)) => {
                     budget.check_item_limit(produced_items.len(), &node.name)?;
                     http_requests.extend(sub_http);
+                    sent_emails.extend(sub_emails);
                     errors.extend(sub_errs);
                     let produced = vec![produced_items];
                     let output_counts = produced.iter().map(Vec::len).collect();
@@ -548,8 +587,44 @@ pub fn execute_workflow_with_options(
             }
         }
 
-        // 5. Execute built-in node
-        let exec_res = execute_builtin_node_with_options(node, &inputs, &node_outputs, options);
+        // 5. Execute built-in node (with node-level retry/backoff for non-HTTP nodes)
+        let max_node_tries = if node.retry_on_fail && node.node_type != "n8n-nodes-base.httpRequest"
+        {
+            node.max_tries.unwrap_or(3).clamp(1, 10)
+        } else {
+            1
+        };
+        let node_base_wait = node.wait_between_tries.unwrap_or(1000).min(10_000);
+        let mut exec_res = execute_builtin_node_with_runtime(
+            node,
+            &inputs,
+            &node_outputs,
+            options,
+            Some(&runtime_meta),
+            &sql_pool,
+        );
+        for attempt in 1..max_node_tries {
+            match &exec_res {
+                Ok(_) => break,
+                Err(e) if is_guard_error(e) => break,
+                Err(_) => {
+                    let delay_ms = node_base_wait
+                        .saturating_mul(1u64 << (attempt - 1).min(10))
+                        .min(30_000);
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    exec_res = execute_builtin_node_with_runtime(
+                        node,
+                        &inputs,
+                        &node_outputs,
+                        options,
+                        Some(&runtime_meta),
+                        &sql_pool,
+                    );
+                }
+            }
+        }
         let duration_us = node_t0.elapsed().as_micros() as u64;
 
         match exec_res {
@@ -570,6 +645,7 @@ pub fn execute_workflow_with_options(
                     });
                 }
                 http_requests.extend(outcome.http_requests);
+                sent_emails.extend(outcome.sent_emails);
                 if outcome.webhook_response.is_some() {
                     webhook_response = outcome.webhook_response;
                 }
@@ -606,6 +682,42 @@ pub fn execute_workflow_with_options(
                 let msg = err.to_string();
                 match node.effective_on_error() {
                     OnErrorMode::StopWorkflow => {
+                        if let Some(err_wf_res) = maybe_dispatch_error_workflow(
+                            wf,
+                            &node.name,
+                            &msg,
+                            &runtime_meta,
+                            options,
+                        )? {
+                            errors.push(ExecutionErrorRecord {
+                                node_name: node.name.clone(),
+                                item_index: None,
+                                message: msg.clone(),
+                                continued: false,
+                            });
+                            trace.push(NodeExecutionTrace {
+                                node_name: node.name.clone(),
+                                node_type: node.node_type.clone(),
+                                run_index,
+                                duration_us,
+                                input_count,
+                                output_counts: vec![0],
+                                disabled: false,
+                                pinned: false,
+                                error: Some(msg),
+                            });
+                            sent_emails.extend(err_wf_res.sent_emails.clone());
+                            return Ok(ExecutionResult {
+                                node_outputs,
+                                trace,
+                                errors,
+                                http_requests,
+                                sent_emails,
+                                webhook_response,
+                                error_workflow_result: Some(Box::new(err_wf_res)),
+                                total_duration_us: total_t0.elapsed().as_micros() as u64,
+                            });
+                        }
                         return Err(err);
                     }
                     OnErrorMode::ContinueRegularOutput => {
@@ -686,14 +798,74 @@ pub fn execute_workflow_with_options(
         trace,
         errors,
         http_requests,
+        sent_emails,
         webhook_response,
+        error_workflow_result: None,
         total_duration_us: total_t0.elapsed().as_micros() as u64,
     })
+}
+
+fn maybe_dispatch_error_workflow(
+    wf: &Workflow,
+    failing_node: &str,
+    error_message: &str,
+    meta: &ExprRuntimeMeta,
+    options: &ExecutionOptions,
+) -> Result<Option<ExecutionResult>, EngineError> {
+    let Some(ref err_wf_id) = wf.settings.error_workflow else {
+        return Ok(None);
+    };
+    if err_wf_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(err_wf) = options
+        .error_workflows
+        .get(err_wf_id)
+        .or_else(|| options.sub_workflows.get(err_wf_id))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    if options.current_subworkflow_depth >= options.max_subworkflow_depth {
+        return Err(EngineError::SubworkflowDepthExceeded {
+            node: failing_node.to_string(),
+            max_depth: options.max_subworkflow_depth,
+        });
+    }
+
+    let payload = json!({
+        "execution": {
+            "id": meta.execution_id,
+            "url": "",
+            "error": {
+                "message": error_message,
+                "node": failing_node,
+            },
+            "lastNodeExecuted": failing_node,
+            "mode": meta.execution_mode,
+        },
+        "workflow": {
+            "id": meta.workflow_id,
+            "name": meta.workflow_name,
+        }
+    });
+
+    let mut child_opts = options.clone();
+    child_opts.current_subworkflow_depth = options.current_subworkflow_depth.saturating_add(1);
+    let mut safe_err_wf = err_wf;
+    // Prevent self-looping error workflows unless explicitly chained to another workflow
+    if safe_err_wf.settings.error_workflow.as_deref() == Some(err_wf_id.as_str()) {
+        safe_err_wf.settings.error_workflow = None;
+    }
+    let res = execute_workflow_with_options(&safe_err_wf, vec![payload], &child_opts)?;
+    Ok(Some(res))
 }
 
 type SubworkflowOutcome = (
     Vec<Value>,
     Vec<RecordedHttpRequest>,
+    Vec<RecordedEmail>,
     Vec<ExecutionErrorRecord>,
 );
 
@@ -701,6 +873,7 @@ fn exec_subworkflow_node(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
     options: &ExecutionOptions,
 ) -> Result<SubworkflowOutcome, EngineError> {
     if options.current_subworkflow_depth >= options.max_subworkflow_depth {
@@ -712,12 +885,13 @@ fn exec_subworkflow_node(
 
     let params = &node.parameters;
     let empty = Value::Null;
-    let ctx = ExprContext {
-        item: items.first().unwrap_or(&empty),
+    let ctx = ExprContext::new(
+        items.first().unwrap_or(&empty),
         items,
-        item_index: 0,
+        0,
         node_outputs,
-    };
+        meta,
+    );
 
     let sub_wf: Workflow = if let Some(inline) = params.get("workflowJson") {
         match inline {
@@ -752,6 +926,7 @@ fn exec_subworkflow_node(
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("once");
     let mut all_out = Vec::new();
     let mut all_http = Vec::new();
+    let mut all_emails = Vec::new();
     let mut all_errs = Vec::new();
 
     if mode == "each" {
@@ -759,17 +934,19 @@ fn exec_subworkflow_node(
             let child_res =
                 execute_workflow_with_options(&sub_wf, vec![item.clone()], &child_opts)?;
             all_http.extend(child_res.http_requests.clone());
+            all_emails.extend(child_res.sent_emails.clone());
             all_errs.extend(child_res.errors.clone());
             all_out.extend(extract_terminal_output(&child_res));
         }
     } else {
         let child_res = execute_workflow_with_options(&sub_wf, items.to_vec(), &child_opts)?;
         all_http.extend(child_res.http_requests.clone());
+        all_emails.extend(child_res.sent_emails.clone());
         all_errs.extend(child_res.errors.clone());
         all_out.extend(extract_terminal_output(&child_res));
     }
 
-    Ok((all_out, all_http, all_errs))
+    Ok((all_out, all_http, all_emails, all_errs))
 }
 
 fn extract_terminal_output(res: &ExecutionResult) -> Vec<Value> {
@@ -790,17 +967,19 @@ fn exec_split_in_batches_step(
     primary_items: Vec<Value>,
     has_loop: bool,
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
     state: &mut BatchLoopState,
     max_items: usize,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
     if !state.active {
         let empty = Value::Null;
-        let ctx = ExprContext {
-            item: primary_items.first().unwrap_or(&empty),
-            items: &primary_items,
-            item_index: 0,
+        let ctx = ExprContext::new(
+            primary_items.first().unwrap_or(&empty),
+            &primary_items,
+            0,
             node_outputs,
-        };
+            meta,
+        );
         let batch_size = match node.parameters.get("batchSize") {
             Some(v) => {
                 let ev = evaluate_value(v, &ctx)?;

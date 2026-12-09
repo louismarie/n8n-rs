@@ -1,0 +1,73 @@
+{
+  "workflow": {
+    "name": "Binary Data + Gzip Compression Round-Trip",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ToCsvBinary",
+        "type": "n8n-nodes-base.convertToFile",
+        "parameters": {
+          "operation": "csv",
+          "binaryPropertyName": "report",
+          "options": { "fileName": "sales.csv" }
+        }
+      },
+      {
+        "id": "3",
+        "name": "GzipCompress",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "compress",
+          "outputFormat": "gzip",
+          "binaryPropertyName": "report",
+          "outputPropertyName": "archive",
+          "fileName": "sales.csv.gz"
+        }
+      },
+      {
+        "id": "4",
+        "name": "GzipDecompress",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "decompress",
+          "outputFormat": "gzip",
+          "binaryPropertyName": "archive",
+          "outputPropertyName": "restored"
+        }
+      },
+      {
+        "id": "5",
+        "name": "ExtractCsv",
+        "type": "n8n-nodes-base.extractFromFile",
+        "parameters": {
+          "operation": "csv",
+          "binaryPropertyName": "restored"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "ToCsvBinary", "type": "main", "index": 0 }]] },
+      "ToCsvBinary": { "main": [[{ "node": "GzipCompress", "type": "main", "index": 0 }]] },
+      "GzipCompress": { "main": [[{ "node": "GzipDecompress", "type": "main", "index": 0 }]] },
+      "GzipDecompress": { "main": [[{ "node": "ExtractCsv", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "sku": "A-100", "qty": 4, "region": "EU" },
+    { "sku": "B-200", "qty": 9, "region": "US" }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ExtractCsv": [[
+        { "qty": "4", "region": "EU", "sku": "A-100" },
+        { "qty": "9", "region": "US", "sku": "B-200" }
+      ]]
+    }
+  }
+}

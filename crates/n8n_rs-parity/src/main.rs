@@ -55,14 +55,30 @@ fn default_category() -> String {
     "core".to_string()
 }
 
-#[derive(Debug, Deserialize)]
-struct MockHttpRoute {
-    method: String,
-    path_prefix: String,
+#[derive(Debug, Deserialize, Clone)]
+struct MockHttpStep {
     status: u16,
     #[serde(default = "default_status_text")]
     status_text: String,
     body: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct MockHttpRoute {
+    method: String,
+    path_prefix: String,
+    #[serde(default = "default_status_code")]
+    status: u16,
+    #[serde(default = "default_status_text")]
+    status_text: String,
+    #[serde(default)]
+    body: Value,
+    #[serde(default)]
+    sequence: Vec<MockHttpStep>,
+}
+
+fn default_status_code() -> u16 {
+    200
 }
 
 fn default_status_text() -> String {
@@ -89,6 +105,16 @@ struct FixtureOptions {
     max_code_instructions: Option<usize>,
     #[serde(default)]
     max_subworkflow_depth: Option<usize>,
+    #[serde(default)]
+    now_override: Option<String>,
+    #[serde(default)]
+    execution_id: Option<String>,
+    #[serde(default)]
+    execution_mode: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    vars: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +132,30 @@ struct LiveWebhookRequestSpec {
     expected_headers: BTreeMap<String, String>,
     #[serde(default)]
     expected_body: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CronTickSpec {
+    timestamp: String,
+    #[serde(default)]
+    dry_run: bool,
+    expected_triggered: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedEmailCheck {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Vec<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    text_contains: Option<String>,
+    #[serde(default)]
+    html_contains: Option<String>,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +205,12 @@ struct ExpectedAssertions {
     error_substrings: Vec<String>,
     #[serde(default)]
     http_requests: Vec<ExpectedHttpCheck>,
+    #[serde(default)]
+    sent_emails: Vec<ExpectedEmailCheck>,
+    #[serde(default)]
+    error_workflow_outputs: BTreeMap<String, Vec<Vec<Value>>>,
+    #[serde(default)]
+    error_workflow_emails: Vec<ExpectedEmailCheck>,
     #[serde(default)]
     trace: ExpectedTraceChecks,
     #[serde(default)]
@@ -207,6 +263,7 @@ fn spawn_mock_http_server(
     let captured_bg = Arc::clone(&captured);
 
     let handle = thread::spawn(move || {
+        let mut route_hits: Vec<usize> = vec![0; routes.len()];
         for _ in 0..expected_count {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -259,16 +316,30 @@ fn spawn_mock_http_server(
                 });
             }
 
-            let matched = routes.iter().find(|r| {
+            let matched_idx = routes.iter().position(|r| {
                 r.method.eq_ignore_ascii_case(req_method) && req_target.starts_with(&r.path_prefix)
             });
 
-            let (status, status_text, body_str) = match matched {
-                Some(r) => (
-                    r.status,
-                    r.status_text.as_str(),
-                    serde_json::to_string(&r.body).unwrap_or_else(|_| "{}".to_string()),
-                ),
+            let (status, status_text, body_str) = match matched_idx {
+                Some(ridx) => {
+                    let r = &routes[ridx];
+                    let hit = route_hits[ridx];
+                    route_hits[ridx] = hit.saturating_add(1);
+                    if !r.sequence.is_empty() {
+                        let step = &r.sequence[hit.min(r.sequence.len() - 1)];
+                        (
+                            step.status,
+                            step.status_text.as_str(),
+                            serde_json::to_string(&step.body).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    } else {
+                        (
+                            r.status,
+                            r.status_text.as_str(),
+                            serde_json::to_string(&r.body).unwrap_or_else(|_| "{}".to_string()),
+                        )
+                    }
+                }
                 None => (
                     404,
                     "Not Found",
@@ -529,13 +600,138 @@ fn verify_assertions(
         }
     }
 
+    // 6. Recorded SMTP email checks
+    verify_email_checks(&res.sent_emails, &expected.sent_emails, "primary")?;
+
+    // 7. ErrorTrigger workflow assertions
+    if !expected.error_workflow_outputs.is_empty() || !expected.error_workflow_emails.is_empty() {
+        let err_res = res
+            .error_workflow_result
+            .as_deref()
+            .ok_or_else(|| "expected error_workflow_result to be populated".to_string())?;
+        for (node_name, exp_branches) in &expected.error_workflow_outputs {
+            let actual_branches = err_res
+                .node_outputs
+                .get(node_name)
+                .ok_or_else(|| format!("missing error workflow output for node '{node_name}'"))?;
+            if actual_branches != exp_branches {
+                return Err(format!(
+                    "error workflow node '{node_name}' output mismatch:\n  expected: {}\n  actual:   {}",
+                    serde_json::to_string(exp_branches).unwrap_or_default(),
+                    serde_json::to_string(actual_branches).unwrap_or_default()
+                ));
+            }
+        }
+        verify_email_checks(
+            &err_res.sent_emails,
+            &expected.error_workflow_emails,
+            "error_workflow",
+        )?;
+    }
+
+    Ok(())
+}
+
+fn verify_email_checks(
+    actual: &[n8n_rs_core::RecordedEmail],
+    expected: &[ExpectedEmailCheck],
+    label: &str,
+) -> Result<(), String> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{label}: expected {} recorded email(s), got {}",
+            expected.len(),
+            actual.len()
+        ));
+    }
+    for (i, exp) in expected.iter().enumerate() {
+        let act = actual
+            .get(i)
+            .ok_or_else(|| format!("{label}: missing recorded email {i}"))?;
+        if let Some(ref f) = exp.from {
+            if &act.from != f {
+                return Err(format!(
+                    "{label} email {i} 'from' mismatch: expected '{f}', got '{}'",
+                    act.from
+                ));
+            }
+        }
+        if !exp.to.is_empty() && act.to != exp.to {
+            return Err(format!(
+                "{label} email {i} 'to' mismatch: expected {:?}, got {:?}",
+                exp.to, act.to
+            ));
+        }
+        if let Some(ref s) = exp.subject {
+            if &act.subject != s {
+                return Err(format!(
+                    "{label} email {i} 'subject' mismatch: expected '{s}', got '{}'",
+                    act.subject
+                ));
+            }
+        }
+        if let Some(ref needle) = exp.text_contains {
+            let ok = act.text.as_deref().is_some_and(|t| t.contains(needle));
+            if !ok {
+                return Err(format!(
+                    "{label} email {i} text did not contain '{needle}': {:?}",
+                    act.text
+                ));
+            }
+        }
+        if let Some(ref needle) = exp.html_contains {
+            let ok = act.html.as_deref().is_some_and(|h| h.contains(needle));
+            if !ok {
+                return Err(format!(
+                    "{label} email {i} html did not contain '{needle}': {:?}",
+                    act.html
+                ));
+            }
+        }
+        if !exp.attachments.is_empty() && act.attachments != exp.attachments {
+            return Err(format!(
+                "{label} email {i} attachments mismatch: expected {:?}, got {:?}",
+                exp.attachments, act.attachments
+            ));
+        }
+    }
     Ok(())
 }
 
 fn eval_live_server_fixture(
-    fixture: Value,
+    mut fixture: Value,
 ) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
-    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    // Optional companion mock HTTP server for workflows that call external HTTP APIs
+    let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_reqs = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let server = spawn_mock_http_server(routes, expected_reqs)?;
+        if let Some(wf_val) = fixture.get_mut("workflow") {
+            replace_placeholder(wf_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        }
+        if let Some(wfs_val) = fixture.get_mut("workflows") {
+            replace_placeholder(wfs_val, "{{MOCK_SERVER_URL}}", &server.base_url);
+        }
+        Some(server.handle)
+    } else {
+        None
+    };
+
+    let mut workflows: Vec<Workflow> = Vec::new();
+    if let Some(wf_val) = fixture.get("workflow") {
+        workflows.push(serde_json::from_value(wf_val.clone())?);
+    }
+    if let Some(wfs_val) = fixture.get("workflows") {
+        let extra: Vec<Workflow> = serde_json::from_value(wfs_val.clone())?;
+        workflows.extend(extra);
+    }
     let requests: Vec<LiveWebhookRequestSpec> =
         serde_json::from_value(fixture["live_webhook_requests"].clone())?;
 
@@ -543,9 +739,11 @@ fn eval_live_server_fixture(
         host: "127.0.0.1".to_string(),
         port: 0,
         workflows_dir: None,
-        inline_workflows: vec![wf],
+        inline_workflows: workflows,
         db_path: None,
         encryption_key: None,
+        enable_cron_runner: false,
+        ..ServerConfig::default()
     })?;
     let base = server.base_url();
 
@@ -578,8 +776,8 @@ fn eval_live_server_fixture(
                 false,
                 idx,
                 format!(
-                    "live webhook req {idx} status mismatch: expected {}, got {}",
-                    req_spec.expected_status, resp.status
+                    "live webhook req {idx} status mismatch: expected {}, got {} (body={})",
+                    req_spec.expected_status, resp.status, resp.body_text
                 ),
             ));
         }
@@ -611,6 +809,10 @@ fn eval_live_server_fixture(
         }
     }
 
+    if let Some(handle) = mock_server {
+        let _ = handle.join();
+    }
+
     // Verify SQLite execution history via /api/v1/executions
     let execs_resp = execute_http_request(&HttpRequestSpec {
         method: "GET".into(),
@@ -629,13 +831,23 @@ fn eval_live_server_fixture(
         .unwrap_or(0);
     server.shutdown();
 
-    if persisted_count < requests.len() {
+    let min_expected = fixture
+        .get("expected_persisted_executions")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            requests
+                .iter()
+                .filter(|r| r.expected_status != 401 && r.expected_status != 404)
+                .count()
+        });
+
+    if persisted_count < min_expected {
         return Ok((
             false,
             persisted_count,
             format!(
-                "expected at least {} persisted SQLite executions, got {persisted_count}",
-                requests.len()
+                "expected at least {min_expected} persisted SQLite executions, got {persisted_count}"
             ),
         ));
     }
@@ -651,7 +863,97 @@ fn eval_live_server_fixture(
     ))
 }
 
+fn eval_cron_scheduler_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let workflows: Vec<Workflow> = if let Some(wfs) = fixture.get("workflows") {
+        serde_json::from_value(wfs.clone())?
+    } else {
+        vec![serde_json::from_value(fixture["workflow"].clone())?]
+    };
+    let ticks: Vec<CronTickSpec> = serde_json::from_value(fixture["cron_scheduler_ticks"].clone())?;
+
+    let server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        workflows_dir: None,
+        inline_workflows: workflows,
+        db_path: None,
+        encryption_key: None,
+        enable_cron_runner: false,
+        ..ServerConfig::default()
+    })?;
+    let base = server.base_url();
+
+    let mut total_triggered_live = 0usize;
+    for (idx, tick) in ticks.iter().enumerate() {
+        let dt = chrono::DateTime::parse_from_rfc3339(&tick.timestamp)?.with_timezone(&chrono::Utc);
+        let report = server.run_cron_tick_at(dt, tick.dry_run)?;
+        if report.triggered_workflows != tick.expected_triggered {
+            server.shutdown();
+            return Ok((
+                false,
+                idx,
+                format!(
+                    "cron tick {idx} ({}) mismatch: expected {:?}, got {:?}",
+                    tick.timestamp, tick.expected_triggered, report.triggered_workflows
+                ),
+            ));
+        }
+        if tick.dry_run && !report.execution_ids.is_empty() {
+            server.shutdown();
+            return Ok((
+                false,
+                idx,
+                format!("cron dry-run tick {idx} unexpectedly persisted executions"),
+            ));
+        }
+        if !tick.dry_run {
+            total_triggered_live += report.execution_ids.len();
+        }
+    }
+
+    let execs_resp = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{base}/api/v1/executions"),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let persisted_count = execs_resp
+        .body_json
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    server.shutdown();
+
+    if persisted_count != total_triggered_live {
+        return Ok((
+            false,
+            persisted_count,
+            format!(
+                "expected {total_triggered_live} persisted cron executions, got {persisted_count}"
+            ),
+        ));
+    }
+
+    Ok((
+        true,
+        ticks.len(),
+        format!(
+            "{} deterministic cron tick(s) ({total_triggered_live} live + dry-run verified)",
+            ticks.len()
+        ),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("cron_scheduler_ticks").is_some() {
+        return eval_cron_scheduler_fixture(fixture);
+    }
     if fixture.get("live_webhook_requests").is_some() {
         return eval_live_server_fixture(fixture);
     }
@@ -659,10 +961,16 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
     let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
         let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
         let expected_reqs = fixture
-            .get("expected")
-            .and_then(|e| e.get("http_requests"))
-            .and_then(Value::as_array)
-            .map(Vec::len)
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .or_else(|| {
+                fixture
+                    .get("expected")
+                    .and_then(|e| e.get("http_requests"))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+            })
             .unwrap_or(routes.len());
         let server = spawn_mock_http_server(routes, expected_reqs)?;
         if let Some(wf_val) = fixture.get_mut("workflow") {
@@ -690,6 +998,11 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         opts.sub_workflows = subs;
     }
 
+    if let Some(err_val) = fixture.get("error_workflows") {
+        let errs: BTreeMap<String, Workflow> = serde_json::from_value(err_val.clone())?;
+        opts.error_workflows = errs;
+    }
+
     if let Some(opts_val) = fixture.get("options") {
         let fopts: FixtureOptions = serde_json::from_value(opts_val.clone())?;
         if let Some(max_ins) = fopts.max_code_instructions {
@@ -698,6 +1011,18 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
         if let Some(max_depth) = fopts.max_subworkflow_depth {
             opts.max_subworkflow_depth = max_depth;
         }
+        if let Some(now_str) = fopts.now_override {
+            let dt = chrono::DateTime::parse_from_rfc3339(&now_str)?.with_timezone(&chrono::Utc);
+            opts.now_override = Some(dt);
+        }
+        if let Some(eid) = fopts.execution_id {
+            opts.execution_id = Some(eid);
+        }
+        if let Some(emode) = fopts.execution_mode {
+            opts.execution_mode = emode;
+        }
+        opts.env = fopts.env;
+        opts.vars = fopts.vars;
     }
 
     if let Some(cred_val) = fixture.get("encrypted_credentials") {

@@ -1,11 +1,16 @@
 use crate::engine::{execute_workflow_with_options, ExecutionOptions};
 use crate::error::EngineError;
-use crate::storage::{CredentialCipher, Storage};
-use crate::workflow::{parse_workflow, validate_workflow, Workflow};
-use chrono::Utc;
+use crate::nodes_ext::{cron_matches, extract_schedule_cron};
+use crate::nodes_pass3::constant_time_eq;
+use crate::storage::{CredentialCipher, CredentialRecord, Storage};
+use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
+use base64::Engine as _;
+use chrono::{DateTime, Timelike, Utc};
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use sha2::Sha256;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -26,6 +31,9 @@ pub struct ServerConfig {
     pub inline_workflows: Vec<Workflow>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
+    pub enable_cron_runner: bool,
+    pub cron_poll_interval_ms: u64,
+    pub cron_dry_run: bool,
 }
 
 impl Default for ServerConfig {
@@ -37,6 +45,9 @@ impl Default for ServerConfig {
             inline_workflows: Vec::new(),
             db_path: None,
             encryption_key: None,
+            enable_cron_runner: true,
+            cron_poll_interval_ms: 1_000,
+            cron_dry_run: false,
         }
     }
 }
@@ -49,15 +60,43 @@ pub struct RegisteredWebhook {
     pub workflow_id: String,
     pub workflow_name: String,
     pub node_name: String,
+    #[serde(default = "default_auth_mode")]
+    pub authentication: String,
+}
+
+fn default_auth_mode() -> String {
+    "none".to_string()
+}
+
+/// Registered cron schedule metadata from `n8n-nodes-base.scheduleTrigger` workflows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisteredSchedule {
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub node_name: String,
+    pub cron_expression: String,
+    pub active: bool,
+}
+
+/// Result of a single deterministic or background cron scheduler tick.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CronTickReport {
+    pub tick_timestamp: String,
+    pub evaluated_count: usize,
+    pub triggered_workflows: Vec<String>,
+    pub execution_ids: Vec<String>,
+    pub dry_run: bool,
 }
 
 struct ServerState {
     workflows: BTreeMap<String, Workflow>,
     sub_workflows: BTreeMap<String, Workflow>,
     webhooks: Vec<RegisteredWebhook>,
+    schedules: Vec<RegisteredSchedule>,
     storage: Mutex<Storage>,
     cipher: Option<CredentialCipher>,
     listen_addr: SocketAddr,
+    cron_fired_minutes: Mutex<BTreeSet<(String, String)>>,
 }
 
 /// Handle to a running background [`WebhookServer`] (ideal for tests and embedded use).
@@ -66,6 +105,7 @@ pub struct WebhookServerHandle {
     shutdown_flag: Arc<AtomicBool>,
     state: Arc<ServerState>,
     join_handle: Option<thread::JoinHandle<()>>,
+    cron_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl WebhookServerHandle {
@@ -81,15 +121,33 @@ impl WebhookServerHandle {
         &self.state.webhooks
     }
 
+    pub fn registered_schedules(&self) -> &[RegisteredSchedule] {
+        &self.state.schedules
+    }
+
     pub fn workflow_count(&self) -> usize {
         self.state.workflows.len()
     }
 
-    /// Gracefully stops the server listener loop and joins the background thread.
+    /// Evaluates all registered `scheduleTrigger` workflows against an injected deterministic
+    /// UTC timestamp `now`. When `dry_run` is `true`, reports matching workflows without
+    /// executing or persisting them.
+    pub fn run_cron_tick_at(
+        &self,
+        now: DateTime<Utc>,
+        dry_run: bool,
+    ) -> Result<CronTickReport, EngineError> {
+        evaluate_cron_tick(&self.state, now, dry_run, false)
+    }
+
+    /// Gracefully stops the server listener and cron loops and joins background threads.
     pub fn shutdown(mut self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
         if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.cron_handle.take() {
             let _ = handle.join();
         }
     }
@@ -102,15 +160,21 @@ impl Drop for WebhookServerHandle {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.cron_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
-/// Live HTTP webhook & REST API server for `n8n-rs`.
+/// Live HTTP webhook, cron scheduler & REST API server for `n8n-rs`.
 pub struct WebhookServer;
 
 impl WebhookServer {
-    /// Starts the webhook server on a background thread and returns a [`WebhookServerHandle`].
+    /// Starts the webhook server (and optional cron runner) on background threads.
     pub fn start(config: ServerConfig) -> Result<WebhookServerHandle, EngineError> {
+        let enable_cron = config.enable_cron_runner;
+        let poll_ms = config.cron_poll_interval_ms;
+        let dry_run = config.cron_dry_run;
         let (listener, state) = prepare_server(config)?;
         let addr = state.listen_addr;
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -121,35 +185,66 @@ impl WebhookServer {
             serve_loop(listener, state_bg, flag_bg);
         });
 
+        let cron_handle = if enable_cron && !state.schedules.is_empty() {
+            let flag_cron = Arc::clone(&shutdown_flag);
+            let state_cron = Arc::clone(&state);
+            Some(thread::spawn(move || {
+                cron_runner_loop(state_cron, flag_cron, poll_ms, dry_run);
+            }))
+        } else {
+            None
+        };
+
         Ok(WebhookServerHandle {
             addr,
             shutdown_flag,
             state,
             join_handle: Some(join_handle),
+            cron_handle,
         })
     }
 
     /// Runs the webhook server in the foreground, printing listening info to stdout.
     pub fn run_blocking(config: ServerConfig) -> Result<(), EngineError> {
+        let enable_cron = config.enable_cron_runner;
+        let poll_ms = config.cron_poll_interval_ms;
+        let dry_run = config.cron_dry_run;
         let (listener, state) = prepare_server(config)?;
         println!("Listening on http://{}", state.listen_addr);
         println!(
-            "Loaded {} workflow(s), {} webhook route(s)",
+            "Loaded {} workflow(s), {} webhook route(s), {} schedule(s)",
             state.workflows.len(),
-            state.webhooks.len()
+            state.webhooks.len(),
+            state.schedules.len()
         );
         for wh in &state.webhooks {
             println!(
-                "  - {} /webhook/{} -> {} ({})",
+                "  - {} /webhook/{} [auth={}] -> {} ({})",
                 wh.method,
                 wh.path.trim_start_matches('/'),
+                wh.authentication,
                 wh.workflow_name,
                 wh.node_name
+            );
+        }
+        for sc in &state.schedules {
+            println!(
+                "  - CRON '{}' -> {} ({})",
+                sc.cron_expression, sc.workflow_name, sc.node_name
             );
         }
         let _ = std::io::stdout().flush();
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let _cron_handle = if enable_cron && !state.schedules.is_empty() {
+            let flag_cron = Arc::clone(&shutdown_flag);
+            let state_cron = Arc::clone(&state);
+            Some(thread::spawn(move || {
+                cron_runner_loop(state_cron, flag_cron, poll_ms, dry_run);
+            }))
+        } else {
+            None
+        };
         serve_loop(listener, state, shutdown_flag);
         Ok(())
     }
@@ -211,6 +306,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
     let mut workflows_map = BTreeMap::new();
     let mut sub_workflows = BTreeMap::new();
     let mut webhooks = Vec::new();
+    let mut schedules = Vec::new();
 
     for wf in loaded_workflows {
         let wf_id = storage.upsert_workflow(&wf)?;
@@ -229,13 +325,30 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                     .unwrap_or("GET")
                     .trim()
                     .to_ascii_uppercase();
+                let authentication = node
+                    .parameters
+                    .get("authentication")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_string();
                 webhooks.push(RegisteredWebhook {
                     method,
                     path: clean_path,
                     workflow_id: wf_id.clone(),
                     workflow_name: wf.name.clone(),
                     node_name: node.name.clone(),
+                    authentication,
                 });
+            } else if node.node_type == "n8n-nodes-base.scheduleTrigger" && !node.disabled {
+                if let Some(cron_expr) = extract_schedule_cron(&node.parameters) {
+                    schedules.push(RegisteredSchedule {
+                        workflow_id: wf_id.clone(),
+                        workflow_name: wf.name.clone(),
+                        node_name: node.name.clone(),
+                        cron_expression: cron_expr,
+                        active: wf.active,
+                    });
+                }
             }
         }
         sub_workflows.insert(wf_id.clone(), wf.clone());
@@ -256,12 +369,146 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         workflows: workflows_map,
         sub_workflows,
         webhooks,
+        schedules,
         storage: Mutex::new(storage),
         cipher,
         listen_addr,
+        cron_fired_minutes: Mutex::new(BTreeSet::new()),
     });
 
     Ok((listener, state))
+}
+
+fn cron_runner_loop(
+    state: Arc<ServerState>,
+    shutdown_flag: Arc<AtomicBool>,
+    poll_interval_ms: u64,
+    dry_run: bool,
+) {
+    let step = Duration::from_millis(poll_interval_ms.clamp(50, 60_000));
+    let mut elapsed = Duration::ZERO;
+    while !shutdown_flag.load(Ordering::SeqCst) {
+        if elapsed >= step {
+            elapsed = Duration::ZERO;
+            let now = Utc::now();
+            let _ = evaluate_cron_tick(&state, now, dry_run, true);
+        }
+        let nap = Duration::from_millis(25);
+        thread::sleep(nap);
+        elapsed += nap;
+    }
+}
+
+fn evaluate_cron_tick(
+    state: &ServerState,
+    now: DateTime<Utc>,
+    dry_run: bool,
+    dedup_per_minute: bool,
+) -> Result<CronTickReport, EngineError> {
+    let tick_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let minute_key = format!("{}-{:02}:{:02}", now.date_naive(), now.hour(), now.minute());
+
+    let mut triggered_workflows = Vec::new();
+    let mut execution_ids = Vec::new();
+    let mut evaluated_count = 0usize;
+
+    for sched in &state.schedules {
+        if !sched.active {
+            continue;
+        }
+        evaluated_count += 1;
+        let matched = cron_matches(&sched.cron_expression, now)?;
+        if !matched {
+            continue;
+        }
+        if dedup_per_minute {
+            if let Ok(mut guard) = state.cron_fired_minutes.lock() {
+                let dedup_key = (sched.workflow_id.clone(), minute_key.clone());
+                if !guard.insert(dedup_key) {
+                    continue;
+                }
+            }
+        }
+        triggered_workflows.push(sched.workflow_id.clone());
+        if dry_run {
+            continue;
+        }
+
+        let Some(wf) = state.workflows.get(&sched.workflow_id) else {
+            continue;
+        };
+        let credentials = load_server_credentials(state);
+        let opts = ExecutionOptions {
+            sub_workflows: state.sub_workflows.clone(),
+            error_workflows: state.sub_workflows.clone(),
+            credentials,
+            execution_mode: "schedule".to_string(),
+            now_override: Some(now),
+            ..ExecutionOptions::default()
+        };
+        let trigger_item = json!({
+            "timestamp": tick_ts,
+            "cronExpression": sched.cron_expression,
+            "trigger": "schedule",
+        });
+
+        let started_at = tick_ts.clone();
+        let t0 = Instant::now();
+        let exec_res = execute_workflow_with_options(wf, vec![trigger_item], &opts);
+        let duration_us = t0.elapsed().as_micros() as u64;
+        let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let exec_id = match state.storage.lock() {
+            Ok(guard) => match &exec_res {
+                Ok(res) => guard
+                    .record_execution(
+                        &sched.workflow_id,
+                        &sched.workflow_name,
+                        "schedule",
+                        &started_at,
+                        &finished_at,
+                        duration_us,
+                        Ok(res),
+                    )
+                    .unwrap_or_else(|_| "unpersisted".to_string()),
+                Err(e) => {
+                    let es = e.to_string();
+                    guard
+                        .record_execution(
+                            &sched.workflow_id,
+                            &sched.workflow_name,
+                            "schedule",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Err(&es),
+                        )
+                        .unwrap_or_else(|_| "unpersisted".to_string())
+                }
+            },
+            Err(_) => "unpersisted".to_string(),
+        };
+        execution_ids.push(exec_id);
+    }
+
+    Ok(CronTickReport {
+        tick_timestamp: tick_ts,
+        evaluated_count,
+        triggered_workflows,
+        execution_ids,
+        dry_run,
+    })
+}
+
+fn load_server_credentials(state: &ServerState) -> BTreeMap<String, CredentialRecord> {
+    if let Some(ref cipher) = state.cipher {
+        match state.storage.lock() {
+            Ok(guard) => guard.load_all_credentials(cipher).unwrap_or_default(),
+            Err(_) => BTreeMap::new(),
+        }
+    } else {
+        BTreeMap::new()
+    }
 }
 
 fn serve_loop(listener: TcpListener, state: Arc<ServerState>, shutdown_flag: Arc<AtomicBool>) {
@@ -307,7 +554,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
         if raw.len().saturating_add(n) > MAX_REQUEST_BYTES {
             return Err("request body exceeds 10MB limit".into());
         }
-        raw.extend_from_slice(&buf[..n]);
+        raw.extend_from_slice(buf.get(..n).unwrap_or(&[]));
         if header_end.is_none() {
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos);
@@ -316,13 +563,16 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            if content_length > MAX_REQUEST_BYTES {
+                                return Err("request body exceeds 10MB limit".into());
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(hend) = header_end {
-            if raw.len() >= hend + 4 + content_length {
+            if raw.len() >= hend.saturating_add(4).saturating_add(content_length) {
                 break;
             }
         }
@@ -481,9 +731,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             "status": "ok",
             "workflows": state.workflows.len(),
             "webhooks": state.webhooks.len(),
+            "schedules": state.schedules.len(),
             "routes": state.webhooks,
         })
         .to_string();
+        write_http_response(
+            &mut stream,
+            200,
+            "application/json",
+            &BTreeMap::new(),
+            &body,
+        );
+        return;
+    }
+
+    // 1b. REST API: GET /api/v1/schedules
+    if req.method == "GET" && req.path == "/api/v1/schedules" {
+        let body = json!({"data": state.schedules}).to_string();
         write_http_response(
             &mut stream,
             200,
@@ -669,6 +933,26 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     };
 
+    // Load decrypted credentials from SQLite if cipher is configured
+    let credentials = load_server_credentials(state);
+
+    // Enforce webhook authentication (none | basicAuth | headerAuth | hmacAuth / Stripe-style HMAC-SHA256)
+    if let Some(wh_node) = wf.nodes.iter().find(|n| n.name == wh.node_name) {
+        if let Err((reason, www_auth)) = verify_webhook_auth(wh_node, &req, &credentials) {
+            let mut hdrs = BTreeMap::new();
+            if let Some(challenge) = www_auth {
+                hdrs.insert("WWW-Authenticate".to_string(), challenge);
+            }
+            let body = json!({
+                "error": "Unauthorized",
+                "reason": reason,
+            })
+            .to_string();
+            write_http_response(&mut stream, 401, "application/json", &hdrs, &body);
+            return;
+        }
+    }
+
     // Build n8n webhook payload item
     let body_text = String::from_utf8_lossy(&req.body_bytes).to_string();
     let parsed_body = if body_text.trim().is_empty() {
@@ -691,23 +975,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         "params": {},
         "query": Value::Object(query_obj),
         "body": parsed_body,
+        "rawBody": body_text,
         "webhookUrl": format!("http://{}{}", state.listen_addr, req.path),
         "executionMode": "production",
     });
 
-    // Load decrypted credentials from SQLite if cipher is configured
-    let credentials = if let Some(ref cipher) = state.cipher {
-        match state.storage.lock() {
-            Ok(guard) => guard.load_all_credentials(cipher).unwrap_or_default(),
-            Err(_) => BTreeMap::new(),
-        }
-    } else {
-        BTreeMap::new()
-    };
-
     let opts = ExecutionOptions {
         sub_workflows: state.sub_workflows.clone(),
+        error_workflows: state.sub_workflows.clone(),
         credentials,
+        execution_mode: "webhook".to_string(),
         ..ExecutionOptions::default()
     };
 
@@ -786,4 +1063,235 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             write_http_response(&mut stream, 500, "application/json", &hdrs, &body);
         }
     }
+}
+
+/// Computes lowercase hex HMAC-SHA256 for webhook signature verification & tests.
+pub fn compute_hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> Result<String, EngineError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret)
+        .map_err(|e| EngineError::Crypto(format!("HMAC-SHA256 init error: {e}")))?;
+    mac.update(payload);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn find_node_credential<'a>(
+    node: &WorkflowNode,
+    credentials: &'a BTreeMap<String, CredentialRecord>,
+    preferred_types: &[&str],
+) -> Option<&'a CredentialRecord> {
+    let cred_obj = node.credentials.as_ref()?.as_object()?;
+    for pref in preferred_types {
+        if let Some(ref_val) = cred_obj.get(*pref) {
+            let lookup_id = ref_val.get("id").and_then(Value::as_str);
+            let lookup_name = ref_val.get("name").and_then(Value::as_str);
+            if let Some(c) = lookup_id
+                .and_then(|id| credentials.get(id))
+                .or_else(|| lookup_name.and_then(|n| credentials.get(n)))
+            {
+                return Some(c);
+            }
+        }
+    }
+    for (_k, ref_val) in cred_obj {
+        let lookup_id = ref_val.get("id").and_then(Value::as_str);
+        let lookup_name = ref_val.get("name").and_then(Value::as_str);
+        if let Some(c) = lookup_id
+            .and_then(|id| credentials.get(id))
+            .or_else(|| lookup_name.and_then(|n| credentials.get(n)))
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Verifies webhook authentication modes (`none`, `basicAuth`, `headerAuth`,
+/// and `hmacAuth` / `hmacSha256` / `stripeSignature`).
+/// Returns `Ok(())` on success or `Err((reason, optional_www_authenticate))` for HTTP 401.
+fn verify_webhook_auth(
+    node: &WorkflowNode,
+    req: &ParsedHttpRequest,
+    credentials: &BTreeMap<String, CredentialRecord>,
+) -> Result<(), (String, Option<String>)> {
+    let params = &node.parameters;
+    let auth_mode = params
+        .get("authentication")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+
+    match auth_mode {
+        "none" | "" => Ok(()),
+        "basicAuth" => {
+            let cred = find_node_credential(node, credentials, &["httpBasicAuth"]);
+            let expected_user = cred
+                .and_then(|c| c.data.get("user").or_else(|| c.data.get("username")))
+                .or_else(|| params.get("basicAuth").and_then(|b| b.get("user")))
+                .or_else(|| params.get("user"))
+                .or_else(|| params.get("username"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let expected_pass = cred
+                .and_then(|c| c.data.get("password"))
+                .or_else(|| params.get("basicAuth").and_then(|b| b.get("password")))
+                .or_else(|| params.get("password"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            let Some(auth_hdr) = req.headers.get("authorization") else {
+                return Err((
+                    "missing Authorization header".into(),
+                    Some("Basic realm=\"n8n-rs\"".into()),
+                ));
+            };
+            let Some(b64_part) = auth_hdr
+                .strip_prefix("Basic ")
+                .or_else(|| auth_hdr.strip_prefix("basic "))
+            else {
+                return Err((
+                    "expected Basic Authorization scheme".into(),
+                    Some("Basic realm=\"n8n-rs\"".into()),
+                ));
+            };
+            let expected_b64 = base64::engine::general_purpose::STANDARD
+                .encode(format!("{expected_user}:{expected_pass}"));
+            if !constant_time_eq(b64_part.trim().as_bytes(), expected_b64.as_bytes()) {
+                return Err((
+                    "invalid Basic Auth credentials".into(),
+                    Some("Basic realm=\"n8n-rs\"".into()),
+                ));
+            }
+            Ok(())
+        }
+        "headerAuth" => {
+            let cred = find_node_credential(node, credentials, &["httpHeaderAuth"]);
+            let header_name = cred
+                .and_then(|c| c.data.get("name"))
+                .or_else(|| params.get("headerAuth").and_then(|h| h.get("name")))
+                .or_else(|| params.get("headerName"))
+                .and_then(Value::as_str)
+                .unwrap_or("x-api-key")
+                .to_ascii_lowercase();
+            let expected_val = cred
+                .and_then(|c| c.data.get("value"))
+                .or_else(|| params.get("headerAuth").and_then(|h| h.get("value")))
+                .or_else(|| params.get("headerValue"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            let Some(actual_val) = req.headers.get(&header_name) else {
+                return Err((
+                    format!("missing required auth header '{header_name}'"),
+                    None,
+                ));
+            };
+            if !constant_time_eq(actual_val.trim().as_bytes(), expected_val.as_bytes()) {
+                return Err(("invalid header auth token".into(), None));
+            }
+            Ok(())
+        }
+        "hmacAuth" | "hmacSha256" | "hmac" | "stripeSignature" => {
+            let cred = find_node_credential(
+                node,
+                credentials,
+                &["hmacAuth", "webhookHmacAuth", "httpHeaderAuth"],
+            );
+            let secret = cred
+                .and_then(|c| c.data.get("secret").or_else(|| c.data.get("value")))
+                .or_else(|| params.get("hmacSecret"))
+                .or_else(|| params.get("secret"))
+                .or_else(|| params.get("options").and_then(|o| o.get("hmacSecret")))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if secret.is_empty() {
+                return Err(("webhook HMAC secret is not configured".into(), None));
+            }
+
+            let explicit_hdr = params
+                .get("hmacHeader")
+                .or_else(|| params.get("signatureHeader"))
+                .or_else(|| params.get("options").and_then(|o| o.get("hmacHeader")))
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase);
+
+            let (hdr_name, sig_raw) = if let Some(ref h) = explicit_hdr {
+                let Some(v) = req.headers.get(h) else {
+                    return Err((format!("missing HMAC signature header '{h}'"), None));
+                };
+                (h.as_str(), v.as_str())
+            } else if let Some(v) = req.headers.get("x-hub-signature-256") {
+                ("x-hub-signature-256", v.as_str())
+            } else if let Some(v) = req.headers.get("stripe-signature") {
+                ("stripe-signature", v.as_str())
+            } else if let Some(v) = req.headers.get("x-signature-256") {
+                ("x-signature-256", v.as_str())
+            } else {
+                return Err((
+                    "missing HMAC-SHA256 signature header (X-Hub-Signature-256 or Stripe-Signature)"
+                        .into(),
+                    None,
+                ));
+            };
+
+            let valid = if hdr_name == "stripe-signature" || sig_raw.contains("v1=") {
+                verify_stripe_style_signature(secret.as_bytes(), &req.body_bytes, sig_raw)
+            } else {
+                verify_github_style_signature(secret.as_bytes(), &req.body_bytes, sig_raw)
+            };
+
+            if !valid {
+                return Err(("invalid HMAC-SHA256 signature".into(), None));
+            }
+            Ok(())
+        }
+        other => Err((
+            format!("unsupported webhook authentication mode '{other}'"),
+            None,
+        )),
+    }
+}
+
+/// Verifies a lowercase/uppercase hex HMAC-SHA256 signature in constant time using `hmac::Mac::verify_slice`.
+fn verify_hmac_sha256_hex(secret: &[u8], payload: &[u8], supplied_hex: &str) -> bool {
+    let Ok(supplied_bytes) = hex::decode(supplied_hex.trim()) else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+        return false;
+    };
+    mac.update(payload);
+    mac.verify_slice(&supplied_bytes).is_ok()
+}
+
+fn verify_github_style_signature(secret: &[u8], body: &[u8], sig_header: &str) -> bool {
+    let trimmed = sig_header.trim();
+    let supplied_hex = trimmed
+        .strip_prefix("sha256=")
+        .or_else(|| trimmed.strip_prefix("SHA256="))
+        .unwrap_or(trimmed);
+    verify_hmac_sha256_hex(secret, body, supplied_hex)
+}
+
+fn verify_stripe_style_signature(secret: &[u8], body: &[u8], sig_header: &str) -> bool {
+    let mut timestamp: Option<&str> = None;
+    let mut v1_sigs: Vec<&str> = Vec::new();
+    for part in sig_header.split(',') {
+        let trimmed = part.trim();
+        if let Some(t) = trimmed.strip_prefix("t=") {
+            timestamp = Some(t.trim());
+        } else if let Some(v1) = trimmed.strip_prefix("v1=") {
+            v1_sigs.push(v1.trim());
+        }
+    }
+    let Some(ts) = timestamp else {
+        return false;
+    };
+    if v1_sigs.is_empty() {
+        return false;
+    }
+    let mut signed_payload = Vec::with_capacity(ts.len() + 1 + body.len());
+    signed_payload.extend_from_slice(ts.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(body);
+    v1_sigs.iter().fold(false, |acc, s| {
+        acc | verify_hmac_sha256_hex(secret, &signed_payload, s)
+    })
 }

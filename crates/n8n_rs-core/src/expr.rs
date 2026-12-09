@@ -1,9 +1,25 @@
 use crate::error::EngineError;
+use crate::nodes_ext::{format_utc_datetime_with_spec, parse_datetime_utc, shift_datetime};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 
 const MAX_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 4096;
+
+/// Runtime workflow & execution metadata exposed to n8n expressions
+/// (`$env`, `$vars`, `$execution`, `$workflow`, `$now`, `$today`).
+#[derive(Debug, Clone, Default)]
+pub struct ExprRuntimeMeta {
+    pub execution_id: String,
+    pub execution_mode: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub workflow_active: bool,
+    pub env: BTreeMap<String, String>,
+    pub vars: BTreeMap<String, Value>,
+    pub now_override: Option<DateTime<Utc>>,
+}
 
 /// Evaluation context for n8n expressions (`={{ ... }}`).
 #[derive(Debug, Clone)]
@@ -12,16 +28,45 @@ pub struct ExprContext<'a> {
     pub items: &'a [Value],
     pub item_index: usize,
     pub node_outputs: &'a BTreeMap<String, Vec<Vec<Value>>>,
+    pub meta: Option<&'a ExprRuntimeMeta>,
 }
 
 impl<'a> ExprContext<'a> {
+    pub fn new(
+        item: &'a Value,
+        items: &'a [Value],
+        item_index: usize,
+        node_outputs: &'a BTreeMap<String, Vec<Vec<Value>>>,
+        meta: Option<&'a ExprRuntimeMeta>,
+    ) -> Self {
+        Self {
+            item,
+            items,
+            item_index,
+            node_outputs,
+            meta,
+        }
+    }
+
     pub fn single(item: &'a Value, empty_nodes: &'a BTreeMap<String, Vec<Vec<Value>>>) -> Self {
         Self {
             item,
             items: std::slice::from_ref(item),
             item_index: 0,
             node_outputs: empty_nodes,
+            meta: None,
         }
+    }
+
+    pub fn with_meta(mut self, meta: &'a ExprRuntimeMeta) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    pub(crate) fn current_time(&self) -> DateTime<Utc> {
+        self.meta
+            .and_then(|m| m.now_override)
+            .unwrap_or_else(Utc::now)
     }
 }
 
@@ -160,6 +205,30 @@ pub fn set_dot_path(obj: &mut Map<String, Value>, path: &str, value: Value, dot_
             return;
         }
     }
+}
+
+/// Removes a dot-separated path (e.g. `"user.profile.tier"`) from a JSON object map,
+/// returning the removed value if present.
+pub fn remove_dot_path(
+    obj: &mut Map<String, Value>,
+    path: &str,
+    dot_notation: bool,
+) -> Option<Value> {
+    if !dot_notation || !path.contains('.') {
+        return obj.remove(path);
+    }
+    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return obj.remove(path);
+    }
+    let mut current = obj;
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            return current.remove(*part);
+        }
+        current = current.get_mut(*part)?.as_object_mut()?;
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -1060,6 +1129,11 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
             property,
             optional,
         } => {
+            if let Expr::Ident(ref name) = **object {
+                if name == "$env" {
+                    return Ok(lookup_env_var(property, ctx));
+                }
+            }
             let obj = eval_ast(object, ctx, depth + 1)?;
             if *optional && obj.is_null() {
                 return Ok(Value::Null);
@@ -1067,12 +1141,17 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
             Ok(access_property(&obj, property))
         }
         Expr::Index { object, index } => {
-            // Special case: $node["NodeName"]
+            // Special cases: $node["NodeName"] and $env["VAR"]
             if let Expr::Ident(ref name) = **object {
                 if name == "$node" {
                     let key_val = eval_ast(index, ctx, depth + 1)?;
                     let node_name = value_to_string(&key_val);
                     return Ok(build_node_proxy(&node_name, ctx));
+                }
+                if name == "$env" {
+                    let key_val = eval_ast(index, ctx, depth + 1)?;
+                    let env_key = value_to_string(&key_val);
+                    return Ok(lookup_env_var(&env_key, ctx));
                 }
             }
             let obj = eval_ast(object, ctx, depth + 1)?;
@@ -1083,9 +1162,24 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
     }
 }
 
+fn lookup_env_var(key: &str, ctx: &ExprContext<'_>) -> Value {
+    if let Some(val) = ctx.meta.and_then(|m| m.env.get(key)) {
+        return Value::String(val.clone());
+    }
+    match std::env::var(key) {
+        Ok(val) => Value::String(val),
+        Err(_) => Value::Null,
+    }
+}
+
 fn resolve_ident(name: &str, ctx: &ExprContext<'_>) -> Value {
     match name {
         "$json" => ctx.item.clone(),
+        "$binary" => ctx
+            .item
+            .get("binary")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
         "$itemIndex" => Value::Number(Number::from(ctx.item_index as u64)),
         "$items" => Value::Array(ctx.items.to_vec()),
         "$node" => {
@@ -1096,7 +1190,75 @@ fn resolve_ident(name: &str, ctx: &ExprContext<'_>) -> Value {
             Value::Object(map)
         }
         "$input" => build_input_proxy(ctx),
-        "$now" => Value::String("1970-01-01T00:00:00.000Z".to_string()),
+        "$env" => {
+            let mut map = Map::new();
+            if let Some(meta) = ctx.meta {
+                for (k, v) in &meta.env {
+                    map.insert(k.clone(), Value::String(v.clone()));
+                }
+            }
+            Value::Object(map)
+        }
+        "$vars" => {
+            let mut map = Map::new();
+            if let Some(meta) = ctx.meta {
+                for (k, v) in &meta.vars {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(map)
+        }
+        "$execution" => {
+            let mut map = Map::new();
+            let (id, mode) = match ctx.meta {
+                Some(meta) => (
+                    if meta.execution_id.is_empty() {
+                        "exec-local".to_string()
+                    } else {
+                        meta.execution_id.clone()
+                    },
+                    if meta.execution_mode.is_empty() {
+                        "manual".to_string()
+                    } else {
+                        meta.execution_mode.clone()
+                    },
+                ),
+                None => ("exec-local".to_string(), "manual".to_string()),
+            };
+            map.insert("id".to_string(), Value::String(id));
+            map.insert("mode".to_string(), Value::String(mode));
+            Value::Object(map)
+        }
+        "$workflow" => {
+            let mut map = Map::new();
+            if let Some(meta) = ctx.meta {
+                map.insert("id".to_string(), Value::String(meta.workflow_id.clone()));
+                map.insert(
+                    "name".to_string(),
+                    Value::String(meta.workflow_name.clone()),
+                );
+                map.insert("active".to_string(), Value::Bool(meta.workflow_active));
+            } else {
+                map.insert("id".to_string(), Value::String(String::new()));
+                map.insert("name".to_string(), Value::String(String::new()));
+                map.insert("active".to_string(), Value::Bool(false));
+            }
+            Value::Object(map)
+        }
+        "$now" => {
+            let dt = ctx.current_time();
+            Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+        "$today" => {
+            let dt = ctx.current_time();
+            let midnight = dt
+                .date_naive()
+                .and_hms_opt(0, 0, 0)
+                .map(|ndt| Utc.from_utc_datetime(&ndt))
+                .unwrap_or(dt);
+            Value::String(midnight.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+        "DateTime" => Value::String("__builtin_DateTime__".to_string()),
         "Math" => Value::String("__builtin_Math__".to_string()),
         "JSON" => Value::String("__builtin_JSON__".to_string()),
         "Object" => Value::String("__builtin_Object__".to_string()),
@@ -1155,6 +1317,25 @@ fn access_property(obj: &Value, prop: &str) -> Value {
         Value::String(s) => {
             if prop == "length" {
                 Value::Number(Number::from(s.chars().count() as u64))
+            } else if matches!(
+                prop,
+                "year" | "month" | "day" | "hour" | "minute" | "second" | "weekday"
+            ) {
+                if let Some(dt) = parse_datetime_utc(s) {
+                    let n: i64 = match prop {
+                        "year" => i64::from(dt.year()),
+                        "month" => i64::from(dt.month()),
+                        "day" => i64::from(dt.day()),
+                        "hour" => i64::from(dt.hour()),
+                        "minute" => i64::from(dt.minute()),
+                        "second" => i64::from(dt.second()),
+                        "weekday" => i64::from(dt.weekday().number_from_monday()),
+                        _ => 0,
+                    };
+                    Value::Number(Number::from(n))
+                } else {
+                    Value::Null
+                }
             } else {
                 Value::Null
             }
@@ -1371,15 +1552,159 @@ fn eval_call(
     Ok(Value::Null)
 }
 
+fn eval_value_is_empty(val: &Value) -> bool {
+    match val {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(arr) => arr.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn apply_luxon_duration(mut dt: DateTime<Utc>, spec: &Value, sign: i64) -> DateTime<Utc> {
+    if let Some(obj) = spec.as_object() {
+        let keys = [
+            ("years", "years"),
+            ("year", "years"),
+            ("months", "months"),
+            ("month", "months"),
+            ("weeks", "weeks"),
+            ("week", "weeks"),
+            ("days", "days"),
+            ("day", "days"),
+            ("hours", "hours"),
+            ("hour", "hours"),
+            ("minutes", "minutes"),
+            ("minute", "minutes"),
+            ("seconds", "seconds"),
+            ("second", "seconds"),
+        ];
+        for (k, unit) in keys {
+            if let Some(v) = obj.get(k) {
+                let amount = value_to_f64(v) as i64;
+                if amount != 0 {
+                    dt = shift_datetime(dt, amount.saturating_mul(sign), unit);
+                }
+            }
+        }
+        if let Some(ms_val) = obj.get("milliseconds").or_else(|| obj.get("millisecond")) {
+            let ms = value_to_f64(ms_val) as i64;
+            if ms != 0 {
+                dt += chrono::Duration::milliseconds(ms.saturating_mul(sign));
+            }
+        }
+    } else if let Some(n) = spec.as_f64() {
+        let ms = (n as i64).saturating_mul(sign);
+        dt += chrono::Duration::milliseconds(ms);
+    }
+    dt
+}
+
+fn apply_luxon_start_or_end(dt: DateTime<Utc>, unit: &str, is_end: bool) -> DateTime<Utc> {
+    let naive = match unit {
+        "year" => {
+            if is_end {
+                chrono::NaiveDate::from_ymd_opt(dt.year(), 12, 31)
+                    .and_then(|d| d.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                chrono::NaiveDate::from_ymd_opt(dt.year(), 1, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+            }
+        }
+        "month" => {
+            if is_end {
+                let next_month = if dt.month() == 12 {
+                    chrono::NaiveDate::from_ymd_opt(dt.year() + 1, 1, 1)
+                } else {
+                    chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month() + 1, 1)
+                };
+                next_month
+                    .and_then(|d| d.pred_opt())
+                    .and_then(|d| d.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                chrono::NaiveDate::from_ymd_opt(dt.year(), dt.month(), 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+            }
+        }
+        "day" => {
+            if is_end {
+                dt.date_naive().and_hms_milli_opt(23, 59, 59, 999)
+            } else {
+                dt.date_naive().and_hms_opt(0, 0, 0)
+            }
+        }
+        "hour" => {
+            if is_end {
+                dt.date_naive().and_hms_milli_opt(dt.hour(), 59, 59, 999)
+            } else {
+                dt.date_naive().and_hms_opt(dt.hour(), 0, 0)
+            }
+        }
+        "minute" => {
+            if is_end {
+                dt.date_naive()
+                    .and_hms_milli_opt(dt.hour(), dt.minute(), 59, 999)
+            } else {
+                dt.date_naive().and_hms_opt(dt.hour(), dt.minute(), 0)
+            }
+        }
+        _ => None,
+    };
+    naive.map(|ndt| Utc.from_utc_datetime(&ndt)).unwrap_or(dt)
+}
+
 fn eval_method(
     receiver: &Value,
     method: &str,
     args: &[Value],
     ctx: &ExprContext<'_>,
 ) -> Result<Value, EngineError> {
+    // Universal n8n Data Transformation helper methods
+    match method {
+        "isEmpty" => return Ok(Value::Bool(eval_value_is_empty(receiver))),
+        "isNotEmpty" => return Ok(Value::Bool(!eval_value_is_empty(receiver))),
+        "toJsonString" => {
+            return Ok(Value::String(
+                serde_json::to_string(receiver).unwrap_or_default(),
+            ));
+        }
+        _ => {}
+    }
+
     // Built-in namespaces
     if let Some(ns) = receiver.as_str() {
         match ns {
+            "__builtin_DateTime__" => {
+                return Ok(match method {
+                    "now" => {
+                        let dt = ctx.current_time();
+                        Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    }
+                    "fromISO" => {
+                        let raw = args.first().map(value_to_string).unwrap_or_default();
+                        parse_datetime_utc(&raw)
+                            .map(|dt| {
+                                Value::String(
+                                    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                                )
+                            })
+                            .unwrap_or(Value::Null)
+                    }
+                    "fromMillis" => {
+                        let ms = args.first().map(value_to_f64).unwrap_or(0.0) as i64;
+                        Utc.timestamp_millis_opt(ms)
+                            .single()
+                            .map(|dt| {
+                                Value::String(
+                                    dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                                )
+                            })
+                            .unwrap_or(Value::Null)
+                    }
+                    _ => Value::Null,
+                });
+            }
             "__builtin_Math__" => {
                 return Ok(eval_math_method(method, args));
             }
@@ -1497,6 +1822,73 @@ fn eval_method(
                     }
                     None => Value::Number(Number::from(-1)),
                 }
+            }
+            "parseJson" => {
+                return serde_json::from_str::<Value>(s)
+                    .map_err(|e| EngineError::Expression(format!("parseJson failed: {e}")));
+            }
+            "toDateTime" => parse_datetime_utc(s)
+                .map(|dt| Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+                .unwrap_or(Value::Null),
+            "plus" => {
+                if let Some(dt) = parse_datetime_utc(s) {
+                    let spec = args.first().unwrap_or(&Value::Null);
+                    let shifted = apply_luxon_duration(dt, spec, 1);
+                    Value::String(shifted.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                } else {
+                    Value::Null
+                }
+            }
+            "minus" => {
+                if let Some(dt) = parse_datetime_utc(s) {
+                    let spec = args.first().unwrap_or(&Value::Null);
+                    let shifted = apply_luxon_duration(dt, spec, -1);
+                    Value::String(shifted.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                } else {
+                    Value::Null
+                }
+            }
+            "toISO" => parse_datetime_utc(s)
+                .map(|dt| Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+                .unwrap_or_else(|| Value::String(s.to_string())),
+            "toFormat" => {
+                let fmt = args
+                    .first()
+                    .map(value_to_string)
+                    .unwrap_or_else(|| "yyyy-MM-dd".to_string());
+                parse_datetime_utc(s)
+                    .map(|dt| Value::String(format_utc_datetime_with_spec(dt, &fmt)))
+                    .unwrap_or(Value::Null)
+            }
+            "toMillis" => parse_datetime_utc(s)
+                .map(|dt| Value::Number(Number::from(dt.timestamp_millis())))
+                .unwrap_or(Value::Null),
+            "toSeconds" => parse_datetime_utc(s)
+                .map(|dt| Value::Number(Number::from(dt.timestamp())))
+                .unwrap_or(Value::Null),
+            "startOf" => {
+                let unit = args
+                    .first()
+                    .map(value_to_string)
+                    .unwrap_or_else(|| "day".to_string());
+                parse_datetime_utc(s)
+                    .map(|dt| {
+                        let out = apply_luxon_start_or_end(dt, &unit, false);
+                        Value::String(out.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    })
+                    .unwrap_or(Value::Null)
+            }
+            "endOf" => {
+                let unit = args
+                    .first()
+                    .map(value_to_string)
+                    .unwrap_or_else(|| "day".to_string());
+                parse_datetime_utc(s)
+                    .map(|dt| {
+                        let out = apply_luxon_start_or_end(dt, &unit, true);
+                        Value::String(out.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    })
+                    .unwrap_or(Value::Null)
             }
             "toString" => Value::String(s.to_string()),
             _ => Value::Null,

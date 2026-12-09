@@ -1,0 +1,77 @@
+{
+  "workflow": {
+    "name": "MoveBinaryData + ZIP Archive Round-Trip",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "JsonToBin",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "jsonToBinary",
+          "setAllData": true,
+          "destinationKey": "payload",
+          "options": {
+            "fileName": "order.json",
+            "mimeType": "application/json"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "ZipCompress",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "compress",
+          "outputFormat": "zip",
+          "binaryPropertyName": "payload",
+          "outputPropertyName": "bundle",
+          "fileName": "orders.zip"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ZipDecompress",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "decompress",
+          "outputFormat": "zip",
+          "binaryPropertyName": "bundle",
+          "outputPrefix": "entry_"
+        }
+      },
+      {
+        "id": "5",
+        "name": "BinToJson",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "binaryToJson",
+          "sourceKey": "entry_0",
+          "setAllData": true,
+          "options": { "jsonParse": true }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "JsonToBin", "type": "main", "index": 0 }]] },
+      "JsonToBin": { "main": [[{ "node": "ZipCompress", "type": "main", "index": 0 }]] },
+      "ZipCompress": { "main": [[{ "node": "ZipDecompress", "type": "main", "index": 0 }]] },
+      "ZipDecompress": { "main": [[{ "node": "BinToJson", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "orderId": "ZIP-77", "items": ["keyboard", "mouse"], "total": 189 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "BinToJson": [[
+        { "orderId": "ZIP-77", "items": ["keyboard", "mouse"], "total": 189 }
+      ]]
+    }
+  }
+}

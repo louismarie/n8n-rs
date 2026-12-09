@@ -1,0 +1,163 @@
+{
+  "workflows": [
+    {
+      "id": "wf-gh-hmac",
+      "name": "GitHub HMAC Webhook Guard",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "GhHook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "github/events",
+            "authentication": "hmacAuth",
+            "hmacSecret": "whsec_github_demo_2026"
+          }
+        },
+        {
+          "id": "2",
+          "name": "Reply",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseCode": 200,
+            "responseBody": {
+              "accepted": true,
+              "event": "={{ $json.body.event }}",
+              "repo": "={{ $json.body.repo }}"
+            }
+          }
+        }
+      ],
+      "connections": {
+        "GhHook": { "main": [[{ "node": "Reply", "type": "main", "index": 0 }]] }
+      }
+    },
+    {
+      "id": "wf-stripe-hmac",
+      "name": "Stripe Signature Webhook Guard",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "StripeHook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "stripe/billing",
+            "authentication": "stripeSignature",
+            "hmacSecret": "whsec_stripe_demo_2026"
+          }
+        },
+        {
+          "id": "2",
+          "name": "ReplyStripe",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseCode": 200,
+            "responseBody": {
+              "verified": true,
+              "amount": "={{ $json.body.amount }}"
+            }
+          }
+        }
+      ],
+      "connections": {
+        "StripeHook": { "main": [[{ "node": "ReplyStripe", "type": "main", "index": 0 }]] }
+      }
+    },
+    {
+      "id": "wf-basic-header",
+      "name": "Basic Auth Webhook",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "BasicHook",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "GET",
+            "path": "admin/ping",
+            "authentication": "basicAuth",
+            "user": "admin",
+            "password": "s3cr3t!"
+          }
+        },
+        {
+          "id": "2",
+          "name": "Pong",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseCode": 200,
+            "responseBody": { "pong": true }
+          }
+        }
+      ],
+      "connections": {
+        "BasicHook": { "main": [[{ "node": "Pong", "type": "main", "index": 0 }]] }
+      }
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/github/events",
+      "headers": {
+        "X-Hub-Signature-256": "sha256=d30d411fe46772acce4bf4afc52ee9db8409f1ef6aa83d2bf3ae183082beadbf"
+      },
+      "body": { "event": "push", "repo": "n8n-rs" },
+      "expected_status": 200,
+      "expected_body": { "accepted": true, "event": "push", "repo": "n8n-rs" }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/github/events",
+      "headers": {
+        "X-Hub-Signature-256": "sha256=0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "body": { "event": "push", "repo": "n8n-rs" },
+      "expected_status": 401
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/stripe/billing",
+      "headers": {
+        "Stripe-Signature": "t=1770000000,v1=2efbd973a631e27de6d6cd72ec0be818efc1422d784ba2e09cff3192846ae909"
+      },
+      "body": { "amount": 4900, "type": "invoice.paid" },
+      "expected_status": 200,
+      "expected_body": { "verified": true, "amount": 4900 }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/stripe/billing",
+      "headers": {
+        "Stripe-Signature": "t=1770000000,v1=badbeef"
+      },
+      "body": { "amount": 4900, "type": "invoice.paid" },
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/webhook/admin/ping",
+      "headers": {
+        "Authorization": "Basic YWRtaW46czNjcjN0IQ=="
+      },
+      "expected_status": 200,
+      "expected_body": { "pong": true }
+    },
+    {
+      "method": "GET",
+      "path": "/webhook/admin/ping",
+      "headers": {
+        "Authorization": "Basic d3Jvbmc6cGFzcw=="
+      },
+      "expected_status": 401
+    }
+  ],
+  "expected_persisted_executions": 3
+}

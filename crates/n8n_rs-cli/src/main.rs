@@ -297,6 +297,7 @@ fn main() -> ExitCode {
                 inline_workflows: Vec::new(),
                 db_path: Some(db),
                 encryption_key,
+                ..ServerConfig::default()
             };
             match WebhookServer::run_blocking(cfg) {
                 Ok(()) => ExitCode::SUCCESS,

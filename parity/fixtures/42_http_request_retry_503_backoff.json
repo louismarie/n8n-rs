@@ -1,0 +1,56 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/v1/flaky-inventory",
+      "sequence": [
+        { "status": 503, "status_text": "Service Unavailable", "body": { "error": "upstream overloaded (try 1)" } },
+        { "status": 503, "status_text": "Service Unavailable", "body": { "error": "upstream overloaded (try 2)" } },
+        { "status": 200, "status_text": "OK", "body": { "sku": "PRO-99", "inStock": true, "qty": 42 } }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "name": "HTTP Request Exponential Backoff Retry on 503",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FetchInventory",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 4,
+        "waitBetweenTries": 15,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/v1/flaky-inventory"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "FetchInventory", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "requestId": "req-1" }
+  ],
+  "expected": {
+    "errors_count": 0,
+    "node_outputs": {
+      "FetchInventory": [[
+        { "sku": "PRO-99", "inStock": true, "qty": 42 }
+      ]]
+    },
+    "http_requests": [
+      { "method": "GET", "url_contains": "/v1/flaky-inventory", "status": 503 },
+      { "method": "GET", "url_contains": "/v1/flaky-inventory", "status": 503 },
+      { "method": "GET", "url_contains": "/v1/flaky-inventory", "status": 200 }
+    ]
+  }
+}

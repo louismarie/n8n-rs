@@ -4,7 +4,7 @@ use crate::engine::ExecutionOptions;
 use crate::error::EngineError;
 use crate::expr::{
     compare_values, evaluate_string, evaluate_value, get_dot_path, is_truthy, number_to_value,
-    set_dot_path, value_to_f64, value_to_string, ExprContext,
+    set_dot_path, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta,
 };
 use crate::http_client::{
     execute_http_request, percent_encode, HttpRequestSpec, RecordedHttpRequest,
@@ -12,6 +12,11 @@ use crate::http_client::{
 use crate::nodes_ext::{
     exec_compare_datasets, exec_crypto, exec_csv_node, exec_date_time, exec_html,
     exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WebhookResponseSpec,
+};
+use crate::nodes_pass3::{
+    exec_compression, exec_convert_to_file, exec_email_send, exec_jwt, exec_markdown,
+    exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, RecordedEmail,
+    SqlConnectionPool,
 };
 use crate::storage::CredentialRecord;
 use crate::workflow::{OnErrorMode, WorkflowNode};
@@ -24,6 +29,7 @@ pub struct NodeExecOutcome {
     pub outputs: Vec<Vec<Value>>,
     pub errors: Vec<(Option<usize>, String)>,
     pub http_requests: Vec<RecordedHttpRequest>,
+    pub sent_emails: Vec<RecordedEmail>,
     pub webhook_response: Option<WebhookResponseSpec>,
 }
 
@@ -33,6 +39,7 @@ impl NodeExecOutcome {
             outputs: vec![items],
             errors: Vec::new(),
             http_requests: Vec::new(),
+            sent_emails: Vec::new(),
             webhook_response: None,
         }
     }
@@ -42,6 +49,7 @@ impl NodeExecOutcome {
             outputs,
             errors: Vec::new(),
             http_requests: Vec::new(),
+            sent_emails: Vec::new(),
             webhook_response: None,
         }
     }
@@ -82,6 +90,19 @@ pub fn execute_builtin_node_with_options(
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     options: &ExecutionOptions,
 ) -> Result<NodeExecOutcome, EngineError> {
+    let sql_pool = SqlConnectionPool::new();
+    execute_builtin_node_with_runtime(node, inputs, node_outputs, options, None, &sql_pool)
+}
+
+/// Executes a built-in node with execution-scoped runtime metadata and SQL connection pool.
+pub(crate) fn execute_builtin_node_with_runtime(
+    node: &WorkflowNode,
+    inputs: &BTreeMap<usize, Vec<Value>>,
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    options: &ExecutionOptions,
+    meta: Option<&ExprRuntimeMeta>,
+    sql_pool: &SqlConnectionPool,
+) -> Result<NodeExecOutcome, EngineError> {
     let primary_items = inputs.get(&0).cloned().unwrap_or_default();
     let max_items = options.max_items;
 
@@ -89,11 +110,12 @@ pub fn execute_builtin_node_with_options(
         "n8n-nodes-base.manualTrigger"
         | "n8n-nodes-base.webhook"
         | "n8n-nodes-base.executeWorkflowTrigger"
+        | "n8n-nodes-base.errorTrigger"
         | "n8n-nodes-base.noOp" => Ok(NodeExecOutcome::single(primary_items)),
 
         "n8n-nodes-base.scheduleTrigger" => exec_schedule_trigger(node, &primary_items),
         "n8n-nodes-base.respondToWebhook" => {
-            exec_respond_to_webhook(node, &primary_items, node_outputs)
+            exec_respond_to_webhook(node, &primary_items, node_outputs, meta)
         }
         "n8n-nodes-base.code" | "n8n-nodes-base.function" | "n8n-nodes-base.functionItem" => {
             let items = execute_code_node(
@@ -105,36 +127,92 @@ pub fn execute_builtin_node_with_options(
             )?;
             Ok(NodeExecOutcome::single(items))
         }
-        "n8n-nodes-base.dateTime" => exec_date_time(node, &primary_items, node_outputs),
-        "n8n-nodes-base.crypto" => exec_crypto(node, &primary_items, node_outputs),
-        "n8n-nodes-base.html" => exec_html(node, &primary_items, node_outputs),
+        "n8n-nodes-base.dateTime" => exec_date_time(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.crypto" => exec_crypto(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.html" => exec_html(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.xml" => exec_xml(node, &primary_items),
-        "n8n-nodes-base.spreadsheetFile"
-        | "n8n-nodes-base.extractFromFile"
-        | "n8n-nodes-base.convertToFile" => exec_csv_node(node, &primary_items, max_items),
-        "n8n-nodes-base.wait" => exec_wait(node, &primary_items, node_outputs),
+        "n8n-nodes-base.spreadsheetFile" | "n8n-nodes-base.extractFromFile" => {
+            exec_csv_node(node, &primary_items, max_items)
+        }
+        "n8n-nodes-base.convertToFile" => exec_convert_to_file(node, &primary_items),
+        "n8n-nodes-base.moveBinaryData" => exec_move_binary_data(node, &primary_items),
+        "n8n-nodes-base.compression" => exec_compression(node, &primary_items),
+        "n8n-nodes-base.markdown" => exec_markdown(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.postgres" | "n8n-nodes-base.sqlite" => exec_sql_node(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            sql_pool,
+            options.sql_db_path.as_deref(),
+            &options.credentials,
+        ),
+        "n8n-nodes-base.summarize" => exec_summarize(node, &primary_items),
+        "n8n-nodes-base.renameKeys" => exec_rename_keys(node, &primary_items),
+        "n8n-nodes-base.itemLists" => {
+            exec_item_lists(node, &primary_items, node_outputs, meta, max_items)
+        }
+        "n8n-nodes-base.emailSend" => exec_email_send(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.jwt" => exec_jwt(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+        ),
+        "n8n-nodes-base.wait" => exec_wait(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.compareDatasets" => exec_compare_datasets(node, inputs),
 
-        "n8n-nodes-base.set" => exec_set(node, &primary_items, node_outputs),
-        "n8n-nodes-base.if" => exec_if(node, &primary_items, node_outputs),
-        "n8n-nodes-base.switch" => exec_switch(node, &primary_items, node_outputs, max_items),
-        "n8n-nodes-base.filter" => exec_filter(node, &primary_items, node_outputs),
+        "n8n-nodes-base.set" | "n8n-nodes-base.editFields" => {
+            exec_set(node, &primary_items, node_outputs, meta)
+        }
+        "n8n-nodes-base.if" => exec_if(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.switch" => exec_switch(node, &primary_items, node_outputs, meta, max_items),
+        "n8n-nodes-base.filter" => exec_filter(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.sort" => exec_sort(node, &primary_items),
-        "n8n-nodes-base.limit" => exec_limit(node, &primary_items, node_outputs),
+        "n8n-nodes-base.limit" => exec_limit(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.removeDuplicates" => exec_remove_duplicates(node, &primary_items),
         "n8n-nodes-base.splitOut" => exec_split_out(node, &primary_items, max_items),
         "n8n-nodes-base.aggregate" => exec_aggregate(node, &primary_items),
         "n8n-nodes-base.merge" => exec_merge(node, inputs, max_items),
-        "n8n-nodes-base.httpRequest" => {
-            exec_http_request(node, &primary_items, node_outputs, &options.credentials)
+        "n8n-nodes-base.httpRequest" => exec_http_request(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+        ),
+        "n8n-nodes-base.stopAndError" => {
+            exec_stop_and_error(node, &primary_items, node_outputs, meta)
         }
-        "n8n-nodes-base.stopAndError" => exec_stop_and_error(node, &primary_items, node_outputs),
 
         // Any other trigger or unknown passthrough node
         other if other.to_ascii_lowercase().contains("trigger") => {
             Ok(NodeExecOutcome::single(primary_items))
         }
         _ => Ok(NodeExecOutcome::single(primary_items)),
+    }
+}
+
+fn exec_item_lists(
+    node: &WorkflowNode,
+    items: &[Value],
+    node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
+    max_items: usize,
+) -> Result<NodeExecOutcome, EngineError> {
+    let op = node
+        .parameters
+        .get("operation")
+        .and_then(Value::as_str)
+        .unwrap_or("splitOutItems");
+    match op {
+        "concatenateItems" | "aggregate" => exec_aggregate(node, items),
+        "sort" => exec_sort(node, items),
+        "limit" => exec_limit(node, items, node_outputs, meta),
+        "removeDuplicates" => exec_remove_duplicates(node, items),
+        "summarize" => exec_summarize(node, items),
+        _ => exec_split_out(node, items, max_items),
     }
 }
 
@@ -146,6 +224,7 @@ fn exec_set(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let dot_notation = params
@@ -167,15 +246,14 @@ fn exec_set(
     let include_mode = params.get("include").and_then(Value::as_str).unwrap_or("");
     let selected_fields = parse_field_list(params.get("includeFields"));
     let excluded_fields = parse_field_list(params.get("excludeFields"));
+    let set_mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
 
     let mut mapped = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
 
         let mut obj = if keep_only_set {
             Map::new()
@@ -196,6 +274,27 @@ fn exec_set(
         } else {
             item.as_object().cloned().unwrap_or_else(Map::new)
         };
+
+        // 0. Raw JSON output mode (`mode: "raw"`, `jsonOutput`)
+        if set_mode == "raw" {
+            if let Some(raw_json) = params.get("jsonOutput") {
+                let evaluated = evaluate_value(raw_json, &ctx)?;
+                let parsed = match evaluated {
+                    Value::String(ref s) => serde_json::from_str::<Value>(s).map_err(|e| {
+                        EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: format!("invalid jsonOutput in editFields/set: {e}"),
+                        }
+                    })?,
+                    other => other,
+                };
+                if let Some(rmap) = parsed.as_object() {
+                    for (rk, rv) in rmap {
+                        obj.insert(rk.clone(), rv.clone());
+                    }
+                }
+            }
+        }
 
         // 1. Set v3: parameters.assignments.assignments = [{ name, value, type }]
         if let Some(assignments) = params
@@ -301,16 +400,12 @@ fn exec_if(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let mut yes = Vec::new();
     let mut no = Vec::new();
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
         if evaluate_node_conditions(&node.parameters, &ctx)? {
             yes.push(item.clone());
         } else {
@@ -328,6 +423,7 @@ fn exec_switch(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
     max_items: usize,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
@@ -345,12 +441,7 @@ fn exec_switch(
         let mut branches = vec![Vec::new(); num_outputs];
         let output_expr = params.get("output").unwrap_or(&Value::Null);
         for (idx, item) in items.iter().enumerate() {
-            let ctx = ExprContext {
-                item,
-                items,
-                item_index: idx,
-                node_outputs,
-            };
+            let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
             let out_val = evaluate_value(output_expr, &ctx)?;
             let branch_idx = value_to_f64(&out_val) as usize;
             if let Some(bucket) = branches.get_mut(branch_idx) {
@@ -386,12 +477,7 @@ fn exec_switch(
         let mut emitted = 0usize;
 
         for (idx, item) in items.iter().enumerate() {
-            let ctx = ExprContext {
-                item,
-                items,
-                item_index: idx,
-                node_outputs,
-            };
+            let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
             let mut matched = false;
             for (rule_idx, rule) in v3_rules.iter().enumerate() {
                 let cond_block = rule.get("conditions").unwrap_or(&Value::Null);
@@ -486,12 +572,7 @@ fn exec_switch(
     let mut branches = vec![Vec::new(); total_outputs];
 
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
         let v1 = evaluate_value(raw_v1, &ctx)?;
         let mut matched = false;
         for (rule_idx, rule) in v1_rules.iter().enumerate() {
@@ -533,16 +614,12 @@ fn exec_filter(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let mut kept = Vec::new();
     let mut discarded = Vec::new();
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
         if evaluate_node_conditions(&node.parameters, &ctx)? {
             kept.push(item.clone());
         } else {
@@ -618,15 +695,17 @@ fn exec_limit(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let empty_item = Value::Null;
-    let ctx = ExprContext {
-        item: items.first().unwrap_or(&empty_item),
+    let ctx = ExprContext::new(
+        items.first().unwrap_or(&empty_item),
         items,
-        item_index: 0,
+        0,
         node_outputs,
-    };
+        meta,
+    );
     let max_items = match params.get("maxItems") {
         Some(v) => {
             let evaluated = evaluate_value(v, &ctx)?;
@@ -1186,14 +1265,25 @@ fn merge_json_objects(left: &Value, right: &Value) -> Value {
 // HTTP Request Node (real HTTP/1.1 + recording sink + continueOnFail/onError)
 // ============================================================================
 
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
 fn exec_http_request(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
     credentials: &BTreeMap<String, CredentialRecord>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
+    let max_tries = if node.retry_on_fail {
+        node.max_tries.unwrap_or(3).clamp(1, 10)
+    } else {
+        1
+    };
+    let base_wait_ms = node.wait_between_tries.unwrap_or(1000).min(10_000);
 
     let mut regular_out = Vec::new();
     let mut error_out = Vec::new();
@@ -1204,12 +1294,7 @@ fn exec_http_request(
     let injected_auth_headers = resolve_http_credential_headers(node, credentials);
 
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
 
         let method = match params.get("method") {
             Some(v) => value_to_string(&evaluate_value(v, &ctx)?),
@@ -1333,87 +1418,110 @@ fn exec_http_request(
             timeout_ms,
         };
 
-        match execute_http_request(&spec) {
-            Ok(resp) if resp.status < 400 || never_error => {
-                recorded.push(RecordedHttpRequest {
-                    node_name: node.name.clone(),
-                    item_index: idx,
-                    method: spec.method,
-                    url: spec.url,
-                    headers: logged_headers,
-                    query: spec.query,
-                    body: spec.body_json,
-                    status: Some(resp.status),
-                    response_body: Some(resp.body_json.clone()),
-                    error: None,
-                });
+        for attempt in 1..=max_tries {
+            match execute_http_request(&spec) {
+                Ok(resp) if resp.status < 400 || never_error => {
+                    recorded.push(RecordedHttpRequest {
+                        node_name: node.name.clone(),
+                        item_index: idx,
+                        method: spec.method.clone(),
+                        url: spec.url.clone(),
+                        headers: logged_headers.clone(),
+                        query: spec.query.clone(),
+                        body: spec.body_json.clone(),
+                        status: Some(resp.status),
+                        response_body: Some(resp.body_json.clone()),
+                        error: None,
+                    });
 
-                let out_item = if full_response {
-                    let mut m = Map::new();
-                    m.insert("statusCode".to_string(), Value::from(resp.status));
-                    let mut h_obj = Map::new();
-                    for (hk, hv) in resp.headers {
-                        h_obj.insert(hk, Value::String(hv));
+                    let out_item = if full_response {
+                        let mut m = Map::new();
+                        m.insert("statusCode".to_string(), Value::from(resp.status));
+                        let mut h_obj = Map::new();
+                        for (hk, hv) in resp.headers {
+                            h_obj.insert(hk, Value::String(hv));
+                        }
+                        m.insert("headers".to_string(), Value::Object(h_obj));
+                        m.insert("body".to_string(), resp.body_json);
+                        Value::Object(m)
+                    } else if resp.body_json.is_object() {
+                        resp.body_json
+                    } else {
+                        let mut m = Map::new();
+                        m.insert("data".to_string(), resp.body_json);
+                        Value::Object(m)
+                    };
+                    regular_out.push(out_item);
+                    break;
+                }
+                Ok(resp) => {
+                    let err_msg = format!("HTTP request failed with status {}", resp.status);
+                    recorded.push(RecordedHttpRequest {
+                        node_name: node.name.clone(),
+                        item_index: idx,
+                        method: spec.method.clone(),
+                        url: spec.url.clone(),
+                        headers: logged_headers.clone(),
+                        query: spec.query.clone(),
+                        body: spec.body_json.clone(),
+                        status: Some(resp.status),
+                        response_body: Some(resp.body_json),
+                        error: Some(err_msg.clone()),
+                    });
+                    if attempt < max_tries && is_retryable_http_status(resp.status) {
+                        let delay_ms = base_wait_ms
+                            .saturating_mul(1u64 << (attempt - 1).min(10))
+                            .min(30_000);
+                        if delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        continue;
                     }
-                    m.insert("headers".to_string(), Value::Object(h_obj));
-                    m.insert("body".to_string(), resp.body_json);
-                    Value::Object(m)
-                } else if resp.body_json.is_object() {
-                    resp.body_json
-                } else {
-                    let mut m = Map::new();
-                    m.insert("data".to_string(), resp.body_json);
-                    Value::Object(m)
-                };
-                regular_out.push(out_item);
-            }
-            Ok(resp) => {
-                let err_msg = format!("HTTP request failed with status {}", resp.status);
-                recorded.push(RecordedHttpRequest {
-                    node_name: node.name.clone(),
-                    item_index: idx,
-                    method: spec.method,
-                    url: spec.url,
-                    headers: logged_headers,
-                    query: spec.query,
-                    body: spec.body_json,
-                    status: Some(resp.status),
-                    response_body: Some(resp.body_json),
-                    error: Some(err_msg.clone()),
-                });
-                handle_item_error(
-                    node,
-                    on_error,
-                    idx,
-                    err_msg,
-                    &mut regular_out,
-                    &mut error_out,
-                    &mut errors,
-                )?;
-            }
-            Err(e) => {
-                let err_msg = e.to_string();
-                recorded.push(RecordedHttpRequest {
-                    node_name: node.name.clone(),
-                    item_index: idx,
-                    method: spec.method,
-                    url: spec.url,
-                    headers: logged_headers,
-                    query: spec.query,
-                    body: spec.body_json,
-                    status: None,
-                    response_body: None,
-                    error: Some(err_msg.clone()),
-                });
-                handle_item_error(
-                    node,
-                    on_error,
-                    idx,
-                    err_msg,
-                    &mut regular_out,
-                    &mut error_out,
-                    &mut errors,
-                )?;
+                    handle_item_error(
+                        node,
+                        on_error,
+                        idx,
+                        err_msg,
+                        &mut regular_out,
+                        &mut error_out,
+                        &mut errors,
+                    )?;
+                    break;
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    recorded.push(RecordedHttpRequest {
+                        node_name: node.name.clone(),
+                        item_index: idx,
+                        method: spec.method.clone(),
+                        url: spec.url.clone(),
+                        headers: logged_headers.clone(),
+                        query: spec.query.clone(),
+                        body: spec.body_json.clone(),
+                        status: None,
+                        response_body: None,
+                        error: Some(err_msg.clone()),
+                    });
+                    if attempt < max_tries {
+                        let delay_ms = base_wait_ms
+                            .saturating_mul(1u64 << (attempt - 1).min(10))
+                            .min(30_000);
+                        if delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        continue;
+                    }
+                    handle_item_error(
+                        node,
+                        on_error,
+                        idx,
+                        err_msg,
+                        &mut regular_out,
+                        &mut error_out,
+                        &mut errors,
+                    )?;
+                    break;
+                }
             }
         }
     }
@@ -1428,6 +1536,7 @@ fn exec_http_request(
         outputs,
         errors,
         http_requests: recorded,
+        sent_emails: Vec::new(),
         webhook_response: None,
     })
 }
@@ -1620,6 +1729,7 @@ fn exec_stop_and_error(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let on_error = node.effective_on_error();
     let raw_msg = node.parameters.get("errorMessage").unwrap_or(&Value::Null);
@@ -1644,12 +1754,7 @@ fn exec_stop_and_error(
         )?;
     } else {
         for (idx, item) in items.iter().enumerate() {
-            let ctx = ExprContext {
-                item,
-                items,
-                item_index: idx,
-                node_outputs,
-            };
+            let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
             let evaluated = evaluate_value(raw_msg, &ctx)?;
             let msg_str = value_to_string(&evaluated);
             let msg = if msg_str.is_empty() {
@@ -1679,6 +1784,7 @@ fn exec_stop_and_error(
         outputs,
         errors,
         http_requests: Vec::new(),
+        sent_emails: Vec::new(),
         webhook_response: None,
     })
 }

@@ -33,12 +33,12 @@ Verified locally via `./scripts/verify-parity.sh` and `./scripts/bench.sh`:
 
 | Metric | Result |
 |---|---|
-| **Recorded Parity Corpus** | **32 / 32 (100.0%)** across branching, expressions, transform, merge, ETL, loops, sandboxed JS Code node, sub-workflows, cron schedules, crypto/HMAC, DateTime, HTML/XML/CSV parsing, CompareDatasets, AES-256-GCM credentials, and live webhook server — see [PARITY.md](./PARITY.md) |
-| **Unit + Integration + Proptest Suite** | **49 / 49 passed** (~0.63 s), including property-based fuzzing of arbitrary expressions, arbitrary JS Code scripts, CSV round-trips, cyclic/diamond workflow graphs, and live `n8n-rs serve` CLI HTTP + SQLite integration |
-| **Safety & Guardrails** | `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `n8n_rs-core`, deterministic `BTreeMap`/`BTreeSet` outputs, hard `max_steps` / `max_node_runs` / `max_items` / `max_value_nodes` / `max_code_instructions` / `max_subworkflow_depth` execution guards |
-| **10,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **274.63 ms** (**36,413 items/sec**, 500 top orders verified) |
-| **100,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **3,333.66 ms** (**29,997 items/sec**, 500 top orders verified) |
-| **Full 32-Fixture Parity Suite** (incl. live HTTP mock + live webhook server + SQLite) | **10 iterations in 129.14 ms** (**12.91 ms / iteration**) |
+| **Recorded Parity Corpus** | **46 / 46 (100.0%)** across branching, expressions (`$env`/`$vars`/`$execution`/`$workflow`/`$binary`/Luxon `$now`/`$today`), transform, merge, ETL (`summarize`, `renameKeys`, `itemLists`), loops, sandboxed JS Code node, sub-workflows, `errorTrigger`/`errorWorkflow`, HTTP retry/backoff, SQL (`postgres`/`sqlite` parameterized queries), binary/gzip/PKZIP compression, Markdown/HTML/XML/CSV parsing, SMTP mock sink, JWT (`HS256`/`HS384`/`HS512`), AES-256-GCM credentials, HMAC-SHA256 webhook auth, and deterministic Cron scheduler — see [PARITY.md](./PARITY.md) |
+| **Unit + Integration + Proptest Suite** | **64 / 64 passed** (~8.21 s), including property-based fuzzing of arbitrary expressions, JS Code scripts, CSV/GZIP/ZIP round-trips, corrupted archives, SQL injection payloads, Markdown/Postgres-URL inputs, 16 MiB zip/gzip decompression-bomb DoS guards, JWT algorithm pinning, and live `n8n-rs serve` CLI HTTP + SQLite integration |
+| **Safety & Guardrails** | `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()` in `n8n_rs-core`, deterministic `BTreeMap`/`BTreeSet` outputs, constant-time HMAC/JWT/auth verification (`hmac::Mac::verify_slice` + `constant_time_eq`), hard 16 MiB decompression cap & 1,024 ZIP entry cap, plus `max_steps` / `max_node_runs` / `max_items` / `max_value_nodes` / `max_code_instructions` / `max_subworkflow_depth` execution guards |
+| **10,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **374.69 ms** (**26,689 items/sec**, 500 top orders verified) |
+| **100,000-Item ETL Throughput** (`Set+Expr → Filter → Sort → Limit → Aggregate`) | **3,076.99 ms** (**32,499 items/sec**, 500 top orders verified) |
+| **Full 46-Fixture Parity Suite** (incl. live HTTP mock, retry backoff, live HMAC webhook server, Cron ticks & SQLite) | **10 iterations in 750.17 ms** (**75.02 ms / iteration**) |
 
 ## Parity & Stability Verification Harness
 
@@ -46,20 +46,19 @@ Every feature in this repository is gated by a **differential parity harness** (
 
 - **Oracle:** Upstream n8n workflow JSON execution oracle comparing item-by-item output JSON, branching paths, expression resolution (`={{ $json... }}`), sandboxed JS Code outputs, encrypted credential wire delivery + log redaction, and live webhook server responses + SQLite persistence
 - **Modes:**
-  - `cargo run -p n8n_rs-parity -- verify` — runs the Rust engine against all 32 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
+  - `cargo run -p n8n_rs-parity -- verify` — runs the Rust engine against all 46 recorded fixtures & invariants, regenerates `PARITY.md` and `parity/parity-report.json`.
   - `cargo run -p n8n_rs-parity -- verify --live-oracle` — runs both the upstream oracle and the Rust binary side-by-side and diffs outputs/side-effects directly.
   - `./scripts/verify-parity.sh` — full local & CI quality gate (`fmt`, `clippy -D warnings`, unit/integration tests, `proptest` fuzzing, parity harness, release build).
-  - `./scripts/bench.sh` — reproducible latency and throughput benchmark on the 10k-item and 100k-item ETL workflows plus the full 32-fixture parity corpus.
+  - `./scripts/bench.sh` — reproducible latency and throughput benchmark on the 10k-item and 100k-item ETL workflows plus the full 46-fixture parity corpus.
 
 ### Parity Matrix Targets
 
 - [x] n8n workflow JSON schema parsing & validation (`nodes`, `connections`, `settings`, `pinData`, `staticData`, disabled passthrough)
-- [x] **28+ Built-in Core Nodes**: `manualTrigger`, `webhook`, `scheduleTrigger` (5-field cron matcher), `executeWorkflowTrigger`, `respondToWebhook`, `code` (sandboxed JS `runOnceForAllItems` & `runOnceForEachItem` + hard instruction budget), `executeWorkflow` (sub-workflow invocation + recursion depth guard), `set` (v3 + legacy), `if` (v1/v2), `switch` (v1/v2/v3 + expression + fallback), `filter`, `sort`, `limit`, `removeDuplicates`, `splitOut`, `aggregate`, `merge` (append/combine/chooseBranch), `compareDatasets` (4-way `inAOnly`/`same`/`different`/`inBOnly`), `splitInBatches`, `httpRequest`, `dateTime`, `crypto` (SHA-256/384/512, MD5, HMAC-SHA256, Base64), `html` (CSS selectors + table), `xml` (JSON <-> XML), `spreadsheetFile` / `extractFromFile` / `convertToFile` (RFC 4180 CSV), `wait`, `noOp`, `stopAndError`
-- [x] Expression evaluator parity (`={{ $json.field }}`, `$node["Name"].json`, `$('Name').item.json`, `$itemIndex`, `$items()`, `$now`, template interpolation, operators, string/array/Math/Object methods)
-- [x] SQLite execution history persistence (`workflows`, `executions`, `credentials`) + **AES-256-GCM encrypted credentials** (`N8N_ENCRYPTION_KEY`) safely injected into `httpRequest` Bearer/Basic/Header auth and redacted (`[REDACTED]`) in logs
-- [x] Live HTTP webhook & REST API server (`n8n-rs serve`): auto-registers webhook routes, honors `respondToWebhook` status/headers/body, persists executions to SQLite, exposes `/healthz`, `/api/v1/workflows`, `/api/v1/executions`
-- [x] Node error routing (`continueOnFail` / `onError`: `stopWorkflow`, `continueRegularOutput`, `continueErrorOutput`)
-- [ ] Retry/backoff execution (`retryOnFail`, `maxTries`, `waitBetweenTries`) & dedicated `errorWorkflow` dispatch
+- [x] **38+ Built-in Core Nodes** (44 node type aliases): `manualTrigger`, `webhook`, `scheduleTrigger` (5-field cron matcher + live scheduler), `executeWorkflowTrigger`, `errorTrigger`, `respondToWebhook`, `code` / `function` / `functionItem` (sandboxed JS `runOnceForAllItems` & `runOnceForEachItem` + hard instruction budget), `executeWorkflow` (sub-workflow invocation + recursion depth guard), `set` / `editFields` (v3 + legacy), `if` (v1/v2), `switch` (v1/v2/v3 + expression + fallback), `filter`, `sort`, `limit`, `removeDuplicates`, `splitOut`, `aggregate`, `summarize` (group-by aggregations), `renameKeys` (dot-path + regex), `itemLists`, `merge` (append/combine/chooseBranch), `compareDatasets` (4-way `inAOnly`/`same`/`different`/`inBOnly`), `splitInBatches`, `httpRequest` (retry/backoff on 429/5xx), `postgres` / `sqlite` (parameterized `$1`/named bindings, CRUD/upsert, URL parser), `convertToFile` (CSV/JSON/NDJSON/Text/Base64), `extractFromFile` / `spreadsheetFile`, `moveBinaryData`, `compression` (GZIP & PKZIP compress/decompress with 16 MiB bomb cap), `markdown` (Markdown <-> HTML), `emailSend` (SMTP mock sink), `jwt` (`HS256`/`HS384`/`HS512` sign/verify/decode + algorithm pinning + exp/nbf checks), `dateTime`, `crypto` (SHA-256/384/512, MD5, HMAC-SHA256, Base64), `html` (CSS selectors + table), `xml` (JSON <-> XML), `wait`, `noOp`, `stopAndError`
+- [x] Expression evaluator parity (`={{ $json.field }}`, `$node["Name"].json`, `$('Name').item.json`, `$itemIndex`, `$items()`, `$env`, `$vars`, `$execution`, `$workflow`, `$binary`, Luxon-style `$now`/`$today` `.plus()`/`.minus()`/`.toFormat()`/`.toISO()`, `.isEmpty()`, `.parseJson()`, `.toJsonString()`, template interpolation, operators, string/array/Math/Object methods)
+- [x] SQLite execution history persistence (`workflows`, `executions`, `credentials`) + **AES-256-GCM encrypted credentials** (`N8N_ENCRYPTION_KEY`) safely injected into `httpRequest`/SQL/JWT/Webhook auth and redacted (`[REDACTED]`) in logs
+- [x] Live HTTP webhook, Cron scheduler & REST API server (`n8n-rs serve`): auto-registers webhook routes with `basicAuth`/`headerAuth`/`hmacAuth` (GitHub & Stripe-style constant-time HMAC-SHA256), deterministic & background Cron runner, honors `respondToWebhook` status/headers/body, persists executions to SQLite, exposes `/healthz`, `/api/v1/workflows`, `/api/v1/executions`, `/api/v1/schedules`
+- [x] Node error routing (`continueOnFail` / `onError`: `stopWorkflow`, `continueRegularOutput`, `continueErrorOutput`), retry/backoff execution (`retryOnFail`, `maxTries`, `waitBetweenTries`), and dedicated `errorWorkflow` / `errorTrigger` dispatch
 - [ ] Optional Node.js fallback bridge for long-tail third-party community nodes
 
 See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
@@ -69,11 +68,11 @@ See [PARITY.md](./PARITY.md) for the live auto-generated scoreboard.
 ```text
 n8n-rs/
 ├── crates/
-│   ├── n8n_rs-core/     # Pure Rust engine, sandboxed JS Code node, 28+ nodes, SQLite + AES-256-GCM storage, live HTTP server, unit & proptest suites
+│   ├── n8n_rs-core/     # Pure Rust engine, sandboxed JS Code node, 38+ nodes, SQL/Binary/JWT/SMTP/Cron, SQLite + AES-256-GCM storage, live HTTP/HMAC webhook server, unit & proptest suites
 │   ├── n8n_rs-cli/      # Drop-in CLI binary (`n8n-rs execute|validate|serve|credentials`) + live serve integration tests
 │   └── n8n_rs-parity/   # Differential oracle runner, normalizers, PARITY.md generator, 10k/100k ETL benchmarks
 ├── parity/
-│   ├── manifest.json          # Fixture registry, categories, tolerances (32 cases)
+│   ├── manifest.json          # Fixture registry, categories, tolerances (46 cases)
 │   └── fixtures/              # Real inputs & golden oracle outputs
 ├── scripts/
 │   ├── verify-parity.sh       # Complete verification gate (used by CI & agents)

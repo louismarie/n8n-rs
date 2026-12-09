@@ -1,0 +1,98 @@
+{
+  "options": {
+    "now_override": "2026-01-15T10:30:00.000Z",
+    "execution_id": "exec-2026-0042",
+    "execution_mode": "webhook",
+    "env": {
+      "DEPLOY_REGION": "eu-west-1"
+    },
+    "vars": {
+      "taxRate": 0.2,
+      "brand": "AcmeCloud"
+    }
+  },
+  "workflow": {
+    "id": "wf-expr-helpers",
+    "name": "Expression Helpers & Luxon DateTime",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "AttachBinary",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "jsonToBinary",
+          "sourceKey": "rawNote",
+          "destinationKey": "doc",
+          "options": {
+            "fileName": "note.txt",
+            "mimeType": "text/plain",
+            "keepSource": true
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "ComputeHelpers",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              { "name": "execId", "value": "={{ $execution.id }}" },
+              { "name": "wfName", "value": "={{ $workflow.name }}" },
+              { "name": "region", "value": "={{ $env.DEPLOY_REGION }}" },
+              { "name": "brand", "value": "={{ $vars.brand }}" },
+              { "name": "binName", "value": "={{ $binary.doc.fileName }}" },
+              { "name": "nowIso", "value": "={{ $now.toISO() }}" },
+              { "name": "todayFmt", "value": "={{ $today.toFormat('yyyy-MM-dd') }}" },
+              { "name": "dueDate", "value": "={{ $now.plus({ days: 7 }).minus({ hours: 3 }).toFormat('yyyy-MM-dd HH:mm') }}" },
+              { "name": "emptyNote", "value": "={{ $json.emptyField.isEmpty() }}" },
+              { "name": "nonEmptyNote", "value": "={{ $json.rawNote.isEmpty() }}" },
+              { "name": "parsedRole", "value": "={{ $json.metaJson.parseJson().role }}" },
+              { "name": "serializedTags", "value": "={{ $json.tags.toJsonString() }}" }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "AttachBinary", "type": "main", "index": 0 }]] },
+      "AttachBinary": { "main": [[{ "node": "ComputeHelpers", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "rawNote": "Hello binary",
+      "emptyField": "",
+      "metaJson": "{\"role\":\"architect\",\"level\":5}",
+      "tags": ["rust", "n8n"]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ComputeHelpers": [[
+        {
+          "execId": "exec-2026-0042",
+          "wfName": "Expression Helpers & Luxon DateTime",
+          "region": "eu-west-1",
+          "brand": "AcmeCloud",
+          "binName": "note.txt",
+          "nowIso": "2026-01-15T10:30:00.000Z",
+          "todayFmt": "2026-01-15",
+          "dueDate": "2026-01-22 07:30",
+          "emptyNote": true,
+          "nonEmptyNote": false,
+          "parsedRole": "architect",
+          "serializedTags": "[\"rust\",\"n8n\"]"
+        }
+      ]]
+    }
+  }
+}

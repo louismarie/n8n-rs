@@ -1,0 +1,103 @@
+{
+  "workflow": {
+    "name": "RenameKeys -> EditFields -> ItemLists Pipeline",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SplitTags",
+        "type": "n8n-nodes-base.itemLists",
+        "parameters": {
+          "operation": "splitOutItems",
+          "fieldToSplitOut": "orders",
+          "include": "selectedOtherFields",
+          "fieldsToInclude": "account_id"
+        }
+      },
+      {
+        "id": "3",
+        "name": "RenameCols",
+        "type": "n8n-nodes-base.renameKeys",
+        "parameters": {
+          "keys": {
+            "key": [
+              { "currentKey": "account_id", "newKey": "accountId" },
+              { "currentKey": "meta.tier", "newKey": "tier" }
+            ]
+          },
+          "additionalOptions": {
+            "regexReplacements": {
+              "replacements": [
+                { "searchRegex": "^raw_", "replaceRegex": "" }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "EditRawFields",
+        "type": "n8n-nodes-base.editFields",
+        "parameters": {
+          "mode": "manual",
+          "includeOtherFields": true,
+          "assignments": {
+            "assignments": [
+              { "name": "score", "value": "={{ $json.amount * 2 }}", "type": "number" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "SortTop2",
+        "type": "n8n-nodes-base.itemLists",
+        "parameters": {
+          "operation": "sort",
+          "sortFieldsUi": {
+            "sortField": [{ "fieldName": "score", "order": "descending" }]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "LimitTop2",
+        "type": "n8n-nodes-base.itemLists",
+        "parameters": {
+          "operation": "limit",
+          "maxItems": 2
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "SplitTags", "type": "main", "index": 0 }]] },
+      "SplitTags": { "main": [[{ "node": "RenameCols", "type": "main", "index": 0 }]] },
+      "RenameCols": { "main": [[{ "node": "EditRawFields", "type": "main", "index": 0 }]] },
+      "EditRawFields": { "main": [[{ "node": "SortTop2", "type": "main", "index": 0 }]] },
+      "SortTop2": { "main": [[{ "node": "LimitTop2", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "account_id": "ACC-1",
+      "orders": [
+        { "raw_amount": 40, "meta": { "tier": "bronze" } },
+        { "raw_amount": 120, "meta": { "tier": "gold" } },
+        { "raw_amount": 90, "meta": { "tier": "silver" } }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "LimitTop2": [[
+        { "accountId": "ACC-1", "amount": 120, "meta": {}, "tier": "gold", "score": 240 },
+        { "accountId": "ACC-1", "amount": 90, "meta": {}, "tier": "silver", "score": 180 }
+      ]]
+    }
+  }
+}

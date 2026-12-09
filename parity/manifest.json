@@ -194,6 +194,90 @@
       "category": "flow",
       "description": "Wait node bounded timeInterval pause preserving items through pipeline",
       "fixture": "fixtures/32_wait_node_pipeline.json"
+    },
+    {
+      "id": "33_sql_parameterized_etl",
+      "category": "sql",
+      "description": "Postgres/SQLite parameterized SQL ($1 bindings) ETL with SQL-injection payload safely bound as literal data",
+      "fixture": "fixtures/33_sql_parameterized_etl.json"
+    },
+    {
+      "id": "34_binary_gzip_compression_roundtrip",
+      "category": "binary",
+      "description": "ConvertToFile (CSV -> item.binary) -> Compression (gzip compress + decompress) -> ExtractFromFile round-trip",
+      "fixture": "fixtures/34_binary_gzip_compression_roundtrip.json"
+    },
+    {
+      "id": "35_binary_zip_archive_roundtrip",
+      "category": "binary",
+      "description": "MoveBinaryData (jsonToBinary) -> Compression (PKZIP DEFLATE + CRC-32 compress + decompress) -> MoveBinaryData (binaryToJson)",
+      "fixture": "fixtures/35_binary_zip_archive_roundtrip.json"
+    },
+    {
+      "id": "36_summarize_groupby_aggregations",
+      "category": "etl",
+      "description": "Summarize group-by region with count, countUnique, sum, average, min, max, and concatenate aggregations",
+      "fixture": "fixtures/36_summarize_groupby_aggregations.json"
+    },
+    {
+      "id": "37_rename_keys_item_lists_edit_fields",
+      "category": "transform",
+      "description": "ItemLists (splitOut/sort/limit) + RenameKeys (dot-notation & regex) + EditFields pipeline",
+      "fixture": "fixtures/37_rename_keys_item_lists_edit_fields.json"
+    },
+    {
+      "id": "38_expression_helpers_luxon_env_vars",
+      "category": "expressions",
+      "description": "Expression helpers: $binary, $env, $vars, $execution.id, $workflow.name, $now/$today Luxon .plus/.minus/.toISO/.toFormat, .isEmpty(), .parseJson(), .toJsonString()",
+      "fixture": "fixtures/38_expression_helpers_luxon_env_vars.json"
+    },
+    {
+      "id": "39_error_trigger_workflow_routing",
+      "category": "error-handling",
+      "description": "Automatic settings.errorWorkflow dispatch to ErrorTrigger workflow recording incident alert via EmailSend",
+      "fixture": "fixtures/39_error_trigger_workflow_routing.json"
+    },
+    {
+      "id": "40_email_send_mock_sink_and_markdown_newsletter",
+      "category": "messaging",
+      "description": "Markdown <-> HTML newsletter pipeline with binary attachment recorded by EmailSend SMTP mock sink",
+      "fixture": "fixtures/40_email_send_mock_sink_and_markdown_newsletter.json"
+    },
+    {
+      "id": "41_jwt_hs256_sign_verify_auth",
+      "category": "security",
+      "description": "JWT HS256 sign with standard claims/expiresIn, verify valid token, and reject tampered signature via continueErrorOutput",
+      "fixture": "fixtures/41_jwt_hs256_sign_verify_auth.json"
+    },
+    {
+      "id": "42_http_request_retry_503_backoff",
+      "category": "http-io",
+      "description": "httpRequest retryOnFail exponential backoff against live mock HTTP server returning 503 -> 503 -> 200",
+      "fixture": "fixtures/42_http_request_retry_503_backoff.json"
+    },
+    {
+      "id": "43_webhook_hmac_sha256_auth",
+      "category": "security",
+      "description": "Live WebhookServer auth guard: X-Hub-Signature-256, Stripe-Signature, and BasicAuth returning 200 valid & 401 invalid",
+      "fixture": "fixtures/43_webhook_hmac_sha256_auth.json"
+    },
+    {
+      "id": "44_cron_scheduler_deterministic_tick",
+      "category": "scheduler",
+      "description": "Background Cron Trigger Runner evaluated with deterministic clock injection (dry-run + live execution + SQLite persistence)",
+      "fixture": "fixtures/44_cron_scheduler_deterministic_tick.json"
+    },
+    {
+      "id": "45_ecommerce_order_sync_10_node_saas",
+      "category": "saas-e2e",
+      "description": "10-node live E-Commerce Order Sync SaaS workflow: Webhook + HMAC-SHA256 -> EditFields -> IF -> Postgres Upsert -> HTTP Retry -> Switch -> Markdown -> EmailSend -> SQLite Audit -> RespondToWebhook",
+      "fixture": "fixtures/45_ecommerce_order_sync_10_node_saas.json"
+    },
+    {
+      "id": "46_postgres_url_and_named_bindings",
+      "category": "sql",
+      "description": "Postgres connection URI parser + named SQL parameter bindings (:status, :min_amount) -> Summarize revenue report",
+      "fixture": "fixtures/46_postgres_url_and_named_bindings.json"
     }
   ]
 }

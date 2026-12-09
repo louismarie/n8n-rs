@@ -351,6 +351,7 @@ fn live_webhook_server_get_post_rest_api_and_sqlite_history() {
         inline_workflows: vec![wf_get, wf_post],
         db_path: None,
         encryption_key: None,
+        ..ServerConfig::default()
     })
     .unwrap_or_else(|e| panic!("{e}"));
     let base = server.base_url();

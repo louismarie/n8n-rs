@@ -1,0 +1,235 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/crm/customer",
+      "sequence": [
+        { "status": 503, "status_text": "Service Unavailable", "body": { "error": "retry me" } },
+        { "status": 200, "status_text": "OK", "body": { "crmId": "CRM-881", "segment": "enterprise", "discountPct": 10 } }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "id": "wf-ecom-order-sync",
+    "name": "E-Commerce 10-Node Order Sync",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "OrderWebhook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "orders/sync",
+          "authentication": "hmacAuth",
+          "hmacSecret": "whsec_ecom_orders_2026"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ValidateOrder",
+        "type": "n8n-nodes-base.editFields",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              { "name": "orderId", "value": "={{ $json.body.orderId }}", "type": "string" },
+              { "name": "customerEmail", "value": "={{ $json.body.customerEmail }}", "type": "string" },
+              { "name": "sku", "value": "={{ $json.body.sku }}", "type": "string" },
+              { "name": "qty", "value": "={{ $json.body.qty }}", "type": "number" },
+              { "name": "subtotal", "value": "={{ $json.body.qty * $json.body.unitPrice }}", "type": "number" },
+              { "name": "hasEmail", "value": "={{ !$json.body.customerEmail.isEmpty() }}", "type": "boolean" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "CheckValid",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              { "leftValue": "={{ $json.hasEmail }}", "rightValue": true, "operator": { "type": "boolean", "operation": "equals" } },
+              { "leftValue": "={{ $json.subtotal }}", "rightValue": 0, "operator": { "type": "number", "operation": "gt" } }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "UpsertOrderSql",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://shop:secret@localhost:5432/ecom_live",
+          "operation": "upsert",
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS synced_orders (order_id TEXT PRIMARY KEY, email TEXT NOT NULL, sku TEXT NOT NULL, subtotal INTEGER NOT NULL)"
+          ],
+          "table": "synced_orders",
+          "matchingColumns": ["order_id"],
+          "columns": {
+            "value": {
+              "order_id": "={{ $json.orderId }}",
+              "email": "={{ $json.customerEmail }}",
+              "sku": "={{ $json.sku }}",
+              "subtotal": "={{ $json.subtotal }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "EnrichCustomerHttp",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 10,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/crm/customer",
+          "queryParameters": {
+            "parameters": [
+              { "name": "email", "value": "={{ $json.customerEmail }}" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "RouteSegment",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    { "leftValue": "={{ $json.segment }}", "rightValue": "enterprise", "operator": { "type": "string", "operation": "equals" } }
+                  ]
+                }
+              }
+            ]
+          },
+          "options": { "fallbackOutput": "extra" }
+        }
+      },
+      {
+        "id": "7",
+        "name": "RenderReceiptMd",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "=# Order {{ $node[\"ValidateOrder\"].json.orderId }} Confirmed\n\nSegment: **{{ $json.segment }}** ({{ $json.crmId }})",
+          "destinationKey": "receiptHtml"
+        }
+      },
+      {
+        "id": "8",
+        "name": "SendConfirmationEmail",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "orders@example.com",
+          "toEmail": "={{ $node[\"ValidateOrder\"].json.customerEmail }}",
+          "subject": "=Order {{ $node[\"ValidateOrder\"].json.orderId }} Confirmed",
+          "html": "={{ $json.receiptHtml }}"
+        }
+      },
+      {
+        "id": "9",
+        "name": "VerifySqlRow",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "database": "memory:ecom_live",
+          "operation": "executeQuery",
+          "query": "SELECT order_id, email, sku, subtotal FROM synced_orders WHERE order_id = $1",
+          "options": {
+            "queryReplacement": ["={{ $node[\"ValidateOrder\"].json.orderId }}"]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "RespondOrderSync",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 201,
+          "options": {
+            "responseHeaders": {
+              "entries": [
+                { "name": "X-Workflow-Engine", "value": "n8n-rs" }
+              ]
+            }
+          },
+          "responseBody": {
+            "status": "synced",
+            "orderId": "={{ $json.order_id }}",
+            "subtotal": "={{ $json.subtotal }}",
+            "crmId": "={{ $node[\"EnrichCustomerHttp\"].json.crmId }}",
+            "segment": "={{ $node[\"EnrichCustomerHttp\"].json.segment }}",
+            "emailMessageId": "={{ $node[\"SendConfirmationEmail\"].json.messageId }}"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "OrderWebhook": { "main": [[{ "node": "ValidateOrder", "type": "main", "index": 0 }]] },
+      "ValidateOrder": { "main": [[{ "node": "CheckValid", "type": "main", "index": 0 }]] },
+      "CheckValid": { "main": [[{ "node": "UpsertOrderSql", "type": "main", "index": 0 }], []] },
+      "UpsertOrderSql": { "main": [[{ "node": "EnrichCustomerHttp", "type": "main", "index": 0 }]] },
+      "EnrichCustomerHttp": { "main": [[{ "node": "RouteSegment", "type": "main", "index": 0 }]] },
+      "RouteSegment": { "main": [[{ "node": "RenderReceiptMd", "type": "main", "index": 0 }], []] },
+      "RenderReceiptMd": { "main": [[{ "node": "SendConfirmationEmail", "type": "main", "index": 0 }]] },
+      "SendConfirmationEmail": { "main": [[{ "node": "VerifySqlRow", "type": "main", "index": 0 }]] },
+      "VerifySqlRow": { "main": [[{ "node": "RespondOrderSync", "type": "main", "index": 0 }]] }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/orders/sync",
+      "headers": {
+        "X-Hub-Signature-256": "sha256=deadbeef"
+      },
+      "body": {
+        "customerEmail": "alice@example.com",
+        "orderId": "ORD-9001",
+        "qty": 3,
+        "sku": "PRO-ANNUAL",
+        "unitPrice": 150
+      },
+      "expected_status": 401
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/orders/sync",
+      "headers": {
+        "X-Hub-Signature-256": "sha256=2e1ffcceab6714c30e9648a0fa298e601cd9e89b85e2c02cb28bd0bd5d356573"
+      },
+      "body": {
+        "customerEmail": "alice@example.com",
+        "orderId": "ORD-9001",
+        "qty": 3,
+        "sku": "PRO-ANNUAL",
+        "unitPrice": 150
+      },
+      "expected_status": 201,
+      "expected_headers": {
+        "X-Workflow-Engine": "n8n-rs"
+      },
+      "expected_body": {
+        "status": "synced",
+        "orderId": "ORD-9001",
+        "subtotal": 450,
+        "crmId": "CRM-881",
+        "segment": "enterprise",
+        "emailMessageId": "<n8n-rs-sendconfirmationemail-0@localhost>"
+      }
+    }
+  ],
+  "expected_persisted_executions": 1
+}

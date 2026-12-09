@@ -1,5 +1,7 @@
 use crate::error::EngineError;
-use crate::expr::{evaluate_value, get_dot_path, value_to_f64, value_to_string, ExprContext};
+use crate::expr::{
+    evaluate_value, get_dot_path, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta,
+};
 use crate::nodes::NodeExecOutcome;
 use crate::workflow::WorkflowNode;
 use base64::Engine as _;
@@ -317,16 +319,12 @@ pub fn exec_respond_to_webhook(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let empty = Value::Null;
     let first_item = items.first().unwrap_or(&empty);
-    let ctx = ExprContext {
-        item: first_item,
-        items,
-        item_index: 0,
-        node_outputs,
-    };
+    let ctx = ExprContext::new(first_item, items, 0, node_outputs, meta);
 
     let respond_with = params
         .get("respondWith")
@@ -438,6 +436,7 @@ pub fn exec_date_time(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let operation = params
@@ -448,12 +447,7 @@ pub fn exec_date_time(
 
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
         let mut obj = item.as_object().cloned().unwrap_or_default();
         let output_field = params
             .get("outputFieldName")
@@ -608,7 +602,7 @@ pub fn exec_date_time(
     Ok(NodeExecOutcome::single(out))
 }
 
-fn parse_datetime_utc(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_datetime_utc(s: &str) -> Option<DateTime<Utc>> {
     let t = s.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Some(dt.with_timezone(&Utc));
@@ -655,7 +649,7 @@ fn parse_tz_offset(tz: Option<&str>) -> Option<FixedOffset> {
     FixedOffset::east_opt(secs)
 }
 
-fn format_utc_datetime_with_spec(dt: DateTime<Utc>, fmt: &str) -> String {
+pub(crate) fn format_utc_datetime_with_spec(dt: DateTime<Utc>, fmt: &str) -> String {
     match fmt {
         "iso" | "iso8601" | "ISO" => dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "yyyy-MM-dd" | "YYYY-MM-DD" => dt.format("%Y-%m-%d").to_string(),
@@ -709,7 +703,7 @@ fn format_datetime_with_spec(dt: DateTime<FixedOffset>, fmt: &str) -> String {
     }
 }
 
-fn shift_datetime(dt: DateTime<Utc>, amount: i64, unit: &str) -> DateTime<Utc> {
+pub(crate) fn shift_datetime(dt: DateTime<Utc>, amount: i64, unit: &str) -> DateTime<Utc> {
     match unit {
         "seconds" | "second" => dt + Duration::seconds(amount),
         "minutes" | "minute" => dt + Duration::minutes(amount),
@@ -744,6 +738,7 @@ pub fn exec_crypto(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let action = params
@@ -768,12 +763,7 @@ pub fn exec_crypto(
 
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let ctx = ExprContext {
-            item,
-            items,
-            item_index: idx,
-            node_outputs,
-        };
+        let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
         let mut obj = item.as_object().cloned().unwrap_or_default();
         let val_str = params
             .get("value")
@@ -1278,6 +1268,7 @@ pub fn exec_html(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let operation = params
@@ -1318,12 +1309,7 @@ pub fn exec_html(
         let mut out = Vec::with_capacity(items.len());
         let raw_tpl = params.get("html").unwrap_or(&Value::Null);
         for (idx, item) in items.iter().enumerate() {
-            let ctx = ExprContext {
-                item,
-                items,
-                item_index: idx,
-                node_outputs,
-            };
+            let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
             let rendered = value_to_string(&evaluate_value(raw_tpl, &ctx)?);
             let mut m = Map::new();
             m.insert("html".into(), Value::String(rendered));
@@ -1769,11 +1755,26 @@ pub fn exec_csv_node(
 
     let mut out = Vec::new();
     for item in items {
-        let raw_text = get_dot_path(item, src_prop)
-            .or_else(|| item.get("csv"))
-            .or_else(|| item.get("data"))
+        let decoded_binary = item
+            .get("binary")
+            .and_then(|b| b.get(src_prop))
+            .and_then(|e| e.get("data"))
             .and_then(Value::as_str)
-            .unwrap_or("");
+            .and_then(|b64| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()
+            })
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string());
+        let raw_text_owned = decoded_binary.unwrap_or_else(|| {
+            get_dot_path(item, src_prop)
+                .or_else(|| item.get("csv"))
+                .or_else(|| item.get("data"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        });
+        let raw_text = raw_text_owned.as_str();
         if op == "fromJson" {
             let parsed: Value =
                 serde_json::from_str(raw_text).map_err(|e| EngineError::NodeExecutionFailed {
@@ -1784,6 +1785,27 @@ pub fn exec_csv_node(
                 Value::Array(arr) => out.extend(arr),
                 other => out.push(other),
             }
+            continue;
+        }
+        if op == "fromNdjson" || op == "ndjson" {
+            for line in raw_text.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let parsed: Value =
+                    serde_json::from_str(t).map_err(|e| EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("invalid NDJSON line: {e}"),
+                    })?;
+                out.push(parsed);
+            }
+            continue;
+        }
+        if op == "text" {
+            let mut m = Map::new();
+            m.insert("data".to_string(), Value::String(raw_text.to_string()));
+            out.push(Value::Object(m));
             continue;
         }
         let rows = parse_csv(raw_text, delimiter);
@@ -1940,15 +1962,17 @@ pub fn exec_wait(
     node: &WorkflowNode,
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+    meta: Option<&ExprRuntimeMeta>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let empty = Value::Null;
-    let ctx = ExprContext {
-        item: items.first().unwrap_or(&empty),
+    let ctx = ExprContext::new(
+        items.first().unwrap_or(&empty),
         items,
-        item_index: 0,
+        0,
         node_outputs,
-    };
+        meta,
+    );
     let amount = params
         .get("amount")
         .map(|v| evaluate_value(v, &ctx))

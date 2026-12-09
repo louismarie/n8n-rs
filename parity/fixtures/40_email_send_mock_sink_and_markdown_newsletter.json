@@ -1,0 +1,98 @@
+{
+  "workflow": {
+    "name": "Markdown Newsletter Pipeline + SMTP Mock Sink",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RenderHtml",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "bodyMd",
+          "destinationKey": "bodyHtml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "BackToMd",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "htmlToMarkdown",
+          "html": "bodyHtml",
+          "destinationKey": "roundtripMd"
+        }
+      },
+      {
+        "id": "4",
+        "name": "AttachSummary",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "jsonToBinary",
+          "sourceKey": "bodyHtml",
+          "destinationKey": "newsletter",
+          "options": {
+            "fileName": "digest.html",
+            "mimeType": "text/html",
+            "keepSource": true
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "SendNewsletter",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "news@example.com",
+          "toEmail": "={{ $json.recipient }}",
+          "subject": "={{ $json.title }}",
+          "text": "={{ $json.roundtripMd }}",
+          "html": "={{ $json.bodyHtml }}",
+          "options": {
+            "attachments": "newsletter"
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "RenderHtml", "type": "main", "index": 0 }]] },
+      "RenderHtml": { "main": [[{ "node": "BackToMd", "type": "main", "index": 0 }]] },
+      "BackToMd": { "main": [[{ "node": "AttachSummary", "type": "main", "index": 0 }]] },
+      "AttachSummary": { "main": [[{ "node": "SendNewsletter", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    {
+      "recipient": "reader@example.com",
+      "title": "Weekly Rust Digest",
+      "bodyMd": "# Weekly Update\n\nShip **fast** with `n8n-rs` and [docs](https://example.com).\n\n- Zero unsafe\n- 45+ fixtures"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "RenderHtml": [[
+        {
+          "recipient": "reader@example.com",
+          "title": "Weekly Rust Digest",
+          "bodyMd": "# Weekly Update\n\nShip **fast** with `n8n-rs` and [docs](https://example.com).\n\n- Zero unsafe\n- 45+ fixtures",
+          "bodyHtml": "<h1>Weekly Update</h1>\n<p>Ship <strong>fast</strong> with <code>n8n-rs</code> and <a href=\"https://example.com\">docs</a>.</p>\n<ul><li>Zero unsafe</li><li>45+ fixtures</li></ul>"
+        }
+      ]]
+    },
+    "sent_emails": [
+      {
+        "from": "news@example.com",
+        "to": ["reader@example.com"],
+        "subject": "Weekly Rust Digest",
+        "html_contains": "<h1>Weekly Update</h1>",
+        "text_contains": "# Weekly Update",
+        "attachments": ["digest.html"]
+      }
+    ]
+  }
+}

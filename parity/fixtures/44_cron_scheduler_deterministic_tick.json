@@ -1,0 +1,86 @@
+{
+  "workflows": [
+    {
+      "id": "wf-hourly-sync",
+      "name": "Hourly Catalog Sync",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "EveryHour",
+          "type": "n8n-nodes-base.scheduleTrigger",
+          "parameters": {
+            "cronExpression": "0 * * * *"
+          }
+        },
+        {
+          "id": "2",
+          "name": "TagRun",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "assignments": {
+              "assignments": [
+                { "name": "job", "value": "hourly-sync" }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "EveryHour": { "main": [[{ "node": "TagRun", "type": "main", "index": 0 }]] }
+      }
+    },
+    {
+      "id": "wf-weekday-9am",
+      "name": "Weekday Morning Digest",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Weekday9am",
+          "type": "n8n-nodes-base.scheduleTrigger",
+          "parameters": {
+            "cronExpression": "0 9 * * MON-FRI"
+          }
+        },
+        {
+          "id": "2",
+          "name": "TagDigest",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "assignments": {
+              "assignments": [
+                { "name": "job", "value": "weekday-digest" }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "Weekday9am": { "main": [[{ "node": "TagDigest", "type": "main", "index": 0 }]] }
+      }
+    }
+  ],
+  "cron_scheduler_ticks": [
+    {
+      "timestamp": "2026-01-15T09:00:00Z",
+      "dry_run": true,
+      "expected_triggered": ["wf-hourly-sync", "wf-weekday-9am"]
+    },
+    {
+      "timestamp": "2026-01-15T09:00:00Z",
+      "dry_run": false,
+      "expected_triggered": ["wf-hourly-sync", "wf-weekday-9am"]
+    },
+    {
+      "timestamp": "2026-01-15T09:15:00Z",
+      "dry_run": false,
+      "expected_triggered": []
+    },
+    {
+      "timestamp": "2026-01-17T09:00:00Z",
+      "dry_run": false,
+      "expected_triggered": ["wf-hourly-sync"]
+    }
+  ]
+}

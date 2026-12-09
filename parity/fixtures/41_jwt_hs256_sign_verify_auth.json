@@ -1,0 +1,91 @@
+{
+  "options": {
+    "now_override": "2026-01-15T10:30:00.000Z"
+  },
+  "workflow": {
+    "name": "JWT HS256 Sign, Verify & Tamper Rejection",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SignJwt",
+        "type": "n8n-nodes-base.jwt",
+        "parameters": {
+          "operation": "sign",
+          "algorithm": "HS256",
+          "secret": "jwt_super_secret_2026",
+          "claimsJson": {
+            "sub": "={{ $json.userId }}",
+            "role": "={{ $json.role }}"
+          },
+          "options": {
+            "issuer": "auth.example.com",
+            "audience": "n8n-rs-api",
+            "expiresIn": 3600
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "VerifyValid",
+        "type": "n8n-nodes-base.jwt",
+        "parameters": {
+          "operation": "verify",
+          "algorithm": "HS256",
+          "secret": "jwt_super_secret_2026",
+          "token": "={{ $json.token }}"
+        }
+      },
+      {
+        "id": "4",
+        "name": "VerifyTampered",
+        "type": "n8n-nodes-base.jwt",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "operation": "verify",
+          "algorithm": "HS256",
+          "secret": "wrong_secret_key",
+          "token": "={{ $node[\"SignJwt\"].json.token }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "SignJwt", "type": "main", "index": 0 }]] },
+      "SignJwt": { "main": [[{ "node": "VerifyValid", "type": "main", "index": 0 }]] },
+      "VerifyValid": { "main": [[{ "node": "VerifyTampered", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "userId": "user-42", "role": "admin" }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": ["invalid JWT signature"],
+    "node_outputs": {
+      "SignJwt": [[
+        {
+          "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhdWQiOiJuOG4tcnMtYXBpIiwiZXhwIjoxNzY4NDc2NjAwLCJpYXQiOjE3Njg0NzMwMDAsImlzcyI6ImF1dGguZXhhbXBsZS5jb20iLCJyb2xlIjoiYWRtaW4iLCJzdWIiOiJ1c2VyLTQyIn0.1kRnV03POsMWp6voy4ki0cHPrM9IKiFvYYCBXslM9kU"
+        }
+      ]],
+      "VerifyValid": [[
+        {
+          "valid": true,
+          "header": { "alg": "HS256", "typ": "JWT" },
+          "payload": {
+            "aud": "n8n-rs-api",
+            "exp": 1768476600,
+            "iat": 1768473000,
+            "iss": "auth.example.com",
+            "role": "admin",
+            "sub": "user-42"
+          }
+        }
+      ]]
+    }
+  }
+}

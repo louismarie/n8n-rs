@@ -1,0 +1,68 @@
+{
+  "workflow": {
+    "name": "Summarize Group-By Aggregations",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SummarizeByRegion",
+        "type": "n8n-nodes-base.summarize",
+        "parameters": {
+          "fieldsToSplitBy": "region",
+          "fieldsToSummarize": {
+            "values": [
+              { "aggregation": "count", "field": "id" },
+              { "aggregation": "countUnique", "field": "sku" },
+              { "aggregation": "sum", "field": "amount" },
+              { "aggregation": "average", "field": "amount" },
+              { "aggregation": "min", "field": "amount" },
+              { "aggregation": "max", "field": "amount" },
+              { "aggregation": "concatenate", "field": "sku", "separateBy": "comma" }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "SummarizeByRegion", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "id": 1, "region": "EU", "sku": "PRO", "amount": 100 },
+    { "id": 2, "region": "EU", "sku": "PRO", "amount": 200 },
+    { "id": 3, "region": "EU", "sku": "ENT", "amount": 300 },
+    { "id": 4, "region": "US", "sku": "STD", "amount": 50 },
+    { "id": 5, "region": "US", "sku": "ENT", "amount": 150 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SummarizeByRegion": [[
+        {
+          "region": "EU",
+          "count_id": 3,
+          "count_unique_sku": 2,
+          "sum_amount": 600,
+          "average_amount": 200,
+          "min_amount": 100,
+          "max_amount": 300,
+          "concatenated_sku": "PRO,PRO,ENT"
+        },
+        {
+          "region": "US",
+          "count_id": 2,
+          "count_unique_sku": 2,
+          "sum_amount": 200,
+          "average_amount": 100,
+          "min_amount": 50,
+          "max_amount": 150,
+          "concatenated_sku": "STD,ENT"
+        }
+      ]]
+    }
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "workflow": {
+    "name": "Postgres Named Bindings -> Summarize Revenue Report",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SeedInvoices",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgresql://billing:pw@pg.internal:5432/revenue_db",
+          "operation": "executeQuery",
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS invoices (id TEXT PRIMARY KEY, plan TEXT NOT NULL, status TEXT NOT NULL, amount INTEGER NOT NULL)"
+          ],
+          "query": "INSERT INTO invoices (id, plan, status, amount) VALUES (:id, :plan, :status, :amount)",
+          "params": {
+            "id": "={{ $json.id }}",
+            "plan": "={{ $json.plan }}",
+            "status": "={{ $json.status }}",
+            "amount": "={{ $json.amount }}"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "QueryPaid",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgresql://billing:pw@pg.internal:5432/revenue_db",
+          "operation": "executeQuery",
+          "options": { "executeOnce": true },
+          "query": "SELECT id, plan, amount FROM invoices WHERE status = :status AND amount >= :min_amount ORDER BY id ASC",
+          "params": {
+            "status": "paid",
+            "min_amount": 100
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "SummarizeRevenue",
+        "type": "n8n-nodes-base.summarize",
+        "parameters": {
+          "fieldsToSplitBy": "plan",
+          "fieldsToSummarize": {
+            "values": [
+              { "aggregation": "count", "field": "id" },
+              { "aggregation": "sum", "field": "amount" }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "SeedInvoices", "type": "main", "index": 0 }]] },
+      "SeedInvoices": { "main": [[{ "node": "QueryPaid", "type": "main", "index": 0 }]] },
+      "QueryPaid": { "main": [[{ "node": "SummarizeRevenue", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "id": "INV-1", "plan": "pro", "status": "paid", "amount": 150 },
+    { "id": "INV-2", "plan": "pro", "status": "paid", "amount": 250 },
+    { "id": "INV-3", "plan": "starter", "status": "paid", "amount": 49 },
+    { "id": "INV-4", "plan": "enterprise", "status": "paid", "amount": 900 },
+    { "id": "INV-5", "plan": "enterprise", "status": "void", "amount": 900 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SummarizeRevenue": [[
+        { "plan": "enterprise", "count_id": 1, "sum_amount": 900 },
+        { "plan": "pro", "count_id": 2, "sum_amount": 400 }
+      ]]
+    }
+  }
+}

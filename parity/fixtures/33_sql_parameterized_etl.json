@@ -1,0 +1,80 @@
+{
+  "workflow": {
+    "name": "SQL Parameterized ETL & Injection Guard",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "InsertOrders",
+        "type": "n8n-nodes-base.postgres",
+        "parameters": {
+          "connectionString": "postgres://app:pass@db.internal:5432/orders_db?sslmode=require",
+          "operation": "executeQuery",
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, customer TEXT NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL)"
+          ],
+          "query": "INSERT INTO orders (id, customer, amount, status) VALUES ($1, $2, $3, $4)",
+          "options": {
+            "queryReplacement": [
+              "={{ $json.id }}",
+              "={{ $json.customer }}",
+              "={{ $json.amount }}",
+              "={{ $json.status }}"
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "PromoteFirstOrder",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "database": "memory:orders_db",
+          "operation": "executeQuery",
+          "options": {
+            "executeOnce": true,
+            "queryReplacement": ["vip", "ORD-1"]
+          },
+          "query": "UPDATE orders SET status = $1 WHERE id = $2"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SelectAllOrders",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "database": "memory:orders_db",
+          "operation": "executeQuery",
+          "options": {
+            "executeOnce": true,
+            "queryReplacement": [100]
+          },
+          "query": "SELECT id, customer, amount, status FROM orders WHERE amount >= $1 ORDER BY id ASC"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "InsertOrders", "type": "main", "index": 0 }]] },
+      "InsertOrders": { "main": [[{ "node": "PromoteFirstOrder", "type": "main", "index": 0 }]] },
+      "PromoteFirstOrder": { "main": [[{ "node": "SelectAllOrders", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "id": "ORD-1", "customer": "Alice", "amount": 250, "status": "new" },
+    { "id": "ORD-2", "customer": "'; DROP TABLE orders; --", "amount": 175, "status": "new" },
+    { "id": "ORD-3", "customer": "Bob", "amount": 50, "status": "new" }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SelectAllOrders": [[
+        { "id": "ORD-1", "customer": "Alice", "amount": 250, "status": "vip" },
+        { "id": "ORD-2", "customer": "'; DROP TABLE orders; --", "amount": 175, "status": "new" }
+      ]]
+    }
+  }
+}

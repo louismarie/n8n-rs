@@ -1,0 +1,103 @@
+{
+  "options": {
+    "execution_id": "exec-fail-77"
+  },
+  "error_workflows": {
+    "wf-error-handler": {
+      "id": "wf-error-handler",
+      "name": "Global Incident Handler",
+      "active": true,
+      "nodes": [
+        {
+          "id": "e1",
+          "name": "OnWorkflowError",
+          "type": "n8n-nodes-base.errorTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "e2",
+          "name": "FormatAlert",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "assignments": {
+              "assignments": [
+                { "name": "failedWorkflow", "value": "={{ $json.workflow.name }}" },
+                { "name": "failedNode", "value": "={{ $json.execution.lastNodeExecuted }}" },
+                { "name": "reason", "value": "={{ $json.execution.error.message }}" },
+                { "name": "execId", "value": "={{ $json.execution.id }}" }
+              ]
+            }
+          }
+        },
+        {
+          "id": "e3",
+          "name": "NotifyOncall",
+          "type": "n8n-nodes-base.emailSend",
+          "parameters": {
+            "fromEmail": "alerts@example.com",
+            "toEmail": "oncall@example.com",
+            "subject": "=[ALERT] {{ $json.failedWorkflow }} failed at {{ $json.failedNode }}",
+            "text": "=Execution {{ $json.execId }} failed: {{ $json.reason }}"
+          }
+        }
+      ],
+      "connections": {
+        "OnWorkflowError": { "main": [[{ "node": "FormatAlert", "type": "main", "index": 0 }]] },
+        "FormatAlert": { "main": [[{ "node": "NotifyOncall", "type": "main", "index": 0 }]] }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-billing-sync",
+    "name": "Billing Sync Pipeline",
+    "active": true,
+    "settings": {
+      "errorWorkflow": "wf-error-handler"
+    },
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ValidateInvoice",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "=Negative invoice amount for {{ $json.invoiceId }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "ValidateInvoice", "type": "main", "index": 0 }]] }
+    }
+  },
+  "input_items": [
+    { "invoiceId": "INV-404", "amount": -50 }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": ["Negative invoice amount for INV-404"],
+    "error_workflow_outputs": {
+      "FormatAlert": [[
+        {
+          "failedWorkflow": "Billing Sync Pipeline",
+          "failedNode": "ValidateInvoice",
+          "reason": "node 'ValidateInvoice' execution failed: Negative invoice amount for INV-404",
+          "execId": "exec-fail-77"
+        }
+      ]]
+    },
+    "error_workflow_emails": [
+      {
+        "from": "alerts@example.com",
+        "to": ["oncall@example.com"],
+        "subject": "[ALERT] Billing Sync Pipeline failed at ValidateInvoice",
+        "text_contains": "Execution exec-fail-77 failed"
+      }
+    ]
+  }
+}

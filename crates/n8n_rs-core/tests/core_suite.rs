@@ -136,6 +136,7 @@ fn expr_node_reference_item_index_and_items_length() {
         items: &items,
         item_index: 1,
         node_outputs: &nodes,
+        meta: None,
     };
 
     assert_eq!(
