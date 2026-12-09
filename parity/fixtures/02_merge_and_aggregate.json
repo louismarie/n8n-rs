@@ -1,0 +1,87 @@
+{
+  "workflow": {
+    "name": "Merge Flow",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "TagA",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "branch": "A"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "TagB",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "branch": "B"
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "Join",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "TagA",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "TagB",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagA": {
+        "main": [
+          [
+            {
+              "node": "Join",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagB": {
+        "main": [
+          [
+            {
+              "node": "Join",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "k": 1
+    }
+  ],
+  "expected_merged_count": 2
+}

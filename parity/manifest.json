@@ -1,0 +1,17 @@
+{
+  "repo": "n8n-rs",
+  "upstream": "n8n-io/n8n (TypeScript/Node.js)",
+  "oracle_cmd": "n8n execute --file workflow.json",
+  "cases": [
+    {
+      "id": "01_set_and_if_branching",
+      "description": "Manual trigger -> Set node -> IF node splitting true/false outputs",
+      "fixture": "fixtures/01_set_and_if_branching.json"
+    },
+    {
+      "id": "02_merge_and_aggregate",
+      "description": "Parallel branches merged in deterministic order",
+      "fixture": "fixtures/02_merge_and_aggregate.json"
+    }
+  ]
+}

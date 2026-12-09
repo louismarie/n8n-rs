@@ -1,0 +1,13 @@
+[package]
+name = "n8n_rs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "n8n-rs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true

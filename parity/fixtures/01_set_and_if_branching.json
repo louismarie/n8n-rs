@@ -1,0 +1,72 @@
+{
+  "workflow": {
+    "name": "Order Router",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Normalize",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "tier": "={{ $json.amount >= 100 ? 'vip' : 'std' }}"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "IsVIP",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "field": "tier",
+          "equals": "vip"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Normalize",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Normalize": {
+        "main": [
+          [
+            {
+              "node": "IsVIP",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1,
+      "amount": 250
+    },
+    {
+      "id": 2,
+      "amount": 40
+    }
+  ],
+  "expected_true_ids": [
+    1
+  ],
+  "expected_false_ids": [
+    2
+  ]
+}

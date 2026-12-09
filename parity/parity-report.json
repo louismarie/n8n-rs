@@ -1,0 +1,24 @@
+{
+  "repo": "n8n-rs",
+  "upstream": "n8n-io/n8n (TypeScript/Node.js)",
+  "passed": 2,
+  "total": 2,
+  "pass_rate_pct": 100.0,
+  "live_oracle": false,
+  "cases": [
+    {
+      "id": "01_set_and_if_branching",
+      "description": "Manual trigger -> Set node -> IF node splitting true/false outputs",
+      "passed": true,
+      "elapsed_us": 141,
+      "detail": "3 nodes executed"
+    },
+    {
+      "id": "02_merge_and_aggregate",
+      "description": "Parallel branches merged in deterministic order",
+      "passed": true,
+      "elapsed_us": 96,
+      "detail": "4 nodes executed"
+    }
+  ]
+}
