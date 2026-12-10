@@ -1,0 +1,85 @@
+{
+  "workflow": {
+    "id": "wf-tpl-escape",
+    "name": "Handlebars Escaping",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Render",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "template": "<p>Hello {{user.name}}!{{! hidden comment }}</p><div>{{{trustedHtml}}}</div>",
+          "destinationKey": "html"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Pick",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "html",
+                "value": "={{ $json.html }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Render",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Render": {
+        "main": [
+          [
+            {
+              "node": "Pick",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "user": {
+        "name": "<script>alert(\"xss\")</script> & 'co'"
+      },
+      "trustedHtml": "<strong>OK</strong>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Pick": [
+        [
+          {
+            "html": "<p>Hello &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; &#x27;co&#x27;!</p><div><strong>OK</strong></div>"
+          }
+        ]
+      ]
+    }
+  }
+}

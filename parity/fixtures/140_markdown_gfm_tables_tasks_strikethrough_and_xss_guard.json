@@ -1,0 +1,83 @@
+{
+  "workflow": {
+    "id": "wf-md-gfm",
+    "name": "Markdown GFM & XSS Guard",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Md",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "md",
+          "destinationKey": "html"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Pick",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "html",
+                "value": "={{ $json.html }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Md",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Md": {
+        "main": [
+          [
+            {
+              "node": "Pick",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "md": "| SKU | Price |\n| --- | --- |\n| A1 | ~~20~~ **15** |\n\n- [x] Done\n- [ ] Todo\n\n[click](javascript:alert(1))"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Pick": [
+        [
+          {
+            "html": "<table><thead><tr><th>SKU</th><th>Price</th></tr></thead><tbody><tr><td>A1</td><td><del>20</del> <strong>15</strong></td></tr></tbody></table>\n<ul><li><input type=\"checkbox\" checked disabled /> Done</li><li><input type=\"checkbox\" disabled /> Todo</li></ul>\n<p><a href=\"#\">click</a></p>"
+          }
+        ]
+      ]
+    }
+  }
+}

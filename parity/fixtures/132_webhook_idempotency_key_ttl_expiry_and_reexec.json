@@ -1,0 +1,119 @@
+{
+  "workflow": {
+    "id": "wf-idem-ttl",
+    "name": "Idempotent TTL Webhook",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "orders/submit",
+          "idempotencyTtlSeconds": 60
+        }
+      },
+      {
+        "id": "2",
+        "name": "CallBackend",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/submit"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "CallBackend",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "server_now_override_unix": 1770000000,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/submit",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "seq": 1
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "seq": 2
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "expected_persisted_executions": 2,
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/orders/submit",
+      "headers": {
+        "Idempotency-Key": "ttl-key-1"
+      },
+      "body": {
+        "order": "A"
+      },
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "false"
+      },
+      "expected_body": {
+        "seq": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/orders/submit",
+      "advance_clock_secs": 30,
+      "headers": {
+        "Idempotency-Key": "ttl-key-1"
+      },
+      "body": {
+        "order": "A"
+      },
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "true"
+      },
+      "expected_body": {
+        "seq": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/orders/submit",
+      "advance_clock_secs": 31,
+      "headers": {
+        "Idempotency-Key": "ttl-key-1"
+      },
+      "body": {
+        "order": "A"
+      },
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "false"
+      },
+      "expected_body": {
+        "seq": 2
+      }
+    }
+  ]
+}

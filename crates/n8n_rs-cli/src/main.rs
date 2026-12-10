@@ -2,8 +2,8 @@
 
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    execute_workflow_with_options, parse_workflow, validate_workflow, CredentialCipher,
-    ExecutionOptions, ServerConfig, Storage, WebhookServer,
+    compute_workflow_diff, execute_workflow_with_options, parse_workflow, validate_workflow,
+    CredentialCipher, ExecutionOptions, ServerConfig, Storage, WebhookServer, DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
 use std::fs;
@@ -94,6 +94,146 @@ enum Command {
     Dlq {
         #[command(subcommand)]
         action: DlqAction,
+    },
+
+    /// Manage immutable workflow revisions, semantic diffs, rollbacks, and audit trails
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WorkflowAction {
+    /// Save a workflow JSON file as a new immutable revision in SQLite WAL
+    Save {
+        /// Path to the n8n workflow JSON file
+        #[arg(long)]
+        file: PathBuf,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Revision author identity
+        #[arg(long, default_value = "cli")]
+        author: String,
+
+        /// Commit/change message
+        #[arg(long, default_value = "")]
+        message: String,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List immutable revision history for a workflow
+    History {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Maximum revisions to display
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compute a semantic node/edge/parameter diff (flagging breaking trigger/webhook/credential changes)
+    Diff {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Source revision version number
+        #[arg(long)]
+        from: u64,
+
+        /// Target revision version number (mutually exclusive with --to-file)
+        #[arg(long)]
+        to: Option<u64>,
+
+        /// Optional candidate workflow JSON file to diff against --from
+        #[arg(long)]
+        to_file: Option<PathBuf>,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Roll back a workflow to an earlier immutable revision with full audit trail
+    Rollback {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Target historical revision version number to restore
+        #[arg(long)]
+        to: u64,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Actor performing the rollback
+        #[arg(long, default_value = "cli")]
+        author: String,
+
+        /// Audit reason for rollback
+        #[arg(long, default_value = "")]
+        reason: String,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show immutable save/deploy/rollback audit trail for a workflow
+    Audit {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Maximum audit entries to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -404,9 +544,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Workflow { action }) => match run_workflow_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, or `n8n-rs dlq`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -573,6 +720,224 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
                     .error_message
                     .unwrap_or_else(|| format!("DLQ replay '{id}' failed")))
             }
+        }
+    }
+}
+
+fn run_workflow_cmd(action: WorkflowAction) -> Result<(), String> {
+    match action {
+        WorkflowAction::Save {
+            file,
+            db,
+            tenant,
+            author,
+            message,
+            json,
+        } => {
+            let raw = fs::read_to_string(&file)
+                .map_err(|e| format!("failed to read workflow '{}': {e}", file.display()))?;
+            let wf = parse_workflow(&raw)
+                .map_err(|e| format!("failed to parse workflow '{}': {e}", file.display()))?;
+            let report = validate_workflow(&wf);
+            if !report.valid {
+                return Err(format!(
+                    "workflow validation failed: {}",
+                    report.errors.join("; ")
+                ));
+            }
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let rev = storage
+                .save_workflow_revision_for_tenant(&tenant, &wf, &author, &message)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&rev)
+                    .map_err(|e| format!("failed serializing revision: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Saved workflow '{}' (tenant={}) revision v{} sha256={}",
+                    rev.workflow_id,
+                    rev.tenant_id,
+                    rev.version,
+                    &rev.sha256[..rev.sha256.len().min(12)]
+                );
+            }
+            Ok(())
+        }
+        WorkflowAction::History {
+            workflow_id,
+            db,
+            tenant,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let revs = storage
+                .list_workflow_revisions_for_tenant(&tenant, &workflow_id, limit)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&revs)
+                    .map_err(|e| format!("failed serializing history: {e}"))?;
+                println!("{out}");
+            } else if revs.is_empty() {
+                println!("No revisions found for workflow '{workflow_id}' (tenant={tenant}).");
+            } else {
+                for r in &revs {
+                    let rb_tag = if let Some(from_v) = r.rollback_from_version {
+                        format!(" [rollback->v{from_v}]")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "v{}  {}  author={}  sha256={}  msg='{}'{}",
+                        r.version,
+                        r.created_at,
+                        r.author,
+                        &r.sha256[..r.sha256.len().min(12)],
+                        r.message,
+                        rb_tag
+                    );
+                }
+            }
+            Ok(())
+        }
+        WorkflowAction::Diff {
+            workflow_id,
+            from,
+            to,
+            to_file,
+            db,
+            tenant,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let diff = match (to, to_file) {
+                (Some(to_ver), None) => storage
+                    .diff_workflow_revisions_for_tenant(&tenant, &workflow_id, from, to_ver)
+                    .map_err(|e| e.to_string())?,
+                (None, Some(path)) => {
+                    let rev_a = storage
+                        .get_workflow_revision_for_tenant(&tenant, &workflow_id, from)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            format!("workflow '{workflow_id}' revision v{from} not found")
+                        })?;
+                    let wf_a = parse_workflow(&rev_a.json).map_err(|e| e.to_string())?;
+                    let raw_b = fs::read_to_string(&path).map_err(|e| {
+                        format!(
+                            "failed reading candidate workflow '{}': {e}",
+                            path.display()
+                        )
+                    })?;
+                    let wf_b = parse_workflow(&raw_b).map_err(|e| e.to_string())?;
+                    let mut d = compute_workflow_diff(&wf_a, &wf_b);
+                    d.from_version = Some(from);
+                    d
+                }
+                _ => {
+                    return Err("specify exactly one of --to <version> or --to-file <path>".into());
+                }
+            };
+            if json {
+                let out = serde_json::to_string_pretty(&diff)
+                    .map_err(|e| format!("failed serializing diff: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Diff for '{}' (v{} -> {}): {}",
+                    workflow_id,
+                    from,
+                    diff.to_version
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "file".to_string()),
+                    diff.summary
+                );
+                for n in &diff.nodes_added {
+                    println!("  + node '{}' ({})", n.name, n.node_type);
+                }
+                for n in &diff.nodes_removed {
+                    println!("  - node '{}' ({})", n.name, n.node_type);
+                }
+                for n in &diff.nodes_modified {
+                    println!(
+                        "  ~ node '{}' (params={}, creds={})",
+                        n.node_name,
+                        n.parameter_changes.len(),
+                        n.credential_changes.len()
+                    );
+                }
+                for bc in &diff.breaking_changes {
+                    println!(
+                        "  ! BREAKING [{:?}] {}: {}",
+                        bc.kind, bc.node_name, bc.description
+                    );
+                }
+            }
+            Ok(())
+        }
+        WorkflowAction::Rollback {
+            workflow_id,
+            to,
+            db,
+            tenant,
+            author,
+            reason,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let outcome = storage
+                .rollback_workflow_for_tenant(&tenant, &workflow_id, to, &author, &reason)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&outcome)
+                    .map_err(|e| format!("failed serializing rollback outcome: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Rolled back '{}' (tenant={}) from v{} to v{} -> new immutable revision v{} (reason='{}')",
+                    outcome.workflow_id,
+                    outcome.tenant_id,
+                    outcome.previous_version,
+                    outcome.target_version,
+                    outcome.new_version,
+                    outcome.reason
+                );
+            }
+            Ok(())
+        }
+        WorkflowAction::Audit {
+            workflow_id,
+            db,
+            tenant,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let records = storage
+                .list_workflow_audit_for_tenant(&tenant, &workflow_id, limit)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&records)
+                    .map_err(|e| format!("failed serializing audit trail: {e}"))?;
+                println!("{out}");
+            } else if records.is_empty() {
+                println!("No audit entries for workflow '{workflow_id}' (tenant={tenant}).");
+            } else {
+                for a in &records {
+                    println!(
+                        "#{} {} action={} v{}->v{} actor={} breaking={} reason='{}'",
+                        a.id,
+                        a.created_at,
+                        a.action,
+                        a.from_version.unwrap_or(0),
+                        a.to_version,
+                        a.actor,
+                        a.breaking_changes.len(),
+                        a.reason
+                    );
+                }
+            }
+            Ok(())
         }
     }
 }

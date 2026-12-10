@@ -1,0 +1,200 @@
+{
+  "tenant_tokens": [
+    {
+      "token": "tok_a_admin",
+      "tenant_id": "tenant-a",
+      "role": "admin",
+      "subject": "alice"
+    },
+    {
+      "token": "tok_b_admin",
+      "tenant_id": "tenant-b",
+      "role": "admin",
+      "subject": "bob"
+    }
+  ],
+  "tenant_workflows": {
+    "tenant-a": [
+      {
+        "id": "wf-alpha",
+        "name": "Tenant Alpha Pipeline",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "run"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Out",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "owner",
+                    "value": "tenant-a",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Out",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ],
+    "tenant-b": [
+      {
+        "id": "wf-beta",
+        "name": "Tenant Beta Secret Pipeline",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "beta-only"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Out",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "owner",
+                    "value": "tenant-b-confidential",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Out",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-alpha"
+      ],
+      "expected_body_not_contains": [
+        "wf-beta",
+        "Beta"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-beta",
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "expected_status": 404,
+      "expected_body_not_contains": [
+        "tenant-b-confidential"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/tenant-b/beta-only",
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "body": {},
+      "expected_status": 403,
+      "expected_body_not_contains": [
+        "tenant-b-confidential"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/beta-only",
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "body": {},
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/beta-only",
+      "headers": {
+        "Authorization": "Bearer tok_b_admin"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "owner": "tenant-b-confidential"
+      }
+    },
+    {
+      "method": "GET",
+      "use_prev_exec_id_get_url": true,
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "expected_status": 404,
+      "expected_body_not_contains": [
+        "tenant-b-confidential"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions",
+      "headers": {
+        "Authorization": "Bearer tok_a_admin"
+      },
+      "expected_status": 200,
+      "expected_body_not_contains": [
+        "wf-beta",
+        "tenant-b-confidential"
+      ]
+    }
+  ]
+}

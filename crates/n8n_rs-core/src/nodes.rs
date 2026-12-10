@@ -26,6 +26,9 @@ use crate::nodes_pass3::{
     RecordedEmail, SqlConnectionPool,
 };
 use crate::nodes_pass7::{exec_rss_feed_read, exec_spreadsheet_node};
+use crate::nodes_pass8::{
+    exec_dedupe, exec_durable_queue_node, exec_filter_sql, exec_merge_sql, exec_template,
+};
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::workflow::{OnErrorMode, WorkflowNode};
 use base64::Engine as _;
@@ -168,6 +171,20 @@ pub(crate) fn execute_builtin_node_with_runtime(
         "n8n-nodes-base.moveBinaryData" => exec_move_binary_data(node, &primary_items),
         "n8n-nodes-base.compression" => exec_compression(node, &primary_items),
         "n8n-nodes-base.markdown" => exec_markdown(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.template"
+        | "n8n-nodes-base.handlebars"
+        | "n8n-nodes-base.mustache"
+        | "n8n-nodes-base.htmlTemplate" => exec_template(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.dedupe" => {
+            exec_dedupe(node, &primary_items, node_outputs, meta, sql_pool, options)
+        }
+        "n8n-nodes-base.amqp"
+        | "n8n-nodes-base.queuePublish"
+        | "n8n-nodes-base.queueConsume"
+        | "n8n-nodes-base.queueAck"
+        | "n8n-nodes-base.queueNack" => {
+            exec_durable_queue_node(node, &primary_items, node_outputs, meta, sql_pool, options)
+        }
         "n8n-nodes-base.postgres" | "n8n-nodes-base.sqlite" => exec_sql_node(
             node,
             &primary_items,
@@ -214,10 +231,26 @@ pub(crate) fn execute_builtin_node_with_runtime(
         }
         "n8n-nodes-base.if" => exec_if(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.switch" => exec_switch(node, &primary_items, node_outputs, meta, max_items),
-        "n8n-nodes-base.filter" => exec_filter(node, &primary_items, node_outputs, meta),
+        "n8n-nodes-base.filter" => exec_filter(node, &primary_items, node_outputs, meta, max_items),
         "n8n-nodes-base.sort" => exec_sort(node, &primary_items),
         "n8n-nodes-base.limit" => exec_limit(node, &primary_items, node_outputs, meta),
-        "n8n-nodes-base.removeDuplicates" => exec_remove_duplicates(node, &primary_items),
+        "n8n-nodes-base.removeDuplicates" => {
+            let is_persistent = node
+                .parameters
+                .get("operation")
+                .and_then(Value::as_str)
+                .is_some_and(|op| op == "removeItemsSeenInPreviousExecutions")
+                || node
+                    .parameters
+                    .get("persistent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            if is_persistent {
+                exec_dedupe(node, &primary_items, node_outputs, meta, sql_pool, options)
+            } else {
+                exec_remove_duplicates(node, &primary_items)
+            }
+        }
         "n8n-nodes-base.splitOut" => exec_split_out(node, &primary_items, max_items),
         "n8n-nodes-base.aggregate" => exec_aggregate(node, &primary_items),
         "n8n-nodes-base.merge" => exec_merge(node, inputs, max_items),
@@ -740,7 +773,16 @@ fn exec_filter(
     items: &[Value],
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     meta: Option<&ExprRuntimeMeta>,
+    max_items: usize,
 ) -> Result<NodeExecOutcome, EngineError> {
+    if node
+        .parameters
+        .get("mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("sql"))
+    {
+        return exec_filter_sql(node, items, max_items);
+    }
     let mut kept = Vec::new();
     let mut discarded = Vec::new();
     for (idx, item) in items.iter().enumerate() {
@@ -1132,6 +1174,8 @@ fn exec_merge(
     let input2 = inputs.get(&1).map(Vec::as_slice).unwrap_or(&[]);
 
     match mode {
+        "combineBySql" | "sql" => exec_merge_sql(node, inputs, max_items),
+
         "append" => {
             let total: usize = inputs
                 .values()

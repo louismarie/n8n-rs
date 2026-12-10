@@ -1,0 +1,222 @@
+{
+  "versioning_scenario": {
+    "tenant_id": "acme",
+    "saves": [
+      {
+        "workflow": {
+          "id": "wf-orders-v",
+          "name": "Orders Pipeline",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Tag",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "rev",
+                      "value": "v1",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Tag",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "author": "alice",
+        "message": "initial release",
+        "expected_version": 1
+      },
+      {
+        "workflow": {
+          "id": "wf-orders-v",
+          "name": "Orders Pipeline",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Tag",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "rev",
+                      "value": "v1",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Tag",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "deploy_dedupe": true
+      },
+      {
+        "workflow": {
+          "id": "wf-orders-v",
+          "name": "Orders Pipeline",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Tag",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "rev",
+                      "value": "v2",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Tag",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "author": "bob",
+        "message": "bump rev tag",
+        "expected_version": 2
+      },
+      {
+        "workflow": {
+          "id": "wf-orders-v",
+          "name": "Orders Pipeline",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Tag",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "rev",
+                      "value": "v3",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "3",
+              "name": "Audit",
+              "type": "n8n-nodes-base.noOp",
+              "parameters": {}
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Tag",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "Tag": {
+              "main": [
+                [
+                  {
+                    "node": "Audit",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "author": "alice",
+        "message": "add audit node",
+        "expected_version": 3
+      }
+    ],
+    "expected_history_count": 3,
+    "rollback": {
+      "to": 1,
+      "actor": "ops",
+      "reason": "revert regression",
+      "expected_new_version": 4
+    },
+    "expected_audit_count": 4
+  }
+}

@@ -1,0 +1,110 @@
+{
+  "workflow": {
+    "id": "wf-report-email",
+    "name": "Template Markdown Email Report",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "BuildMd",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "escapeHtml": false,
+          "template": "# Weekly Digest for {{team}}\n\n| Metric | Value |\n| --- | --- |\n{{#each metrics}}| {{name}} | {{val}} |\n{{/each}}",
+          "destinationKey": "mdBody"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToHtml",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "mdBody",
+          "destinationKey": "htmlBody"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Send",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "reports@example.com",
+          "toEmail": "lead@example.com",
+          "subject": "={{ 'Digest: ' + $json.team }}",
+          "text": "={{ $json.mdBody }}",
+          "html": "={{ $json.htmlBody }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "BuildMd",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "BuildMd": {
+        "main": [
+          [
+            {
+              "node": "ToHtml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToHtml": {
+        "main": [
+          [
+            {
+              "node": "Send",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "team": "Platform",
+      "metrics": [
+        {
+          "name": "Uptime",
+          "val": "99.99%"
+        },
+        {
+          "name": "Latency",
+          "val": "12ms"
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "sent_emails": [
+      {
+        "from": "reports@example.com",
+        "to": [
+          "lead@example.com"
+        ],
+        "subject": "Digest: Platform",
+        "text_contains": "| Uptime | 99.99% |",
+        "html_contains": "<table><thead><tr><th>Metric</th><th>Value</th></tr></thead><tbody><tr><td>Uptime</td><td>99.99%</td></tr><tr><td>Latency</td><td>12ms</td></tr></tbody></table>"
+      }
+    ]
+  }
+}

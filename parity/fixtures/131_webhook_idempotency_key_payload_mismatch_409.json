@@ -1,0 +1,106 @@
+{
+  "workflow": {
+    "id": "wf-idem-charge",
+    "name": "Idempotent Payment Charge",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "payments/charge",
+          "idempotencyTtlSeconds": 300
+        }
+      },
+      {
+        "id": "2",
+        "name": "ChargeApi",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/v1/charges",
+          "sendBody": true,
+          "jsonBody": "={{ $json.body }}"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 201,
+          "responseBody": "={{ { chargeId: $json.id, charged: true } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "ChargeApi",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ChargeApi": {
+        "main": [
+          [
+            {
+              "node": "Respond",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/charges",
+      "status": 200,
+      "body": {
+        "id": "ch_once_202"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "expected_persisted_executions": 1,
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/payments/charge",
+      "headers": {
+        "Idempotency-Key": "pay-key-202"
+      },
+      "body": {
+        "amount": 1000
+      },
+      "expected_status": 201,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/payments/charge",
+      "headers": {
+        "Idempotency-Key": "pay-key-202"
+      },
+      "body": {
+        "amount": 9999
+      },
+      "expected_status": 409,
+      "expected_body_contains": [
+        "different request payload"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,209 @@
+{
+  "workflow": {
+    "id": "wf-comp-zlib-deflate",
+    "name": "Compression Zlib & Deflate",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ToBin",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "jsonToBinary",
+          "setAllData": true,
+          "destinationKey": "raw",
+          "options": {
+            "fileName": "report.json"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "ZlibComp",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "compress",
+          "outputFormat": "zlib",
+          "compressionLevel": "best",
+          "binaryPropertyName": "raw",
+          "outputPropertyName": "zbin"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ZlibDecomp",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "decompress",
+          "outputFormat": "zlib",
+          "binaryPropertyName": "zbin",
+          "outputPropertyName": "zout"
+        }
+      },
+      {
+        "id": "5",
+        "name": "DeflateComp",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "compress",
+          "outputFormat": "deflate",
+          "compressionLevel": "fast",
+          "binaryPropertyName": "zout",
+          "outputPropertyName": "dbin"
+        }
+      },
+      {
+        "id": "6",
+        "name": "DeflateDecomp",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "decompress",
+          "outputFormat": "deflate",
+          "binaryPropertyName": "dbin",
+          "outputPropertyName": "dout"
+        }
+      },
+      {
+        "id": "7",
+        "name": "FromBin",
+        "type": "n8n-nodes-base.moveBinaryData",
+        "parameters": {
+          "mode": "binaryToJson",
+          "sourceKey": "dout",
+          "destinationKey": "restored"
+        }
+      },
+      {
+        "id": "8",
+        "name": "Pick",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "restored",
+                "value": "={{ $json.restored }}",
+                "type": "object"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ToBin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToBin": {
+        "main": [
+          [
+            {
+              "node": "ZlibComp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ZlibComp": {
+        "main": [
+          [
+            {
+              "node": "ZlibDecomp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ZlibDecomp": {
+        "main": [
+          [
+            {
+              "node": "DeflateComp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DeflateComp": {
+        "main": [
+          [
+            {
+              "node": "DeflateDecomp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DeflateDecomp": {
+        "main": [
+          [
+            {
+              "node": "FromBin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromBin": {
+        "main": [
+          [
+            {
+              "node": "Pick",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "report": "Q4-summary",
+      "rows": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Pick": [
+        [
+          {
+            "restored": {
+              "report": "Q4-summary",
+              "rows": [
+                1,
+                2,
+                3
+              ]
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

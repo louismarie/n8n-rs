@@ -734,6 +734,186 @@
       "category": "e2e-pass7",
       "description": "End-to-end live server operations: per-webhook 429 rate limiting, redacted DLQ capture, HTTP DLQ replay recovery, and Prometheus metrics",
       "fixture": "fixtures/122_e2e_webhook_rate_limit_dlq_recovery_and_metrics.json"
+    },
+    {
+      "id": "123_workflow_versioning_immutable_history_and_sha256",
+      "category": "versioning",
+      "description": "Immutable SQLite WAL workflow revisions (v1->v2->v3), idempotent deploy dedup, rollback to v1 creating v4, and audit log",
+      "fixture": "fixtures/123_workflow_versioning_immutable_history_and_sha256.json"
+    },
+    {
+      "id": "124_workflow_semantic_diff_nodes_edges_and_params",
+      "category": "versioning",
+      "description": "Semantic workflow diff detecting added/removed/modified nodes, added/removed edges, and dot-path parameter diffs",
+      "fixture": "fixtures/124_workflow_semantic_diff_nodes_edges_and_params.json"
+    },
+    {
+      "id": "125_workflow_diff_breaking_trigger_webhook_credential",
+      "category": "versioning",
+      "description": "Semantic diff flagging breaking webhook path/method/auth, schedule trigger cron, and credential binding changes",
+      "fixture": "fixtures/125_workflow_diff_breaking_trigger_webhook_credential.json"
+    },
+    {
+      "id": "126_workflow_rollback_immutable_audit_and_live_api",
+      "category": "versioning",
+      "description": "Live REST workflow deploy v2 -> /history -> /diff -> /rollback to v1 restoring live webhook output",
+      "fixture": "fixtures/126_workflow_rollback_immutable_audit_and_live_api.json"
+    },
+    {
+      "id": "127_multitenant_workflow_and_execution_isolation",
+      "category": "multi-tenant",
+      "description": "Adversarial multi-tenant isolation: Tenant A cannot list, read, trigger, or inspect Tenant B workflows or executions",
+      "fixture": "fixtures/127_multitenant_workflow_and_execution_isolation.json"
+    },
+    {
+      "id": "128_multitenant_credential_crypto_and_dlq_isolation",
+      "category": "multi-tenant",
+      "description": "Adversarial multi-tenant isolation for tenant-keyed AES-256-GCM credentials and DLQ read/replay boundaries",
+      "fixture": "fixtures/128_multitenant_credential_crypto_and_dlq_isolation.json"
+    },
+    {
+      "id": "129_multitenant_rbac_viewer_executor_editor_enforcement",
+      "category": "multi-tenant",
+      "description": "RBAC enforcement across unauthenticated (401), viewer (read-only), executor (trigger-only), and editor (write/rollback)",
+      "fixture": "fixtures/129_multitenant_rbac_viewer_executor_editor_enforcement.json"
+    },
+    {
+      "id": "130_webhook_idempotency_key_dedup_no_side_effect_replay",
+      "category": "idempotency",
+      "description": "Webhook Idempotency-Key deduplication returning cached 201 response on retries without re-executing downstream HTTP charge",
+      "fixture": "fixtures/130_webhook_idempotency_key_dedup_no_side_effect_replay.json"
+    },
+    {
+      "id": "131_webhook_idempotency_key_payload_mismatch_409",
+      "category": "idempotency",
+      "description": "Reusing an active Idempotency-Key with a different request payload returns 409 Conflict without re-executing",
+      "fixture": "fixtures/131_webhook_idempotency_key_payload_mismatch_409.json"
+    },
+    {
+      "id": "132_webhook_idempotency_key_ttl_expiry_and_reexec",
+      "category": "idempotency",
+      "description": "Webhook Idempotency-Key serves cached response within TTL and re-executes cleanly after TTL expiry",
+      "fixture": "fixtures/132_webhook_idempotency_key_ttl_expiry_and_reexec.json"
+    },
+    {
+      "id": "133_crypto_ed25519_rfc8032_sign_and_verify_vectors",
+      "category": "crypto",
+      "description": "Pure-Rust Ed25519 sign & verify matching official RFC 8032 Section 7.1 test vectors 1, 2, and 3 byte-for-byte",
+      "fixture": "fixtures/133_crypto_ed25519_rfc8032_sign_and_verify_vectors.json"
+    },
+    {
+      "id": "134_crypto_ed25519_tamper_and_malleability_rejection",
+      "category": "security",
+      "description": "Ed25519 verification strictly rejects tampered messages, wrong keys, and non-canonical S >= L malleable signatures",
+      "fixture": "fixtures/134_crypto_ed25519_tamper_and_malleability_rejection.json"
+    },
+    {
+      "id": "135_crypto_aes_256_gcm_encrypt_decrypt_aad_and_tamper",
+      "category": "crypto",
+      "description": "n8n-nodes-base.crypto AES-256-GCM encrypt/decrypt with AAD (structured & packed) and deterministic auth-tag tamper failure",
+      "fixture": "fixtures/135_crypto_aes_256_gcm_encrypt_decrypt_aad_and_tamper.json"
+    },
+    {
+      "id": "136_crypto_pbkdf2_sha256_sha512_and_hmac_sha512",
+      "category": "crypto",
+      "description": "RFC 2898 PBKDF2-HMAC-SHA256/SHA512 and HMAC-SHA512/SHA384 matching independent OpenSSL reference vectors",
+      "fixture": "fixtures/136_crypto_pbkdf2_sha256_sha512_and_hmac_sha512.json"
+    },
+    {
+      "id": "137_compression_zlib_deflate_and_levels_roundtrip",
+      "category": "binary",
+      "description": "n8n-nodes-base.compression RFC 1950 zlib and RFC 1951 raw deflate roundtrip with configurable levels",
+      "fixture": "fixtures/137_compression_zlib_deflate_and_levels_roundtrip.json"
+    },
+    {
+      "id": "138_template_handlebars_escaping_and_raw_stache",
+      "category": "templating",
+      "description": "n8n-nodes-base.template strict HTML escaping for {{var}} XSS prevention vs unescaped {{{raw}}} and {{! comments }}",
+      "fixture": "fixtures/138_template_handlebars_escaping_and_raw_stache.json"
+    },
+    {
+      "id": "139_template_handlebars_loops_conditionals_helpers_partials",
+      "category": "templating",
+      "description": "n8n-nodes-base.template #each/@index/@first/@last/../parent, #if/#else/#unless/#with, helpers, and partials",
+      "fixture": "fixtures/139_template_handlebars_loops_conditionals_helpers_partials.json"
+    },
+    {
+      "id": "140_markdown_gfm_tables_tasks_strikethrough_and_xss_guard",
+      "category": "templating",
+      "description": "n8n-nodes-base.markdown GFM pipe tables, task checkboxes, strikethrough, and javascript:/data: href neutralization",
+      "fixture": "fixtures/140_markdown_gfm_tables_tasks_strikethrough_and_xss_guard.json"
+    },
+    {
+      "id": "141_template_to_markdown_to_email_report_pipeline",
+      "category": "templating",
+      "description": "Report pipeline chaining Handlebars template -> GFM markdown -> emailSend mock SMTP sink with HTML escaping",
+      "fixture": "fixtures/141_template_to_markdown_to_email_report_pipeline.json"
+    },
+    {
+      "id": "142_merge_combine_by_sql_joins_and_aggregations",
+      "category": "sql-transform",
+      "description": "n8n-nodes-base.merge combineBySql mode executing LEFT JOIN + GROUP BY + SUM across input1 and input2",
+      "fixture": "fixtures/142_merge_combine_by_sql_joins_and_aggregations.json"
+    },
+    {
+      "id": "143_merge_and_filter_sql_readonly_injection_guard",
+      "category": "security",
+      "description": "Merge & Filter SQL-mode strictly reject DROP/INSERT/ATTACH and multi-statement SQL smuggling",
+      "fixture": "fixtures/143_merge_and_filter_sql_readonly_injection_guard.json"
+    },
+    {
+      "id": "144_filter_sql_mode_where_clause_dual_output",
+      "category": "sql-transform",
+      "description": "n8n-nodes-base.filter SQL mode using whereClause with includeRejectedOutput routing kept and discarded items",
+      "fixture": "fixtures/144_filter_sql_mode_where_clause_dual_output.json"
+    },
+    {
+      "id": "145_dedupe_persistent_cross_execution_sqlite_window",
+      "category": "dedupe",
+      "description": "n8n-nodes-base.dedupe persisting seen keys across 3 sequential SQLite WAL executions with deterministic TTL expiry",
+      "fixture": "fixtures/145_dedupe_persistent_cross_execution_sqlite_window.json"
+    },
+    {
+      "id": "146_durable_queue_publish_consume_ack_priority",
+      "category": "durable-queue",
+      "description": "Durable SQLite queuePublish (priority + dedupId) -> queueConsume (priority order) -> ack -> stats verification",
+      "fixture": "fixtures/146_durable_queue_publish_consume_ack_priority.json"
+    },
+    {
+      "id": "147_durable_queue_visibility_timeout_redelivery_and_stale_ack",
+      "category": "durable-queue",
+      "description": "Visibility timeout expires in-flight lease -> redelivers with deliveryCount=2 -> stale receiptHandle ack rejected -> fresh ack succeeds",
+      "fixture": "fixtures/147_durable_queue_visibility_timeout_redelivery_and_stale_ack.json"
+    },
+    {
+      "id": "148_durable_queue_nack_max_deliveries_auto_dlq_and_requeue",
+      "category": "durable-queue",
+      "description": "Durable queue nack routes message to DLQ upon reaching maxDeliveries=2, then dlqList + dlqRequeue recovers and acks",
+      "fixture": "fixtures/148_durable_queue_nack_max_deliveries_auto_dlq_and_requeue.json"
+    },
+    {
+      "id": "149_durable_queue_visibility_expiry_auto_dlq",
+      "category": "durable-queue",
+      "description": "Poison message expiring visibility timeout maxDeliveries times is automatically moved to dead_lettered with 0 further deliveries",
+      "fixture": "fixtures/149_durable_queue_visibility_expiry_auto_dlq.json"
+    },
+    {
+      "id": "150_e2e_idempotent_signed_webhook_to_durable_queue_and_template_email",
+      "category": "e2e-pass8",
+      "description": "End-to-end live webhook with Idempotency-Key -> Ed25519 verify -> durable queue publish/consume/ack -> escaped Handlebars receipt",
+      "fixture": "fixtures/150_e2e_idempotent_signed_webhook_to_durable_queue_and_template_email.json"
+    },
+    {
+      "id": "151_e2e_multitenant_versioned_deploy_diff_rollback_and_idempotency",
+      "category": "e2e-pass8",
+      "description": "End-to-end multi-tenant governance: Tenant A deploys breaking v2, inspects diff, invokes idempotently, rolls back to v1; Tenant B blocked throughout",
+      "fixture": "fixtures/151_e2e_multitenant_versioned_deploy_diff_rollback_and_idempotency.json"
+    },
+    {
+      "id": "152_e2e_sql_merge_aes_gcm_compress_and_ed25519_attestation",
+      "category": "e2e-pass8",
+      "description": "End-to-end ETL attestation: merge SQL JOIN -> Handlebars report -> zlib compress/decompress -> AES-256-GCM seal/open -> Ed25519 sign/verify",
+      "fixture": "fixtures/152_e2e_sql_merge_aes_gcm_compress_and_ed25519_attestation.json"
     }
   ]
 }

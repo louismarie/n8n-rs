@@ -1,8 +1,15 @@
+use crate::ed25519_pure::{
+    decode_crypto_bytes, ed25519_generate_keypair, ed25519_public_key, ed25519_sign, ed25519_verify,
+};
 use crate::error::EngineError;
 use crate::expr::{
     evaluate_value, get_dot_path, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta,
 };
 use crate::nodes::NodeExecOutcome;
+use crate::nodes_pass8::{
+    aes_256_gcm_decrypt, aes_256_gcm_encrypt, derive_aes256_key, pbkdf2_hmac_sha256,
+    pbkdf2_hmac_sha512,
+};
 use crate::workflow::WorkflowNode;
 use base64::Engine as _;
 use chrono::{
@@ -1203,7 +1210,7 @@ pub fn exec_crypto(
             .map(|v| value_to_string(&v))
             .unwrap_or_default();
 
-        let result_str = match action {
+        let result_val: Value = match action {
             "hash" => {
                 let bytes: Vec<u8> = match alg.as_str() {
                     "MD5" => {
@@ -1227,7 +1234,7 @@ pub fn exec_crypto(
                         h.finalize().to_vec()
                     }
                 };
-                encode_bytes(&bytes, &encoding)
+                Value::String(encode_bytes(&bytes, &encoding))
             }
             "hmac" => {
                 let secret = params
@@ -1239,6 +1246,12 @@ pub fn exec_crypto(
                 let bytes = match alg.as_str() {
                     "SHA512" => {
                         let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(secret.as_bytes())
+                            .map_err(|e| EngineError::Crypto(format!("hmac init: {e}")))?;
+                        mac.update(val_str.as_bytes());
+                        mac.finalize().into_bytes().to_vec()
+                    }
+                    "SHA384" => {
+                        let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(secret.as_bytes())
                             .map_err(|e| EngineError::Crypto(format!("hmac init: {e}")))?;
                         mac.update(val_str.as_bytes());
                         mac.finalize().into_bytes().to_vec()
@@ -1256,9 +1269,323 @@ pub fn exec_crypto(
                         mac.finalize().into_bytes().to_vec()
                     }
                 };
-                encode_bytes(&bytes, &encoding)
+                Value::String(encode_bytes(&bytes, &encoding))
             }
-            "base64Encode" => base64::engine::general_purpose::STANDARD.encode(val_str.as_bytes()),
+            "pbkdf2" => {
+                let password = if params.get("password").is_some() {
+                    params
+                        .get("password")
+                        .map(|v| evaluate_value(v, &ctx))
+                        .transpose()?
+                        .map(|v| value_to_string(&v))
+                        .unwrap_or_default()
+                } else {
+                    val_str.clone()
+                };
+                let salt = params
+                    .get("salt")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let iterations = params
+                    .get("iterations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100_000)
+                    .min(u64::from(u32::MAX)) as u32;
+                let key_len = params
+                    .get("keyLength")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(32) as usize;
+                let derived = match alg.as_str() {
+                    "SHA512" => pbkdf2_hmac_sha512(
+                        password.as_bytes(),
+                        salt.as_bytes(),
+                        iterations,
+                        key_len,
+                    ),
+                    _ => pbkdf2_hmac_sha256(
+                        password.as_bytes(),
+                        salt.as_bytes(),
+                        iterations,
+                        key_len,
+                    ),
+                }
+                .map_err(|e| EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: e.to_string(),
+                })?;
+                Value::String(encode_bytes(&derived, &encoding))
+            }
+            "ed25519Keypair" => {
+                let (seed, pk) = if let Some(seed_param) = params.get("seed") {
+                    let seed_str = value_to_string(&evaluate_value(seed_param, &ctx)?);
+                    let raw = decode_crypto_bytes(&seed_str, Some(32)).map_err(|e| {
+                        EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                    let mut s = [0u8; 32];
+                    s.copy_from_slice(&raw);
+                    let p = ed25519_public_key(&s);
+                    (s, p)
+                } else {
+                    ed25519_generate_keypair()
+                };
+                serde_json::json!({
+                    "algorithm": "Ed25519",
+                    "seed": encode_bytes(&seed, &encoding),
+                    "privateKey": encode_bytes(&seed, &encoding),
+                    "publicKey": encode_bytes(&pk, &encoding),
+                })
+            }
+            "ed25519Sign" | "sign" => {
+                let priv_raw = params
+                    .get("privateKey")
+                    .or_else(|| params.get("seed"))
+                    .or_else(|| params.get("secret"))
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let seed_bytes = decode_crypto_bytes(&priv_raw, Some(32)).map_err(|e| {
+                    EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("Ed25519 privateKey/seed error: {e}"),
+                    }
+                })?;
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&seed_bytes);
+                let msg_bytes = if params
+                    .get("valueEncoding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("hex"))
+                {
+                    hex::decode(val_str.trim()).map_err(|e| EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("invalid hex message: {e}"),
+                    })?
+                } else {
+                    val_str.as_bytes().to_vec()
+                };
+                let sig = ed25519_sign(&seed, &msg_bytes);
+                let pk = ed25519_public_key(&seed);
+                obj.insert(
+                    "publicKey".to_string(),
+                    Value::String(encode_bytes(&pk, &encoding)),
+                );
+                Value::String(encode_bytes(&sig, &encoding))
+            }
+            "ed25519Verify" | "verify" => {
+                let pub_raw = params
+                    .get("publicKey")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let sig_raw = params
+                    .get("signature")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let pk_bytes = decode_crypto_bytes(&pub_raw, Some(32)).unwrap_or_default();
+                let sig_bytes = decode_crypto_bytes(&sig_raw, Some(64)).unwrap_or_default();
+                let msg_bytes = if params
+                    .get("valueEncoding")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| e.eq_ignore_ascii_case("hex"))
+                {
+                    hex::decode(val_str.trim()).unwrap_or_default()
+                } else {
+                    val_str.as_bytes().to_vec()
+                };
+                let valid = ed25519_verify(&pk_bytes, &msg_bytes, &sig_bytes);
+                if !valid
+                    && params
+                        .get("throwOnInvalid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    return Err(EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: "Ed25519 signature verification failed".into(),
+                    });
+                }
+                Value::Bool(valid)
+            }
+            "encrypt" | "aesGcmEncrypt" => {
+                let secret = params
+                    .get("secret")
+                    .or_else(|| params.get("key"))
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let raw_key = params
+                    .get("rawKey")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let key_bytes = derive_aes256_key(&secret, raw_key).map_err(|e| {
+                    EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: e.to_string(),
+                    }
+                })?;
+                let aad = params
+                    .get("aad")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let nonce_override = match params.get("nonce").or_else(|| params.get("iv")) {
+                    Some(n) => {
+                        let ns = value_to_string(&evaluate_value(n, &ctx)?);
+                        if ns.trim().is_empty() {
+                            None
+                        } else {
+                            Some(decode_crypto_bytes(&ns, Some(12)).map_err(|e| {
+                                EngineError::NodeExecutionFailed {
+                                    node: node.name.clone(),
+                                    message: e.to_string(),
+                                }
+                            })?)
+                        }
+                    }
+                    None => None,
+                };
+                let (nonce, ct) = aes_256_gcm_encrypt(
+                    &key_bytes,
+                    val_str.as_bytes(),
+                    aad.as_bytes(),
+                    nonce_override.as_deref(),
+                )
+                .map_err(|e| EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: e.to_string(),
+                })?;
+
+                let out_fmt = params
+                    .get("outputFormat")
+                    .and_then(Value::as_str)
+                    .unwrap_or("object");
+                if out_fmt == "packed" {
+                    let mut combined = Vec::with_capacity(nonce.len() + ct.len());
+                    combined.extend_from_slice(&nonce);
+                    combined.extend_from_slice(&ct);
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(combined))
+                } else {
+                    let ct_enc = if encoding == "hex" { "hex" } else { "base64" };
+                    serde_json::json!({
+                        "algorithm": "AES-256-GCM",
+                        "nonce": encode_bytes(&nonce, ct_enc),
+                        "ciphertext": encode_bytes(&ct, ct_enc),
+                    })
+                }
+            }
+            "decrypt" | "aesGcmDecrypt" => {
+                let secret = params
+                    .get("secret")
+                    .or_else(|| params.get("key"))
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+                let raw_key = params
+                    .get("rawKey")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let key_bytes = derive_aes256_key(&secret, raw_key).map_err(|e| {
+                    EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: e.to_string(),
+                    }
+                })?;
+                let aad = params
+                    .get("aad")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .map(|v| value_to_string(&v))
+                    .unwrap_or_default();
+
+                let raw_input_val = params
+                    .get("value")
+                    .map(|v| evaluate_value(v, &ctx))
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+
+                let (nonce_bytes, ct_bytes) = if let Some(obj_in) = raw_input_val.as_object() {
+                    let n_str = obj_in
+                        .get("nonce")
+                        .or_else(|| obj_in.get("iv"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let c_str = obj_in
+                        .get("ciphertext")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    (
+                        decode_crypto_bytes(n_str, Some(12)).map_err(|e| {
+                            EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: e.to_string(),
+                            }
+                        })?,
+                        decode_crypto_bytes(c_str, None).map_err(|e| {
+                            EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: e.to_string(),
+                            }
+                        })?,
+                    )
+                } else if let Some(nonce_param) = params.get("nonce").or_else(|| params.get("iv")) {
+                    let n_str = value_to_string(&evaluate_value(nonce_param, &ctx)?);
+                    (
+                        decode_crypto_bytes(&n_str, Some(12)).map_err(|e| {
+                            EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: e.to_string(),
+                            }
+                        })?,
+                        decode_crypto_bytes(&val_str, None).map_err(|e| {
+                            EngineError::NodeExecutionFailed {
+                                node: node.name.clone(),
+                                message: e.to_string(),
+                            }
+                        })?,
+                    )
+                } else {
+                    // Packed format: base64(nonce_12 || ciphertext)
+                    let combined = decode_crypto_bytes(&val_str, None).map_err(|e| {
+                        EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                    if combined.len() <= 12 {
+                        return Err(EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: "packed AES-256-GCM payload too short".into(),
+                        });
+                    }
+                    (
+                        combined.get(..12).unwrap_or(&[]).to_vec(),
+                        combined.get(12..).unwrap_or(&[]).to_vec(),
+                    )
+                };
+
+                let plaintext =
+                    aes_256_gcm_decrypt(&key_bytes, &nonce_bytes, &ct_bytes, aad.as_bytes())
+                        .map_err(|e| EngineError::NodeExecutionFailed {
+                            node: node.name.clone(),
+                            message: e.to_string(),
+                        })?;
+                Value::String(String::from_utf8_lossy(&plaintext).to_string())
+            }
+            "base64Encode" => {
+                Value::String(base64::engine::general_purpose::STANDARD.encode(val_str.as_bytes()))
+            }
             "base64Decode" => {
                 let decoded = base64::engine::general_purpose::STANDARD
                     .decode(val_str.trim().as_bytes())
@@ -1266,7 +1593,7 @@ pub fn exec_crypto(
                         node: node.name.clone(),
                         message: format!("invalid base64 input: {e}"),
                     })?;
-                String::from_utf8_lossy(&decoded).to_string()
+                Value::String(String::from_utf8_lossy(&decoded).to_string())
             }
             "generate" => {
                 let len = params
@@ -1276,7 +1603,7 @@ pub fn exec_crypto(
                     .clamp(1, 256) as usize;
                 let mut raw = vec![0u8; len];
                 rand::rngs::OsRng.fill_bytes(&mut raw);
-                encode_bytes(&raw, &encoding)
+                Value::String(encode_bytes(&raw, &encoding))
             }
             other => {
                 return Err(EngineError::NodeExecutionFailed {
@@ -1286,7 +1613,7 @@ pub fn exec_crypto(
             }
         };
 
-        obj.insert(prop_name.to_string(), Value::String(result_str));
+        obj.insert(prop_name.to_string(), result_val);
         out.push(Value::Object(obj));
     }
 

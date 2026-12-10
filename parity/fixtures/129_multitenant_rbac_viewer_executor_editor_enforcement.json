@@ -1,0 +1,328 @@
+{
+  "server_encryption_key": "rbac-master-key",
+  "tenant_tokens": [
+    {
+      "token": "tok_viewer",
+      "tenant_id": "org-1",
+      "role": "viewer",
+      "subject": "v1"
+    },
+    {
+      "token": "tok_exec",
+      "tenant_id": "org-1",
+      "role": "executor",
+      "subject": "e1"
+    },
+    {
+      "token": "tok_editor",
+      "tenant_id": "org-1",
+      "role": "editor",
+      "subject": "ed1"
+    }
+  ],
+  "tenant_workflows": {
+    "org-1": [
+      {
+        "id": "wf-live-ver",
+        "name": "Live Versioned Hook",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "greet"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Reply",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "version",
+                    "value": "v1-stable",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer bogus"
+      },
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_viewer"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-live-ver"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/greet",
+      "headers": {
+        "Authorization": "Bearer tok_viewer"
+      },
+      "body": {},
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_viewer"
+      },
+      "body": {
+        "workflow": {
+          "id": "wf-live-ver",
+          "name": "Live Versioned Hook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "greet"
+              }
+            },
+            {
+              "id": "2",
+              "name": "Reply",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "keepOnlySet": true,
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "version",
+                      "value": "v2-canary",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "Reply",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/greet",
+      "headers": {
+        "Authorization": "Bearer tok_exec"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "version": "v1-stable"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_exec"
+      },
+      "body": {
+        "workflow": {
+          "id": "wf-live-ver",
+          "name": "Live Versioned Hook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "greet"
+              }
+            },
+            {
+              "id": "2",
+              "name": "Reply",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "keepOnlySet": true,
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "version",
+                      "value": "v2-canary",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "Reply",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/credentials",
+      "headers": {
+        "Authorization": "Bearer tok_exec"
+      },
+      "body": {
+        "id": "c1",
+        "name": "k",
+        "type": "httpBearerAuth",
+        "data": {
+          "token": "x"
+        }
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_editor"
+      },
+      "body": {
+        "message": "editor update",
+        "workflow": {
+          "id": "wf-live-ver",
+          "name": "Live Versioned Hook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "greet"
+              }
+            },
+            {
+              "id": "2",
+              "name": "Reply",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "keepOnlySet": true,
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "version",
+                      "value": "v2-canary",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "Reply",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/credentials",
+      "headers": {
+        "Authorization": "Bearer tok_editor"
+      },
+      "body": {
+        "id": "c1",
+        "name": "k",
+        "type": "httpBearerAuth",
+        "data": {
+          "token": "secret-val"
+        }
+      },
+      "expected_status": 201,
+      "expected_body_not_contains": [
+        "secret-val"
+      ]
+    }
+  ]
+}

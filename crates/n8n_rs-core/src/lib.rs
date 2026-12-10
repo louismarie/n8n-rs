@@ -3,6 +3,7 @@
 pub mod aws_sigv4;
 pub mod code_node;
 pub mod conditions;
+pub mod ed25519_pure;
 pub mod engine;
 pub mod error;
 pub mod expr;
@@ -16,11 +17,13 @@ pub mod nodes_ext;
 pub mod nodes_integrations;
 pub mod nodes_pass3;
 pub mod nodes_pass7;
+pub mod nodes_pass8;
 pub mod postgres_wire;
 pub mod queue;
 pub mod redis_resp;
 pub mod server;
 pub mod storage;
+pub mod versioning;
 pub mod workflow;
 
 pub use aws_sigv4::{
@@ -31,6 +34,9 @@ pub use aws_sigv4::{
 pub use code_node::{
     execute_code_node, DEFAULT_CODE_MAX_ALLOC_BYTES, DEFAULT_CODE_MAX_INSTRUCTIONS,
     DEFAULT_CODE_MAX_STRING_BYTES,
+};
+pub use ed25519_pure::{
+    decode_crypto_bytes, ed25519_generate_keypair, ed25519_public_key, ed25519_sign, ed25519_verify,
 };
 pub use engine::{
     execute_workflow, execute_workflow_capturing_failure, execute_workflow_from_node,
@@ -70,14 +76,22 @@ pub use nodes_integrations::{
     verify_stripe_webhook_signature, StripeSignatureInfo, DEFAULT_STRIPE_TOLERANCE_SECONDS,
 };
 pub use nodes_pass3::{
-    constant_time_eq, gunzip_bytes, gzip_bytes, html_to_markdown, make_binary_entry,
-    markdown_to_html, parse_postgres_url, rewrite_postgres_placeholders, unzip_bytes, zip_entries,
-    PostgresConnectionConfig, RecordedEmail, SqlConnectionPool, MAX_DECOMPRESSED_BYTES,
+    constant_time_eq, gunzip_bytes, gzip_bytes, html_to_markdown, inflate_raw_bytes,
+    make_binary_entry, markdown_to_html, parse_postgres_url, rewrite_postgres_placeholders,
+    unzip_bytes, unzlib_bytes, zip_entries, zlib_bytes, PostgresConnectionConfig, RecordedEmail,
+    SqlConnectionPool, MAX_DECOMPRESSED_BYTES,
 };
 pub use nodes_pass7::{
     col_index_to_excel, excel_serial_to_iso, iso_to_excel_serial, parse_excel_cell_ref,
     parse_rss_or_atom_feed, read_xlsx_workbook, sanitize_spreadsheet_formula, write_xlsx_workbook,
     FeedEnclosure, FeedItem, ParsedFeed, XlsxSheet, XlsxWorkbook, MAX_XML_BYTES, MAX_XML_DEPTH,
+};
+pub use nodes_pass8::{
+    aes_256_gcm_decrypt, aes_256_gcm_encrypt, derive_aes256_key, durable_queue_ack,
+    durable_queue_consume, durable_queue_list_dlq, durable_queue_nack, durable_queue_publish,
+    durable_queue_requeue_dlq, durable_queue_stats, escape_html_strict, pbkdf2_hmac_sha256,
+    pbkdf2_hmac_sha512, render_handlebars_template, DurableQueueMessage, DurableQueueStats,
+    MAX_PBKDF2_ITERATIONS, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_OUTPUT_BYTES,
 };
 pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
 pub use queue::{ExecutionQueue, QueueConfig};
@@ -87,13 +101,19 @@ pub use redis_resp::{
 };
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
-    TokenBucket, WebhookRateLimitConfig, WebhookServer, WebhookServerHandle,
-    DEFAULT_MAX_UPLOAD_BYTES,
+    TenantApiToken, TenantRole, TokenBucket, WebhookRateLimitConfig, WebhookServer,
+    WebhookServerHandle, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
 };
 pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,
     redact_secrets_in_value, CredentialCipher, CredentialRecord, CredentialSummary,
     DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, Storage, StoredWorkflowRecord,
+    WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
+};
+pub use versioning::{
+    canonical_workflow_sha256, canonicalize_json, compute_workflow_diff, BreakingChange,
+    BreakingChangeKind, CredentialChange, EdgeSpec, NodeDiff, NodeSummary, ParamChange,
+    WorkflowAuditRecord, WorkflowDiff, WorkflowRevisionRecord, WorkflowRollbackOutcome,
 };
 pub use workflow::{
     parse_workflow, validate_workflow, ConnectionTarget, NodeConnections, OnErrorMode,

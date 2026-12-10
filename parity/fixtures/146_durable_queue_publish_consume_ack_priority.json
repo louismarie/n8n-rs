@@ -1,0 +1,186 @@
+{
+  "workflow": {
+    "id": "wf-dq-basic",
+    "name": "Durable Queue Priority & Ack",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Pub",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "jobs",
+          "priority": "={{ $json.prio }}",
+          "dedupId": "={{ $json.dedup }}",
+          "payload": "={{ { task: $json.task } }}",
+          "nowOverrideUnix": 1770000000
+        }
+      },
+      {
+        "id": "3",
+        "name": "Consume",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "jobs",
+          "maxMessages": 10,
+          "visibilityTimeoutSeconds": 30,
+          "nowOverrideUnix": 1770000000
+        }
+      },
+      {
+        "id": "4",
+        "name": "Ack",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "jobs",
+          "strictReceipt": true,
+          "nowOverrideUnix": 1770000001
+        }
+      },
+      {
+        "id": "5",
+        "name": "Stats",
+        "type": "n8n-nodes-base.amqp",
+        "parameters": {
+          "operation": "stats",
+          "queue": "jobs"
+        }
+      },
+      {
+        "id": "6",
+        "name": "OrderedTasks",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "task",
+                "value": "={{ $json.payload.task }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "deliveryCount",
+                "value": "={{ $json.deliveryCount }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Pub",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Pub": {
+        "main": [
+          [
+            {
+              "node": "Consume",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Consume": {
+        "main": [
+          [
+            {
+              "node": "Ack",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "OrderedTasks",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Ack": {
+        "main": [
+          [
+            {
+              "node": "Stats",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "task": "low",
+      "prio": 1,
+      "dedup": "d1"
+    },
+    {
+      "task": "urgent",
+      "prio": 10,
+      "dedup": "d2"
+    },
+    {
+      "task": "urgent-dup",
+      "prio": 10,
+      "dedup": "d2"
+    },
+    {
+      "task": "mid",
+      "prio": 5,
+      "dedup": "d3"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "OrderedTasks": [
+        [
+          {
+            "task": "urgent",
+            "deliveryCount": 1
+          },
+          {
+            "task": "mid",
+            "deliveryCount": 1
+          },
+          {
+            "task": "low",
+            "deliveryCount": 1
+          }
+        ]
+      ],
+      "Stats": [
+        [
+          {
+            "tenant_id": "default",
+            "queue": "jobs",
+            "ready": 0,
+            "in_flight": 0,
+            "acked": 3,
+            "dead_lettered": 0
+          }
+        ]
+      ]
+    }
+  }
+}

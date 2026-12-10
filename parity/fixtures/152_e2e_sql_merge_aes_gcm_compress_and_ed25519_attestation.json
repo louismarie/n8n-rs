@@ -1,0 +1,242 @@
+{
+  "workflow": {
+    "id": "wf-e2e-attest",
+    "name": "E2E SQL Merge Attestation",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Accounts",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{aid:'A1',org:'Acme'}}];"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Invoices",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{aid:'A1',usd:300}},{json:{aid:'A1',usd:200}}];"
+        }
+      },
+      {
+        "id": "4",
+        "name": "JoinSql",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combineBySql",
+          "query": "SELECT input1.org AS org, SUM(input2.usd) AS total FROM input1 INNER JOIN input2 ON input1.aid = input2.aid GROUP BY input1.org"
+        }
+      },
+      {
+        "id": "5",
+        "name": "Report",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "template": "{{org}}={{currency total '$'}}",
+          "destinationKey": "summary"
+        }
+      },
+      {
+        "id": "6",
+        "name": "Seal",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "encrypt",
+          "outputFormat": "packed",
+          "secret": "attest-aes-key",
+          "aad": "org-report",
+          "value": "={{ $json.summary }}",
+          "dataPropertyName": "sealed"
+        }
+      },
+      {
+        "id": "7",
+        "name": "Open",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "decrypt",
+          "secret": "attest-aes-key",
+          "aad": "org-report",
+          "value": "={{ $json.sealed }}",
+          "dataPropertyName": "opened"
+        }
+      },
+      {
+        "id": "8",
+        "name": "Sign",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "ed25519Sign",
+          "privateKey": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+          "value": "={{ $json.opened }}",
+          "dataPropertyName": "sig"
+        }
+      },
+      {
+        "id": "9",
+        "name": "Verify",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "ed25519Verify",
+          "publicKey": "={{ $json.publicKey }}",
+          "signature": "={{ $json.sig }}",
+          "value": "={{ $json.opened }}",
+          "dataPropertyName": "attested"
+        }
+      },
+      {
+        "id": "10",
+        "name": "Final",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "opened",
+                "value": "={{ $json.opened }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "attested",
+                "value": "={{ $json.attested }}",
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Accounts",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Invoices",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Accounts": {
+        "main": [
+          [
+            {
+              "node": "JoinSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Invoices": {
+        "main": [
+          [
+            {
+              "node": "JoinSql",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "JoinSql": {
+        "main": [
+          [
+            {
+              "node": "Report",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Report": {
+        "main": [
+          [
+            {
+              "node": "Seal",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Seal": {
+        "main": [
+          [
+            {
+              "node": "Open",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Open": {
+        "main": [
+          [
+            {
+              "node": "Sign",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Sign": {
+        "main": [
+          [
+            {
+              "node": "Verify",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Verify": {
+        "main": [
+          [
+            {
+              "node": "Final",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "Final": [
+        [
+          {
+            "opened": "Acme=$500.00",
+            "attested": true
+          }
+        ]
+      ]
+    }
+  }
+}

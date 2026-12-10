@@ -1,0 +1,186 @@
+{
+  "workflow": {
+    "id": "wf-dq-vis",
+    "name": "Durable Queue Visibility Timeout",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Pub",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "vis-q",
+          "maxDeliveries": 3,
+          "payload": "={{ $json }}",
+          "nowOverrideUnix": 1000
+        }
+      },
+      {
+        "id": "3",
+        "name": "Lease1",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "vis-q",
+          "maxMessages": 1,
+          "visibilityTimeoutSeconds": 30,
+          "nowOverrideUnix": 1000
+        }
+      },
+      {
+        "id": "4",
+        "name": "Lease2AfterExpiry",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "vis-q",
+          "maxMessages": 1,
+          "visibilityTimeoutSeconds": 30,
+          "nowOverrideUnix": 1035
+        }
+      },
+      {
+        "id": "5",
+        "name": "StaleAck",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "vis-q",
+          "messageId": "={{ $('Lease1').first().json.messageId }}",
+          "receiptHandle": "={{ $('Lease1').first().json.receiptHandle }}",
+          "nowOverrideUnix": 1036
+        }
+      },
+      {
+        "id": "6",
+        "name": "FreshAck",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "vis-q",
+          "messageId": "={{ $('Lease2AfterExpiry').first().json.messageId }}",
+          "receiptHandle": "={{ $('Lease2AfterExpiry').first().json.receiptHandle }}",
+          "nowOverrideUnix": 1037
+        }
+      },
+      {
+        "id": "7",
+        "name": "Summary",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "deliv2",
+                "value": "={{ $('Lease2AfterExpiry').first().json.deliveryCount }}",
+                "type": "number"
+              },
+              {
+                "id": "a2",
+                "name": "staleAcked",
+                "value": "={{ $('StaleAck').first().json.acked }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a3",
+                "name": "freshAcked",
+                "value": "={{ $json.acked }}",
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Pub",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Pub": {
+        "main": [
+          [
+            {
+              "node": "Lease1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lease1": {
+        "main": [
+          [
+            {
+              "node": "Lease2AfterExpiry",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Lease2AfterExpiry": {
+        "main": [
+          [
+            {
+              "node": "StaleAck",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "StaleAck": {
+        "main": [
+          [
+            {
+              "node": "FreshAck",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FreshAck": {
+        "main": [
+          [
+            {
+              "node": "Summary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "job": "resize-img"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Summary": [
+        [
+          {
+            "deliv2": 2,
+            "staleAcked": false,
+            "freshAcked": true
+          }
+        ]
+      ]
+    }
+  }
+}

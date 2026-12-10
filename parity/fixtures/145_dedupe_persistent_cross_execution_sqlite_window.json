@@ -1,0 +1,156 @@
+{
+  "workflow": {
+    "id": "wf-dedupe-window",
+    "name": "Persistent Dedupe Window",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Dedupe",
+        "type": "n8n-nodes-base.dedupe",
+        "parameters": {
+          "keyField": "eventId",
+          "scope": "billing-events",
+          "windowSeconds": 60,
+          "outputDuplicates": true
+        }
+      },
+      {
+        "id": "3",
+        "name": "UniqueOut",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "DupOut",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Dedupe",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Dedupe": {
+        "main": [
+          [
+            {
+              "node": "UniqueOut",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "DupOut",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "multi_run_scenario": {
+    "runs": [
+      {
+        "now_override": "2026-06-01T10:00:00Z",
+        "input_items": [
+          {
+            "eventId": "evt-1"
+          },
+          {
+            "eventId": "evt-2"
+          }
+        ],
+        "expected": {
+          "node_outputs": {
+            "UniqueOut": [
+              [
+                {
+                  "eventId": "evt-1"
+                },
+                {
+                  "eventId": "evt-2"
+                }
+              ]
+            ]
+          }
+        }
+      },
+      {
+        "now_override": "2026-06-01T10:00:30Z",
+        "input_items": [
+          {
+            "eventId": "evt-2"
+          },
+          {
+            "eventId": "evt-3"
+          }
+        ],
+        "expected": {
+          "node_outputs": {
+            "UniqueOut": [
+              [
+                {
+                  "eventId": "evt-3"
+                }
+              ]
+            ],
+            "DupOut": [
+              [
+                {
+                  "eventId": "evt-2"
+                }
+              ]
+            ]
+          }
+        }
+      },
+      {
+        "now_override": "2026-06-01T10:01:05Z",
+        "input_items": [
+          {
+            "eventId": "evt-1"
+          },
+          {
+            "eventId": "evt-3"
+          }
+        ],
+        "expected": {
+          "node_outputs": {
+            "UniqueOut": [
+              [
+                {
+                  "eventId": "evt-1"
+                }
+              ]
+            ],
+            "DupOut": [
+              [
+                {
+                  "eventId": "evt-3"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

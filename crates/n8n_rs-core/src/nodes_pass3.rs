@@ -8,8 +8,8 @@ use crate::nodes_ext::stringify_csv;
 use crate::storage::CredentialRecord;
 use crate::workflow::WorkflowNode;
 use base64::Engine as _;
-use flate2::read::{DeflateDecoder, GzDecoder};
-use flate2::write::DeflateEncoder;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::{DeflateEncoder, ZlibEncoder};
 use flate2::{Compression, GzBuilder};
 use hmac::{Hmac, Mac};
 use regex::Regex;
@@ -1118,13 +1118,65 @@ pub fn markdown_to_html(md: &str) -> String {
             continue;
         }
 
-        // Unordered list
+        // GFM pipe table (`| col1 | col2 |` followed by `| --- | --- |`)
+        if trimmed.contains('|')
+            && i + 1 < raw_lines.len()
+            && is_gfm_table_separator(raw_lines.get(i + 1).copied().unwrap_or("").trim())
+        {
+            let headers = split_gfm_table_row(trimmed);
+            i += 2;
+            let mut body_rows = Vec::new();
+            while i < raw_lines.len() {
+                let rl = raw_lines.get(i).copied().unwrap_or("").trim();
+                if rl.is_empty() || !rl.contains('|') {
+                    break;
+                }
+                body_rows.push(split_gfm_table_row(rl));
+                i += 1;
+            }
+            let ths: String = headers
+                .iter()
+                .map(|h| format!("<th>{}</th>", render_inline_markdown(h)))
+                .collect();
+            let trs: String = body_rows
+                .iter()
+                .map(|row| {
+                    let tds: String = row
+                        .iter()
+                        .map(|cell| format!("<td>{}</td>", render_inline_markdown(cell)))
+                        .collect();
+                    format!("<tr>{tds}</tr>")
+                })
+                .collect();
+            out.push(format!(
+                "<table><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>"
+            ));
+            continue;
+        }
+
+        // Unordered list (including GFM task list items `- [x]` / `- [ ]`)
         if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
             let mut items_html = Vec::new();
             while i < raw_lines.len() {
                 let ul = raw_lines.get(i).copied().unwrap_or("").trim();
                 if let Some(rest) = ul.strip_prefix("- ").or_else(|| ul.strip_prefix("* ")) {
-                    items_html.push(format!("<li>{}</li>", render_inline_markdown(rest.trim())));
+                    let body = rest.trim();
+                    if let Some(task) = body
+                        .strip_prefix("[x] ")
+                        .or_else(|| body.strip_prefix("[X] "))
+                    {
+                        items_html.push(format!(
+                            "<li><input type=\"checkbox\" checked disabled /> {}</li>",
+                            render_inline_markdown(task.trim())
+                        ));
+                    } else if let Some(task) = body.strip_prefix("[ ] ") {
+                        items_html.push(format!(
+                            "<li><input type=\"checkbox\" disabled /> {}</li>",
+                            render_inline_markdown(task.trim())
+                        ));
+                    } else {
+                        items_html.push(format!("<li>{}</li>", render_inline_markdown(body)));
+                    }
                     i += 1;
                 } else {
                     break;
@@ -1203,6 +1255,45 @@ fn is_markdown_block_starter(trimmed: &str) -> bool {
         || is_ordered_list_line(trimmed).is_some()
 }
 
+fn is_gfm_table_separator(line: &str) -> bool {
+    if !line.contains('-') {
+        return false;
+    }
+    let cells = split_gfm_table_row(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty()
+                && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+                && t.contains('-')
+        })
+}
+
+fn split_gfm_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_start_matches('|').trim_end_matches('|');
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn sanitize_markdown_href(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+    {
+        "#".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn is_ordered_list_line(s: &str) -> Option<&str> {
     let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 && s.get(digits..digits + 2) == Some(". ") {
@@ -1262,15 +1353,32 @@ fn render_inline_markdown_depth(input: &str, depth: usize) -> String {
             }
         }
 
-        // Link [label](url)
+        // Link [label](url) — blocks dangerous javascript:/vbscript:/data: schemes
         if ch == '[' {
             if let Some((label, url, next_i)) = parse_md_link(&chars, i) {
+                let safe_url = sanitize_markdown_href(&url);
                 out.push_str(&format!(
                     "<a href=\"{}\">{}</a>",
-                    escape_html_text(&url),
+                    escape_html_text(&safe_url),
                     render_inline_markdown_depth(&label, depth + 1)
                 ));
                 i = next_i;
+                continue;
+            }
+        }
+
+        // Strikethrough ~~...~~
+        if ch == '~' && chars.get(i + 1) == Some(&'~') {
+            if let Some(end_rel) = find_double_delim(&chars, i + 2, '~') {
+                let inner: String = chars
+                    .get(i + 2..i + 2 + end_rel)
+                    .unwrap_or(&[])
+                    .iter()
+                    .collect();
+                out.push_str("<del>");
+                out.push_str(&render_inline_markdown_depth(&inner, depth + 1));
+                out.push_str("</del>");
+                i += end_rel + 4;
                 continue;
             }
         }
@@ -1341,9 +1449,22 @@ fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, String,
         return None;
     }
     let after_paren = chars.get(paren_idx + 1..)?;
-    let close_paren_rel = after_paren.iter().position(|&c| c == ')')?;
-    let url: String = after_paren.get(..close_paren_rel)?.iter().collect();
-    Some((label, url, paren_idx + 1 + close_paren_rel + 1))
+    let mut depth = 0usize;
+    let mut close_paren_rel: Option<usize> = None;
+    for (idx, &ch) in after_paren.iter().enumerate() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            if depth == 0 {
+                close_paren_rel = Some(idx);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let close_rel = close_paren_rel?;
+    let url: String = after_paren.get(..close_rel)?.iter().collect();
+    Some((label, url, paren_idx + 1 + close_rel + 1))
 }
 
 fn html_to_markdown_rules() -> &'static [(Regex, &'static str)] {
@@ -1804,6 +1925,33 @@ pub fn exec_compression(
                     let mime = guess_mime_from_filename(&entry_name);
                     new_bin.insert(key, make_binary_entry(&entry_bytes, mime, &entry_name));
                 }
+            } else if !is_gzip && output_format.eq_ignore_ascii_case("zlib") {
+                let decompressed = unzlib_bytes(&raw_bytes, &node.name)?;
+                let out_name = fname
+                    .strip_suffix(".zlib")
+                    .or_else(|| fname.strip_suffix(".zz"))
+                    .unwrap_or("decompressed.bin")
+                    .to_string();
+                let mime = guess_mime_from_filename(&out_name);
+                let out_key = if params.get("outputPrefix").is_some() {
+                    format!("{output_prefix}0")
+                } else {
+                    dest_prop.to_string()
+                };
+                new_bin.insert(out_key, make_binary_entry(&decompressed, mime, &out_name));
+            } else if !is_gzip && output_format.eq_ignore_ascii_case("deflate") {
+                let decompressed = inflate_raw_bytes(&raw_bytes, &node.name)?;
+                let out_name = fname
+                    .strip_suffix(".deflate")
+                    .unwrap_or("decompressed.bin")
+                    .to_string();
+                let mime = guess_mime_from_filename(&out_name);
+                let out_key = if params.get("outputPrefix").is_some() {
+                    format!("{output_prefix}0")
+                } else {
+                    dest_prop.to_string()
+                };
+                new_bin.insert(out_key, make_binary_entry(&decompressed, mime, &out_name));
             } else {
                 let decompressed = gunzip_bytes(&raw_bytes, &node.name)?;
                 let out_name = fname
@@ -1822,6 +1970,7 @@ pub fn exec_compression(
             out.push(Value::Object(obj));
         } else {
             // compress
+            let level = parse_compression_level(params.get("compressionLevel"));
             let prop_names: Vec<&str> = bin_props_raw
                 .split(',')
                 .map(str::trim)
@@ -1847,11 +1996,45 @@ pub fn exec_compression(
                 );
                 obj.insert("binary".to_string(), Value::Object(new_bin));
                 out.push(Value::Object(obj));
+            } else if output_format.eq_ignore_ascii_case("zlib") {
+                let first_prop = prop_names.first().copied().unwrap_or("data");
+                let (bytes, _mime, fname) = read_binary_entry(item, first_prop, &node.name)?;
+                let z_bytes = zlib_bytes_with_level(&bytes, level, &node.name)?;
+                let default_z_name = format!("{fname}.zlib");
+                let archive_name = params
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_z_name);
+                let mut new_bin = Map::new();
+                new_bin.insert(
+                    dest_prop.to_string(),
+                    make_binary_entry(&z_bytes, "application/zlib", archive_name),
+                );
+                obj.insert("binary".to_string(), Value::Object(new_bin));
+                out.push(Value::Object(obj));
+            } else if output_format.eq_ignore_ascii_case("deflate") {
+                let first_prop = prop_names.first().copied().unwrap_or("data");
+                let (bytes, _mime, fname) = read_binary_entry(item, first_prop, &node.name)?;
+                let d_bytes = deflate_raw_bytes_with_level(&bytes, level, &node.name)?;
+                let default_d_name = format!("{fname}.deflate");
+                let archive_name = params
+                    .get("fileName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_d_name);
+                let mut new_bin = Map::new();
+                new_bin.insert(
+                    dest_prop.to_string(),
+                    make_binary_entry(&d_bytes, "application/octet-stream", archive_name),
+                );
+                obj.insert("binary".to_string(), Value::Object(new_bin));
+                out.push(Value::Object(obj));
             } else {
                 // gzip
                 let first_prop = prop_names.first().copied().unwrap_or("data");
                 let (bytes, _mime, fname) = read_binary_entry(item, first_prop, &node.name)?;
-                let gz_bytes = gzip_bytes(&bytes, &node.name)?;
+                let gz_bytes = gzip_bytes_with_level(&bytes, level, &node.name)?;
                 let default_gz_name = format!("{fname}.gz");
                 let archive_name = params
                     .get("fileName")
@@ -1891,11 +2074,33 @@ fn guess_mime_from_filename(name: &str) -> &'static str {
     }
 }
 
+fn parse_compression_level(val: Option<&Value>) -> Compression {
+    match val {
+        Some(Value::Number(n)) => Compression::new((n.as_u64().unwrap_or(6).min(9)) as u32),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "0" => Compression::none(),
+            "fast" | "1" => Compression::fast(),
+            "best" | "9" => Compression::best(),
+            other => other
+                .parse::<u32>()
+                .map(|l| Compression::new(l.min(9)))
+                .unwrap_or_else(|_| Compression::default()),
+        },
+        _ => Compression::default(),
+    }
+}
+
 /// Deterministic RFC 1952 GZIP encoder (fixed mtime = 0).
 pub fn gzip_bytes(input: &[u8], node_name: &str) -> Result<Vec<u8>, EngineError> {
-    let mut encoder = GzBuilder::new()
-        .mtime(0)
-        .write(Vec::new(), Compression::default());
+    gzip_bytes_with_level(input, Compression::default(), node_name)
+}
+
+fn gzip_bytes_with_level(
+    input: &[u8],
+    level: Compression,
+    node_name: &str,
+) -> Result<Vec<u8>, EngineError> {
+    let mut encoder = GzBuilder::new().mtime(0).write(Vec::new(), level);
     encoder
         .write_all(input)
         .map_err(|e| EngineError::NodeExecutionFailed {
@@ -1908,6 +2113,96 @@ pub fn gzip_bytes(input: &[u8], node_name: &str) -> Result<Vec<u8>, EngineError>
             node: node_name.to_string(),
             message: format!("gzip finish failed: {e}"),
         })
+}
+
+/// RFC 1950 ZLIB encoder.
+pub fn zlib_bytes(input: &[u8], node_name: &str) -> Result<Vec<u8>, EngineError> {
+    zlib_bytes_with_level(input, Compression::default(), node_name)
+}
+
+fn zlib_bytes_with_level(
+    input: &[u8],
+    level: Compression,
+    node_name: &str,
+) -> Result<Vec<u8>, EngineError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), level);
+    encoder
+        .write_all(input)
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("zlib write failed: {e}"),
+        })?;
+    encoder
+        .finish()
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("zlib finish failed: {e}"),
+        })
+}
+
+/// RFC 1950 ZLIB decoder with strict `MAX_DECOMPRESSED_BYTES` decompression-bomb cap.
+pub fn unzlib_bytes(input: &[u8], node_name: &str) -> Result<Vec<u8>, EngineError> {
+    let decoder = ZlibDecoder::new(input);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("zlib decompress failed: {e}"),
+        })?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!(
+                "zlib payload exceeded max decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// RFC 1951 raw DEFLATE encoder.
+pub fn deflate_raw_bytes_with_level(
+    input: &[u8],
+    level: Compression,
+    node_name: &str,
+) -> Result<Vec<u8>, EngineError> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), level);
+    encoder
+        .write_all(input)
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("deflate write failed: {e}"),
+        })?;
+    encoder
+        .finish()
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("deflate finish failed: {e}"),
+        })
+}
+
+/// RFC 1951 raw DEFLATE decoder with strict `MAX_DECOMPRESSED_BYTES` decompression-bomb cap.
+pub fn inflate_raw_bytes(input: &[u8], node_name: &str) -> Result<Vec<u8>, EngineError> {
+    let decoder = DeflateDecoder::new(input);
+    let mut limited = decoder.take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!("deflate decompress failed: {e}"),
+        })?;
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(EngineError::NodeExecutionFailed {
+            node: node_name.to_string(),
+            message: format!(
+                "deflate payload exceeded max decompressed size ({MAX_DECOMPRESSED_BYTES} bytes)"
+            ),
+        });
+    }
+    Ok(out)
 }
 
 /// Safe RFC 1952 GZIP decoder with decompression bomb cap.

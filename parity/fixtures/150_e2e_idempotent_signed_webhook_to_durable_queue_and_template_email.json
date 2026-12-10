@@ -1,0 +1,194 @@
+{
+  "workflow": {
+    "id": "wf-e2e-signed-queue",
+    "name": "E2E Signed Idempotent Queue Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "events/ingest",
+          "idempotencyTtlSeconds": 300
+        }
+      },
+      {
+        "id": "2",
+        "name": "VerifySig",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "ed25519Verify",
+          "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+          "signature": "={{ $json.body.signature }}",
+          "value": "={{ $json.body.msgHex }}",
+          "valueEncoding": "hex",
+          "throwOnInvalid": true,
+          "dataPropertyName": "sigOk"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Enqueue",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "ingest-q",
+          "payload": "={{ { customer: $json.body.customer, amount: $json.body.amount } }}",
+          "nowOverrideUnix": 5000
+        }
+      },
+      {
+        "id": "4",
+        "name": "Consume",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "ingest-q",
+          "maxMessages": 1,
+          "nowOverrideUnix": 5000
+        }
+      },
+      {
+        "id": "5",
+        "name": "RenderTpl",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "template": "Receipt for {{payload.customer}}: {{currency payload.amount '$'}}",
+          "destinationKey": "receiptHtml"
+        }
+      },
+      {
+        "id": "6",
+        "name": "AckMsg",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "ingest-q",
+          "nowOverrideUnix": 5001
+        }
+      },
+      {
+        "id": "7",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { acked: $json.acked, receipt: $json.receiptHtml } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "VerifySig",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "VerifySig": {
+        "main": [
+          [
+            {
+              "node": "Enqueue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Enqueue": {
+        "main": [
+          [
+            {
+              "node": "Consume",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Consume": {
+        "main": [
+          [
+            {
+              "node": "RenderTpl",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RenderTpl": {
+        "main": [
+          [
+            {
+              "node": "AckMsg",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AckMsg": {
+        "main": [
+          [
+            {
+              "node": "Respond",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "expected_persisted_executions": 1,
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/events/ingest",
+      "headers": {
+        "Idempotency-Key": "e2e-sig-1"
+      },
+      "body": {
+        "customer": "Alice <Admin>",
+        "amount": 199.5,
+        "msgHex": "",
+        "signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+      },
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "false"
+      },
+      "expected_body": {
+        "acked": true,
+        "receipt": "Receipt for Alice &lt;Admin&gt;: $199.50"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/events/ingest",
+      "headers": {
+        "Idempotency-Key": "e2e-sig-1"
+      },
+      "body": {
+        "customer": "Alice <Admin>",
+        "amount": 199.5,
+        "msgHex": "",
+        "signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+      },
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "true"
+      },
+      "expected_body": {
+        "acked": true,
+        "receipt": "Receipt for Alice &lt;Admin&gt;: $199.50"
+      }
+    }
+  ]
+}

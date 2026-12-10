@@ -1,0 +1,225 @@
+{
+  "tenant_tokens": [
+    {
+      "token": "tok_ta_ed",
+      "tenant_id": "tenant-a",
+      "role": "editor",
+      "subject": "alice"
+    },
+    {
+      "token": "tok_tb_admin",
+      "tenant_id": "tenant-b",
+      "role": "admin",
+      "subject": "bob"
+    }
+  ],
+  "tenant_workflows": {
+    "tenant-a": [
+      {
+        "id": "wf-gov",
+        "name": "Tenant A Billing",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "bill",
+              "authentication": "none",
+              "idempotencyTtlSeconds": 300
+            }
+          },
+          {
+            "id": "2",
+            "name": "Out",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Out",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed"
+      },
+      "body": {
+        "message": "move path to bill-v2",
+        "workflow": {
+          "id": "wf-gov",
+          "name": "Tenant A Billing",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "bill-v2",
+                "authentication": "none",
+                "idempotencyTtlSeconds": 300
+              }
+            },
+            {
+              "id": "2",
+              "name": "Out",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "keepOnlySet": true,
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "rev",
+                      "value": "v2",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "Out",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-gov/diff",
+      "query": {
+        "from": "1",
+        "to": "2"
+      },
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"has_breaking_changes\":true",
+        "webhook_path_changed"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-gov/history",
+      "headers": {
+        "Authorization": "Bearer tok_tb_admin"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows/wf-gov/rollback",
+      "headers": {
+        "Authorization": "Bearer tok_tb_admin"
+      },
+      "body": {
+        "version": 1
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/bill-v2",
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed",
+        "Idempotency-Key": "k-v2"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "false"
+      },
+      "expected_body": {
+        "rev": "v2"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/bill-v2",
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed",
+        "Idempotency-Key": "k-v2"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "true"
+      },
+      "expected_body": {
+        "rev": "v2"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows/wf-gov/rollback",
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed"
+      },
+      "body": {
+        "version": 1,
+        "reason": "restore /bill route"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"new_version\":3"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/bill",
+      "headers": {
+        "Authorization": "Bearer tok_ta_ed"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "rev": "v1"
+      }
+    }
+  ]
+}

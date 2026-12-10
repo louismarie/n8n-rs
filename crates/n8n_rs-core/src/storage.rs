@@ -4,6 +4,10 @@ use crate::engine::{
 };
 use crate::error::EngineError;
 use crate::postgres_wire::redact_postgres_url;
+use crate::versioning::{
+    canonical_workflow_sha256, compute_workflow_diff, BreakingChange, WorkflowAuditRecord,
+    WorkflowDiff, WorkflowRevisionRecord, WorkflowRollbackOutcome,
+};
 use crate::workflow::{parse_workflow, Workflow};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -23,6 +27,25 @@ use std::time::Instant;
 
 static EXEC_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DLQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Default workspace tenant ID used in single-tenant mode.
+pub const DEFAULT_TENANT_ID: &str = "default";
+
+/// Cached webhook response persisted for `Idempotency-Key` deduplication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebhookIdempotencyRecord {
+    pub tenant_id: String,
+    pub route_key: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
+    pub status_code: u16,
+    pub content_type: String,
+    pub headers: BTreeMap<String, String>,
+    pub body_bytes: Vec<u8>,
+    pub execution_id: String,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+}
 
 /// Decrypted credential payload held strictly in memory during execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -421,6 +444,25 @@ impl CredentialCipher {
         Ok(Self { key_bytes })
     }
 
+    /// Derives a tenant-isolated 256-bit AES key from this master cipher.
+    /// The `"default"` tenant retains the base key for full backward compatibility,
+    /// while every named tenant receives a cryptographically independent subkey so
+    /// Tenant A's cipher can never decrypt Tenant B's ciphertext.
+    pub fn for_tenant(&self, tenant_id: &str) -> Self {
+        let tid = normalize_tenant_id(tenant_id);
+        if tid == DEFAULT_TENANT_ID {
+            return self.clone();
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(self.key_bytes);
+        hasher.update(b"::n8n-rs::tenant::");
+        hasher.update(tid.as_bytes());
+        let digest = hasher.finalize();
+        let mut derived = [0u8; 32];
+        derived.copy_from_slice(&digest);
+        Self { key_bytes: derived }
+    }
+
     /// Reads `N8N_ENCRYPTION_KEY` from the environment.
     pub fn from_env() -> Result<Self, EngineError> {
         let key = std::env::var("N8N_ENCRYPTION_KEY").map_err(|_| {
@@ -504,15 +546,55 @@ impl Storage {
                 PRAGMA foreign_keys = ON;
 
                 CREATE TABLE IF NOT EXISTS workflows (
-                    id TEXT PRIMARY KEY,
+                    id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
                     name TEXT NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1,
                     json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, id)
                 );
+
+                CREATE TABLE IF NOT EXISTS workflow_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    workflow_id TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    json TEXT NOT NULL,
+                    author TEXT NOT NULL DEFAULT 'system',
+                    message TEXT NOT NULL DEFAULT '',
+                    parent_version INTEGER,
+                    is_rollback INTEGER NOT NULL DEFAULT 0,
+                    rollback_from_version INTEGER,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (tenant_id, workflow_id, version)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_wf_revisions_lookup
+                    ON workflow_revisions (tenant_id, workflow_id, version DESC);
+
+                CREATE TABLE IF NOT EXISTS workflow_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    workflow_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    from_version INTEGER,
+                    to_version INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    breaking_changes_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_wf_audit_lookup
+                    ON workflow_audit_log (tenant_id, workflow_id, id DESC);
 
                 CREATE TABLE IF NOT EXISTS executions (
                     id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
                     workflow_id TEXT NOT NULL,
                     workflow_name TEXT NOT NULL,
                     trigger_type TEXT NOT NULL,
@@ -539,17 +621,21 @@ impl Storage {
                     ON executions (status);
 
                 CREATE TABLE IF NOT EXISTS credentials (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL UNIQUE,
+                    id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL,
                     cred_type TEXT NOT NULL,
                     nonce BLOB NOT NULL,
                     ciphertext BLOB NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, id),
+                    UNIQUE (tenant_id, name)
                 );
 
                 CREATE TABLE IF NOT EXISTS dead_letter_queue (
                     id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
                     execution_id TEXT NOT NULL,
                     workflow_id TEXT NOT NULL,
                     workflow_name TEXT NOT NULL,
@@ -570,11 +656,45 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_dlq_workflow_id
                     ON dead_letter_queue (workflow_id);
+
+                CREATE TABLE IF NOT EXISTS webhook_idempotency (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    route_key TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    content_type TEXT NOT NULL,
+                    headers_json TEXT NOT NULL,
+                    body_bytes BLOB NOT NULL,
+                    execution_id TEXT NOT NULL,
+                    created_at_unix INTEGER NOT NULL,
+                    expires_at_unix INTEGER NOT NULL,
+                    PRIMARY KEY (tenant_id, route_key, idempotency_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_webhook_idemp_expires
+                    ON webhook_idempotency (expires_at_unix);
                 ",
             )
             .map_err(|e| EngineError::Storage(format!("schema init failed: {e}")))?;
 
         // Backward-compatible column migrations for pre-existing databases
+        let _ = self.conn.execute(
+            "ALTER TABLE workflows ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflows_tenant_id ON workflows (tenant_id, id)",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE executions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_executions_tenant_started ON executions (tenant_id, started_at DESC)",
+            [],
+        );
         let _ = self
             .conn
             .execute("ALTER TABLE executions ADD COLUMN failed_node TEXT", []);
@@ -586,11 +706,84 @@ impl Storage {
             "ALTER TABLE executions ADD COLUMN input_items_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
+        let _ = self.conn.execute(
+            "ALTER TABLE credentials ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_tenant_id ON credentials (tenant_id, id)",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_credentials_tenant_name ON credentials (tenant_id, name)",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE dead_letter_queue ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dlq_tenant_status ON dead_letter_queue (tenant_id, status, created_at DESC)",
+            [],
+        );
         Ok(())
     }
 
-    /// Inserts or updates a workflow definition.
+    /// Inserts or updates a workflow definition in the default tenant and records an immutable
+    /// revision if the canonical workflow definition changed.
     pub fn upsert_workflow(&self, wf: &Workflow) -> Result<String, EngineError> {
+        self.upsert_workflow_for_tenant(DEFAULT_TENANT_ID, wf)
+    }
+
+    /// Inserts or updates a workflow definition scoped to `tenant_id` and records an immutable
+    /// revision in `workflow_revisions` whenever the canonical snapshot changes.
+    pub fn upsert_workflow_for_tenant(
+        &self,
+        tenant_id: &str,
+        wf: &Workflow,
+    ) -> Result<String, EngineError> {
+        let rev = self.save_workflow_revision_internal(
+            tenant_id, wf, "system", "", "deploy", false, None, true,
+        )?;
+        Ok(rev.workflow_id)
+    }
+
+    /// Saves a workflow definition for the default tenant and records an immutable revision + audit log.
+    pub fn save_workflow_revision(
+        &self,
+        wf: &Workflow,
+        author: &str,
+        message: &str,
+    ) -> Result<WorkflowRevisionRecord, EngineError> {
+        self.save_workflow_revision_for_tenant(DEFAULT_TENANT_ID, wf, author, message)
+    }
+
+    /// Saves a workflow definition scoped to `tenant_id` and creates a new immutable revision + audit trail.
+    pub fn save_workflow_revision_for_tenant(
+        &self,
+        tenant_id: &str,
+        wf: &Workflow,
+        author: &str,
+        message: &str,
+    ) -> Result<WorkflowRevisionRecord, EngineError> {
+        self.save_workflow_revision_internal(
+            tenant_id, wf, author, message, "save", false, None, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_workflow_revision_internal(
+        &self,
+        tenant_id: &str,
+        wf: &Workflow,
+        author: &str,
+        message: &str,
+        action: &str,
+        is_rollback: bool,
+        rollback_from_version: Option<u64>,
+        dedupe_identical: bool,
+    ) -> Result<WorkflowRevisionRecord, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let id = wf
             .id
             .clone()
@@ -598,30 +791,417 @@ impl Storage {
             .unwrap_or_else(|| sanitize_id(&wf.name));
         let json = serde_json::to_string(wf)
             .map_err(|e| EngineError::Storage(format!("failed serializing workflow: {e}")))?;
+        let sha256 = canonical_workflow_sha256(wf)?;
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        self.conn
-            .execute(
-                "INSERT INTO workflows (id, name, active, json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    active = excluded.active,
-                    json = excluded.json,
-                    updated_at = excluded.updated_at",
-                params![id, wf.name, i64::from(wf.active), json, now],
-            )
-            .map_err(|e| EngineError::Storage(format!("upsert_workflow failed: {e}")))?;
-        Ok(id)
+        let safe_author = if author.trim().is_empty() {
+            "system"
+        } else {
+            author.trim()
+        };
+
+        self.conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| {
+            EngineError::Storage(format!("save_workflow_revision BEGIN failed: {e}"))
+        })?;
+
+        let tx_res = (|| -> Result<WorkflowRevisionRecord, EngineError> {
+            let latest_opt = self.get_latest_workflow_revision_inner(tid, &id)?;
+            if dedupe_identical {
+                if let Some(ref latest) = latest_opt {
+                    if latest.sha256 == sha256
+                        && latest.workflow_name == wf.name
+                        && latest.active == wf.active
+                    {
+                        return Ok(latest.clone());
+                    }
+                }
+            }
+
+            let (next_version, parent_version, breaking_changes) = match latest_opt {
+                Some(ref prev) => {
+                    let breaking = parse_workflow(&prev.json)
+                        .map(|old_wf| compute_workflow_diff(&old_wf, wf).breaking_changes)
+                        .unwrap_or_default();
+                    (prev.version.saturating_add(1), Some(prev.version), breaking)
+                }
+                None => (1u64, None, Vec::new()),
+            };
+
+            self.conn
+                .execute(
+                    "INSERT INTO workflows (id, tenant_id, name, active, json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(tenant_id, id) DO UPDATE SET
+                        name = excluded.name,
+                        active = excluded.active,
+                        json = excluded.json,
+                        updated_at = excluded.updated_at",
+                    params![id, tid, wf.name, i64::from(wf.active), json, now],
+                )
+                .map_err(|e| EngineError::Storage(format!("upsert_workflow failed: {e}")))?;
+
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_revisions (
+                        tenant_id, workflow_id, version, sha256, workflow_name, active,
+                        json, author, message, parent_version, is_rollback, rollback_from_version,
+                        created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        tid,
+                        id,
+                        next_version as i64,
+                        sha256,
+                        wf.name,
+                        i64::from(wf.active),
+                        json,
+                        safe_author,
+                        message,
+                        parent_version.map(|v| v as i64),
+                        i64::from(is_rollback),
+                        rollback_from_version.map(|v| v as i64),
+                        now
+                    ],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("insert workflow_revision failed: {e}"))
+                })?;
+
+            let rev_row_id = self.conn.last_insert_rowid();
+            let breaking_json =
+                serde_json::to_string(&breaking_changes).unwrap_or_else(|_| "[]".into());
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_audit_log (
+                        tenant_id, workflow_id, action, from_version, to_version,
+                        actor, reason, breaking_changes_json, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        tid,
+                        id,
+                        action,
+                        parent_version.map(|v| v as i64),
+                        next_version as i64,
+                        safe_author,
+                        message,
+                        breaking_json,
+                        now
+                    ],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("insert workflow_audit_log failed: {e}"))
+                })?;
+
+            Ok(WorkflowRevisionRecord {
+                id: rev_row_id,
+                tenant_id: tid.to_string(),
+                workflow_id: id,
+                version: next_version,
+                sha256,
+                workflow_name: wf.name.clone(),
+                active: wf.active,
+                json,
+                author: safe_author.to_string(),
+                message: message.to_string(),
+                parent_version,
+                is_rollback,
+                rollback_from_version,
+                created_at: now,
+            })
+        })();
+
+        match tx_res {
+            Ok(rec) => {
+                self.conn.execute_batch("COMMIT;").map_err(|e| {
+                    EngineError::Storage(format!("save_workflow_revision COMMIT failed: {e}"))
+                })?;
+                Ok(rec)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 
-    /// Lists all persisted workflows ordered deterministically by id.
-    pub fn list_workflows(&self) -> Result<Vec<StoredWorkflowRecord>, EngineError> {
+    fn get_latest_workflow_revision_inner(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowRevisionRecord>, EngineError> {
+        self.conn
+            .query_row(
+                "SELECT id, tenant_id, workflow_id, version, sha256, workflow_name, active,
+                        json, author, message, parent_version, is_rollback, rollback_from_version,
+                        created_at
+                 FROM workflow_revisions
+                 WHERE tenant_id = ?1 AND workflow_id = ?2
+                 ORDER BY version DESC
+                 LIMIT 1",
+                params![tenant_id, workflow_id],
+                decode_workflow_revision_row,
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_latest_workflow_revision failed: {e}")))
+    }
+
+    /// Lists immutable workflow revisions for the default tenant ordered newest-first.
+    pub fn list_workflow_revisions(
+        &self,
+        workflow_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRevisionRecord>, EngineError> {
+        self.list_workflow_revisions_for_tenant(DEFAULT_TENANT_ID, workflow_id, limit)
+    }
+
+    /// Lists immutable workflow revisions scoped to `tenant_id` ordered newest-first.
+    pub fn list_workflow_revisions_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRevisionRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let lim = limit.clamp(1, 1000) as i64;
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, active, json, updated_at FROM workflows ORDER BY id ASC")
+            .prepare(
+                "SELECT id, tenant_id, workflow_id, version, sha256, workflow_name, active,
+                        json, author, message, parent_version, is_rollback, rollback_from_version,
+                        created_at
+                 FROM workflow_revisions
+                 WHERE tenant_id = ?1 AND workflow_id = ?2
+                 ORDER BY version DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| EngineError::Storage(format!("list_workflow_revisions prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![tid, workflow_id, lim], decode_workflow_revision_row)
+            .map_err(|e| EngineError::Storage(format!("list_workflow_revisions query: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| EngineError::Storage(format!("revision row decode: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a specific immutable workflow revision for the default tenant.
+    pub fn get_workflow_revision(
+        &self,
+        workflow_id: &str,
+        version: u64,
+    ) -> Result<Option<WorkflowRevisionRecord>, EngineError> {
+        self.get_workflow_revision_for_tenant(DEFAULT_TENANT_ID, workflow_id, version)
+    }
+
+    /// Fetches a specific immutable workflow revision scoped to `tenant_id`.
+    pub fn get_workflow_revision_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        version: u64,
+    ) -> Result<Option<WorkflowRevisionRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        self.conn
+            .query_row(
+                "SELECT id, tenant_id, workflow_id, version, sha256, workflow_name, active,
+                        json, author, message, parent_version, is_rollback, rollback_from_version,
+                        created_at
+                 FROM workflow_revisions
+                 WHERE tenant_id = ?1 AND workflow_id = ?2 AND version = ?3",
+                params![tid, workflow_id, version as i64],
+                decode_workflow_revision_row,
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_workflow_revision failed: {e}")))
+    }
+
+    /// Computes a semantic diff between two stored revisions in the default tenant.
+    pub fn diff_workflow_revisions(
+        &self,
+        workflow_id: &str,
+        from_version: u64,
+        to_version: u64,
+    ) -> Result<WorkflowDiff, EngineError> {
+        self.diff_workflow_revisions_for_tenant(
+            DEFAULT_TENANT_ID,
+            workflow_id,
+            from_version,
+            to_version,
+        )
+    }
+
+    /// Computes a semantic diff between two stored revisions scoped to `tenant_id`.
+    pub fn diff_workflow_revisions_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        from_version: u64,
+        to_version: u64,
+    ) -> Result<WorkflowDiff, EngineError> {
+        let rev_a = self
+            .get_workflow_revision_for_tenant(tenant_id, workflow_id, from_version)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!(
+                    "workflow '{workflow_id}' revision v{from_version} not found"
+                ))
+            })?;
+        let rev_b = self
+            .get_workflow_revision_for_tenant(tenant_id, workflow_id, to_version)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!(
+                    "workflow '{workflow_id}' revision v{to_version} not found"
+                ))
+            })?;
+        let wf_a = parse_workflow(&rev_a.json)?;
+        let wf_b = parse_workflow(&rev_b.json)?;
+        let mut diff = compute_workflow_diff(&wf_a, &wf_b);
+        diff.from_version = Some(from_version);
+        diff.to_version = Some(to_version);
+        Ok(diff)
+    }
+
+    /// Rolls back a workflow in the default tenant to `target_version`, creating a new immutable
+    /// revision and recording a full audit trail entry.
+    pub fn rollback_workflow(
+        &self,
+        workflow_id: &str,
+        target_version: u64,
+        actor: &str,
+        reason: &str,
+    ) -> Result<WorkflowRollbackOutcome, EngineError> {
+        self.rollback_workflow_for_tenant(
+            DEFAULT_TENANT_ID,
+            workflow_id,
+            target_version,
+            actor,
+            reason,
+        )
+    }
+
+    /// Rolls back a workflow scoped to `tenant_id` to `target_version`, creating a new immutable
+    /// revision (`version = latest + 1`, `is_rollback = true`) and audit record.
+    pub fn rollback_workflow_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        target_version: u64,
+        actor: &str,
+        reason: &str,
+    ) -> Result<WorkflowRollbackOutcome, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let latest = self
+            .get_latest_workflow_revision_inner(tid, workflow_id)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!("workflow '{workflow_id}' has no revision history"))
+            })?;
+        let target = self
+            .get_workflow_revision_for_tenant(tid, workflow_id, target_version)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!(
+                    "workflow '{workflow_id}' revision v{target_version} not found"
+                ))
+            })?;
+        let current_wf = parse_workflow(&latest.json)?;
+        let mut target_wf = parse_workflow(&target.json)?;
+        if target_wf.id.as_deref().unwrap_or("").is_empty() {
+            target_wf.id = Some(workflow_id.to_string());
+        }
+
+        let mut diff = compute_workflow_diff(&current_wf, &target_wf);
+        let effective_reason = if reason.trim().is_empty() {
+            format!("rollback to v{target_version}")
+        } else {
+            reason.trim().to_string()
+        };
+
+        let new_rev = self.save_workflow_revision_internal(
+            tid,
+            &target_wf,
+            actor,
+            &effective_reason,
+            "rollback",
+            true,
+            Some(target_version),
+            false,
+        )?;
+        diff.from_version = Some(latest.version);
+        diff.to_version = Some(new_rev.version);
+
+        Ok(WorkflowRollbackOutcome {
+            tenant_id: tid.to_string(),
+            workflow_id: workflow_id.to_string(),
+            previous_version: latest.version,
+            target_version,
+            new_version: new_rev.version,
+            sha256: new_rev.sha256,
+            actor: new_rev.author,
+            reason: effective_reason,
+            diff,
+            created_at: new_rev.created_at,
+        })
+    }
+
+    /// Lists workflow governance audit records for the default tenant.
+    pub fn list_workflow_audit(
+        &self,
+        workflow_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkflowAuditRecord>, EngineError> {
+        self.list_workflow_audit_for_tenant(DEFAULT_TENANT_ID, workflow_id, limit)
+    }
+
+    /// Lists workflow governance audit records scoped to `tenant_id` ordered newest-first.
+    pub fn list_workflow_audit_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkflowAuditRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let lim = limit.clamp(1, 1000) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, tenant_id, workflow_id, action, from_version, to_version,
+                        actor, reason, breaking_changes_json, created_at
+                 FROM workflow_audit_log
+                 WHERE tenant_id = ?1 AND workflow_id = ?2
+                 ORDER BY id DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| EngineError::Storage(format!("list_workflow_audit prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![tid, workflow_id, lim], decode_workflow_audit_row)
+            .map_err(|e| EngineError::Storage(format!("list_workflow_audit query: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| EngineError::Storage(format!("audit row decode: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all persisted workflows in the default tenant ordered deterministically by id.
+    pub fn list_workflows(&self) -> Result<Vec<StoredWorkflowRecord>, EngineError> {
+        self.list_workflows_for_tenant(DEFAULT_TENANT_ID)
+    }
+
+    /// Lists all persisted workflows scoped to `tenant_id` ordered deterministically by id.
+    pub fn list_workflows_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<StoredWorkflowRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, active, json, updated_at
+                 FROM workflows
+                 WHERE tenant_id = ?1
+                 ORDER BY id ASC",
+            )
             .map_err(|e| EngineError::Storage(format!("list_workflows prepare failed: {e}")))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![tid], |row| {
                 Ok(StoredWorkflowRecord {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -639,12 +1219,24 @@ impl Storage {
         Ok(out)
     }
 
-    /// Fetches a single workflow by id.
+    /// Fetches a single workflow by id in the default tenant.
     pub fn get_workflow(&self, id: &str) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        self.get_workflow_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Fetches a single workflow by id scoped to `tenant_id`.
+    pub fn get_workflow_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         self.conn
             .query_row(
-                "SELECT id, name, active, json, updated_at FROM workflows WHERE id = ?1",
-                params![id],
+                "SELECT id, name, active, json, updated_at
+                 FROM workflows
+                 WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
                 |row| {
                     Ok(StoredWorkflowRecord {
                         id: row.get(0)?,
@@ -659,7 +1251,7 @@ impl Storage {
             .map_err(|e| EngineError::Storage(format!("get_workflow failed: {e}")))
     }
 
-    /// Persists an execution outcome (either `Ok(ExecutionResult)` or `Err(error_message)`).
+    /// Persists an execution outcome in the default tenant (either `Ok(ExecutionResult)` or `Err(error_message)`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_execution(
         &self,
@@ -671,6 +1263,32 @@ impl Storage {
         duration_us: u64,
         result: Result<&ExecutionResult, &str>,
     ) -> Result<String, EngineError> {
+        self.record_execution_for_tenant(
+            DEFAULT_TENANT_ID,
+            workflow_id,
+            workflow_name,
+            trigger_type,
+            started_at,
+            finished_at,
+            duration_us,
+            result,
+        )
+    }
+
+    /// Persists an execution outcome scoped to `tenant_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_execution_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        trigger_type: &str,
+        started_at: &str,
+        finished_at: &str,
+        duration_us: u64,
+        result: Result<&ExecutionResult, &str>,
+    ) -> Result<String, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let exec_id = generate_execution_id();
         let (status, outputs_json, trace_json, errors_json, error_msg) = match result {
             Ok(res) => {
@@ -692,13 +1310,14 @@ impl Storage {
         self.conn
             .execute(
                 "INSERT INTO executions (
-                    id, workflow_id, workflow_name, trigger_type, status,
+                    id, tenant_id, workflow_id, workflow_name, trigger_type, status,
                     started_at, finished_at, duration_us,
                     node_outputs_json, trace_json, errors_json, error_message,
                     failed_node, parent_execution_id, input_items_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, '[]')",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL, '[]')",
                 params![
                     exec_id,
+                    tid,
                     workflow_id,
                     workflow_name,
                     trigger_type,
@@ -717,7 +1336,7 @@ impl Storage {
         Ok(exec_id)
     }
 
-    /// Inserts a newly queued execution record (`status = 'queued'`) for the worker-pool queue.
+    /// Inserts a newly queued execution record (`status = 'queued'`) in the default tenant.
     pub fn enqueue_execution(
         &self,
         workflow_id: &str,
@@ -726,19 +1345,41 @@ impl Storage {
         input_items: &[Value],
         parent_execution_id: Option<&str>,
     ) -> Result<String, EngineError> {
+        self.enqueue_execution_for_tenant(
+            DEFAULT_TENANT_ID,
+            workflow_id,
+            workflow_name,
+            trigger_type,
+            input_items,
+            parent_execution_id,
+        )
+    }
+
+    /// Inserts a newly queued execution record scoped to `tenant_id`.
+    pub fn enqueue_execution_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        trigger_type: &str,
+        input_items: &[Value],
+        parent_execution_id: Option<&str>,
+    ) -> Result<String, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let exec_id = generate_execution_id();
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let input_json = serde_json::to_string(input_items).unwrap_or_else(|_| "[]".into());
         self.conn
             .execute(
                 "INSERT INTO executions (
-                    id, workflow_id, workflow_name, trigger_type, status,
+                    id, tenant_id, workflow_id, workflow_name, trigger_type, status,
                     started_at, finished_at, duration_us,
                     node_outputs_json, trace_json, errors_json, error_message,
                     failed_node, parent_execution_id, input_items_json
-                 ) VALUES (?1, ?2, ?3, ?4, 'queued', ?5, '', 0, '{}', '[]', '[]', NULL, NULL, ?6, ?7)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, '', 0, '{}', '[]', '[]', NULL, NULL, ?7, ?8)",
                 params![
                     exec_id,
+                    tid,
                     workflow_id,
                     workflow_name,
                     trigger_type,
@@ -889,12 +1530,23 @@ impl Storage {
         Ok(changed > 0)
     }
 
-    /// Lists execution logs ordered newest-first, optionally filtered by `workflow_id`.
+    /// Lists execution logs in the default tenant ordered newest-first, optionally filtered by `workflow_id`.
     pub fn list_executions(
         &self,
         workflow_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ExecutionLogRecord>, EngineError> {
+        self.list_executions_for_tenant(DEFAULT_TENANT_ID, workflow_id, limit)
+    }
+
+    /// Lists execution logs scoped strictly to `tenant_id`, ordered newest-first.
+    pub fn list_executions_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionLogRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let lim = limit.clamp(1, 1000) as i64;
         let mut out = Vec::new();
         if let Some(wf_id) = workflow_id {
@@ -906,13 +1558,13 @@ impl Storage {
                             node_outputs_json, trace_json, errors_json, error_message,
                             failed_node, parent_execution_id, input_items_json
                      FROM executions
-                     WHERE workflow_id = ?1
+                     WHERE tenant_id = ?1 AND workflow_id = ?2
                      ORDER BY started_at DESC, id DESC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )
                 .map_err(|e| EngineError::Storage(format!("list_executions prepare: {e}")))?;
             let rows = stmt
-                .query_map(params![wf_id, lim], decode_execution_row)
+                .query_map(params![tid, wf_id, lim], decode_execution_row)
                 .map_err(|e| EngineError::Storage(format!("list_executions query: {e}")))?;
             for r in rows {
                 out.push(r.map_err(|e| EngineError::Storage(format!("exec row: {e}")))?);
@@ -926,12 +1578,13 @@ impl Storage {
                             node_outputs_json, trace_json, errors_json, error_message,
                             failed_node, parent_execution_id, input_items_json
                      FROM executions
+                     WHERE tenant_id = ?1
                      ORDER BY started_at DESC, id DESC
-                     LIMIT ?1",
+                     LIMIT ?2",
                 )
                 .map_err(|e| EngineError::Storage(format!("list_executions prepare: {e}")))?;
             let rows = stmt
-                .query_map(params![lim], decode_execution_row)
+                .query_map(params![tid, lim], decode_execution_row)
                 .map_err(|e| EngineError::Storage(format!("list_executions query: {e}")))?;
             for r in rows {
                 out.push(r.map_err(|e| EngineError::Storage(format!("exec row: {e}")))?);
@@ -940,23 +1593,33 @@ impl Storage {
         Ok(out)
     }
 
-    /// Fetches a single execution record by ID.
+    /// Fetches a single execution record by ID in the default tenant.
     pub fn get_execution(&self, id: &str) -> Result<Option<ExecutionLogRecord>, EngineError> {
+        self.get_execution_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Fetches a single execution record by ID scoped strictly to `tenant_id`.
+    pub fn get_execution_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<ExecutionLogRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         self.conn
             .query_row(
                 "SELECT id, workflow_id, workflow_name, trigger_type, status,
                         started_at, finished_at, duration_us,
                         node_outputs_json, trace_json, errors_json, error_message,
                         failed_node, parent_execution_id, input_items_json
-                 FROM executions WHERE id = ?1",
-                params![id],
+                 FROM executions WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
                 decode_execution_row,
             )
             .optional()
             .map_err(|e| EngineError::Storage(format!("get_execution failed: {e}")))
     }
 
-    /// Encrypts and upserts a credential in SQLite using AES-256-GCM.
+    /// Encrypts and upserts a credential in SQLite using AES-256-GCM in the default tenant.
     pub fn save_credential(
         &self,
         cipher: &CredentialCipher,
@@ -965,37 +1628,66 @@ impl Storage {
         cred_type: &str,
         data: &Value,
     ) -> Result<(), EngineError> {
-        let (nonce, ciphertext) = cipher.encrypt_json(data)?;
+        self.save_credential_for_tenant(DEFAULT_TENANT_ID, cipher, id, name, cred_type, data)
+    }
+
+    /// Encrypts and upserts a credential scoped to `tenant_id` using a tenant-derived AES-256-GCM key.
+    pub fn save_credential_for_tenant(
+        &self,
+        tenant_id: &str,
+        cipher: &CredentialCipher,
+        id: &str,
+        name: &str,
+        cred_type: &str,
+        data: &Value,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let tenant_cipher = cipher.for_tenant(tid);
+        let (nonce, ciphertext) = tenant_cipher.encrypt_json(data)?;
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         self.conn
             .execute(
-                "INSERT INTO credentials (id, name, cred_type, nonce, ciphertext, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
+                "INSERT INTO credentials (id, tenant_id, name, cred_type, nonce, ciphertext, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(tenant_id, id) DO UPDATE SET
                     name = excluded.name,
                     cred_type = excluded.cred_type,
                     nonce = excluded.nonce,
                     ciphertext = excluded.ciphertext,
                     updated_at = excluded.updated_at",
-                params![id, name, cred_type, nonce, ciphertext, now, now],
+                params![id, tid, name, cred_type, nonce, ciphertext, now, now],
             )
             .map_err(|e| EngineError::Storage(format!("save_credential failed: {e}")))?;
         Ok(())
     }
 
-    /// Decrypts a single credential by id or name.
+    /// Decrypts a single credential by id or name in the default tenant.
     pub fn load_credential(
         &self,
         cipher: &CredentialCipher,
         id_or_name: &str,
     ) -> Result<Option<CredentialRecord>, EngineError> {
+        self.load_credential_for_tenant(DEFAULT_TENANT_ID, cipher, id_or_name)
+    }
+
+    /// Decrypts a single credential scoped strictly to `tenant_id`.
+    pub fn load_credential_for_tenant(
+        &self,
+        tenant_id: &str,
+        cipher: &CredentialCipher,
+        id_or_name: &str,
+    ) -> Result<Option<CredentialRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let tenant_cipher = cipher.for_tenant(tid);
         type CredRow = (String, String, String, Vec<u8>, Vec<u8>);
         let row_opt: Option<CredRow> = self
             .conn
             .query_row(
                 "SELECT id, name, cred_type, nonce, ciphertext
-                 FROM credentials WHERE id = ?1 OR name = ?1 LIMIT 1",
-                params![id_or_name],
+                 FROM credentials
+                 WHERE tenant_id = ?1 AND (id = ?2 OR name = ?2)
+                 LIMIT 1",
+                params![tid, id_or_name],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -1012,7 +1704,7 @@ impl Storage {
         let Some((id, name, cred_type, nonce, ciphertext)) = row_opt else {
             return Ok(None);
         };
-        let data = cipher.decrypt_json(&nonce, &ciphertext)?;
+        let data = tenant_cipher.decrypt_json(&nonce, &ciphertext)?;
         Ok(Some(CredentialRecord {
             id,
             name,
@@ -1021,19 +1713,33 @@ impl Storage {
         }))
     }
 
-    /// Loads and decrypts all credentials into a lookup map keyed by both ID and Name.
+    /// Loads and decrypts all credentials in the default tenant into a lookup map keyed by both ID and Name.
     pub fn load_all_credentials(
         &self,
         cipher: &CredentialCipher,
     ) -> Result<BTreeMap<String, CredentialRecord>, EngineError> {
+        self.load_all_credentials_for_tenant(DEFAULT_TENANT_ID, cipher)
+    }
+
+    /// Loads and decrypts all credentials scoped strictly to `tenant_id`.
+    pub fn load_all_credentials_for_tenant(
+        &self,
+        tenant_id: &str,
+        cipher: &CredentialCipher,
+    ) -> Result<BTreeMap<String, CredentialRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let tenant_cipher = cipher.for_tenant(tid);
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, cred_type, nonce, ciphertext FROM credentials ORDER BY id ASC",
+                "SELECT id, name, cred_type, nonce, ciphertext
+                 FROM credentials
+                 WHERE tenant_id = ?1
+                 ORDER BY id ASC",
             )
             .map_err(|e| EngineError::Storage(format!("load_all_credentials prepare: {e}")))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![tid], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1048,7 +1754,7 @@ impl Storage {
         for row in rows {
             let (id, name, cred_type, nonce, ciphertext) =
                 row.map_err(|e| EngineError::Storage(format!("cred row decode: {e}")))?;
-            let data = cipher.decrypt_json(&nonce, &ciphertext)?;
+            let data = tenant_cipher.decrypt_json(&nonce, &ciphertext)?;
             let rec = CredentialRecord {
                 id: id.clone(),
                 name: name.clone(),
@@ -1061,16 +1767,28 @@ impl Storage {
         Ok(map)
     }
 
-    /// Lists non-secret credential metadata summaries.
+    /// Lists non-secret credential metadata summaries in the default tenant.
     pub fn list_credential_summaries(&self) -> Result<Vec<CredentialSummary>, EngineError> {
+        self.list_credential_summaries_for_tenant(DEFAULT_TENANT_ID)
+    }
+
+    /// Lists non-secret credential metadata summaries scoped strictly to `tenant_id`.
+    pub fn list_credential_summaries_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<CredentialSummary>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, cred_type, created_at, updated_at FROM credentials ORDER BY id ASC",
+                "SELECT id, name, cred_type, created_at, updated_at
+                 FROM credentials
+                 WHERE tenant_id = ?1
+                 ORDER BY id ASC",
             )
             .map_err(|e| EngineError::Storage(format!("list_credentials prepare: {e}")))?;
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![tid], |row| {
                 Ok(CredentialSummary {
                     id: row.get(0)?,
                     name: row.get(1)?,
@@ -1087,9 +1805,7 @@ impl Storage {
         Ok(out)
     }
 
-    /// Atomically rotates the AES-256-GCM encryption key for all stored credential rows.
-    /// Decrypts every row using `old_cipher`, re-encrypts with a fresh random 96-bit nonce
-    /// under `new_cipher`, and commits inside a single SQLite transaction (rolls back on any error).
+    /// Atomically rotates the AES-256-GCM encryption key for all stored credential rows across all tenants.
     pub fn rotate_credential_key(
         &self,
         old_cipher: &CredentialCipher,
@@ -1100,10 +1816,12 @@ impl Storage {
         })?;
 
         let result = (|| -> Result<usize, EngineError> {
-            let rows_to_rotate: Vec<(String, Vec<u8>, Vec<u8>)> = {
+            let rows_to_rotate: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
                 let mut stmt = self
                     .conn
-                    .prepare("SELECT id, nonce, ciphertext FROM credentials ORDER BY id ASC")
+                    .prepare(
+                        "SELECT tenant_id, id, nonce, ciphertext FROM credentials ORDER BY tenant_id ASC, id ASC",
+                    )
                     .map_err(|e| {
                         EngineError::Storage(format!("rotate_credential_key prepare: {e}"))
                     })?;
@@ -1111,8 +1829,9 @@ impl Storage {
                     .query_map([], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
-                            row.get::<_, Vec<u8>>(1)?,
+                            row.get::<_, String>(1)?,
                             row.get::<_, Vec<u8>>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
                         ))
                     })
                     .map_err(|e| {
@@ -1129,13 +1848,16 @@ impl Storage {
 
             let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let mut rotated = 0usize;
-            for (id, old_nonce, old_ct) in rows_to_rotate {
-                let decrypted = old_cipher.decrypt_json(&old_nonce, &old_ct)?;
-                let (new_nonce, new_ct) = new_cipher.encrypt_json(&decrypted)?;
+            for (tid, id, old_nonce, old_ct) in rows_to_rotate {
+                let decrypted = old_cipher
+                    .for_tenant(&tid)
+                    .decrypt_json(&old_nonce, &old_ct)?;
+                let (new_nonce, new_ct) = new_cipher.for_tenant(&tid).encrypt_json(&decrypted)?;
                 self.conn
                     .execute(
-                        "UPDATE credentials SET nonce = ?1, ciphertext = ?2, updated_at = ?3 WHERE id = ?4",
-                        params![new_nonce, new_ct, now, id],
+                        "UPDATE credentials SET nonce = ?1, ciphertext = ?2, updated_at = ?3
+                         WHERE tenant_id = ?4 AND id = ?5",
+                        params![new_nonce, new_ct, now, tid, id],
                     )
                     .map_err(|e| {
                         EngineError::Storage(format!("rotate_credential_key update failed: {e}"))
@@ -1159,6 +1881,24 @@ impl Storage {
         }
     }
 
+    /// Returns raw `(nonce, ciphertext)` for verification tests in a given tenant.
+    #[allow(clippy::type_complexity)]
+    pub fn raw_credential_ciphertext_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        self.conn
+            .query_row(
+                "SELECT nonce, ciphertext FROM credentials WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("raw_credential_ciphertext failed: {e}")))
+    }
+
     /// Returns raw ciphertext bytes for verification tests (proves plaintext is not stored).
     pub fn raw_credential_ciphertext(&self, id: &str) -> Result<Option<Vec<u8>>, EngineError> {
         self.conn
@@ -1175,8 +1915,7 @@ impl Storage {
     // Persistent Dead-Letter Queue (DLQ) with Strict Secret Redaction & Replay
     // ========================================================================
 
-    /// Persists a failed execution into the SQLite Dead-Letter Queue with strict secret redaction
-    /// applied to error messages, payload snapshots, and partial upstream outputs.
+    /// Persists a failed execution into the SQLite Dead-Letter Queue in the default tenant.
     #[allow(clippy::too_many_arguments)]
     pub fn record_dead_letter(
         &self,
@@ -1190,6 +1929,36 @@ impl Storage {
         partial_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
         credentials: &BTreeMap<String, CredentialRecord>,
     ) -> Result<String, EngineError> {
+        self.record_dead_letter_for_tenant(
+            DEFAULT_TENANT_ID,
+            execution_id,
+            workflow_id,
+            workflow_name,
+            trigger_type,
+            failed_node,
+            error_message,
+            input_items,
+            partial_outputs,
+            credentials,
+        )
+    }
+
+    /// Persists a failed execution into the SQLite Dead-Letter Queue scoped strictly to `tenant_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_dead_letter_for_tenant(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        trigger_type: &str,
+        failed_node: Option<&str>,
+        error_message: &str,
+        input_items: &[Value],
+        partial_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
+        credentials: &BTreeMap<String, CredentialRecord>,
+    ) -> Result<String, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let dlq_id = generate_dlq_id();
         let created_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let safe_err = redact_dlq_string(error_message, credentials);
@@ -1205,12 +1974,13 @@ impl Storage {
         self.conn
             .execute(
                 "INSERT INTO dead_letter_queue (
-                    id, execution_id, workflow_id, workflow_name, trigger_type,
+                    id, tenant_id, execution_id, workflow_id, workflow_name, trigger_type,
                     failed_node, error_message, payload_json, partial_outputs_json,
                     status, replay_count, last_replay_execution_id, created_at, replayed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, NULL, ?10, NULL)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, NULL, ?11, NULL)",
                 params![
                     dlq_id,
+                    tid,
                     execution_id,
                     workflow_id,
                     workflow_name,
@@ -1227,13 +1997,25 @@ impl Storage {
         Ok(dlq_id)
     }
 
-    /// Lists Dead-Letter Queue records ordered newest-first with optional status & workflow filters.
+    /// Lists Dead-Letter Queue records in the default tenant ordered newest-first.
     pub fn list_dead_letters(
         &self,
         status: Option<&str>,
         workflow_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DeadLetterRecord>, EngineError> {
+        self.list_dead_letters_for_tenant(DEFAULT_TENANT_ID, status, workflow_id, limit)
+    }
+
+    /// Lists Dead-Letter Queue records scoped strictly to `tenant_id`, ordered newest-first.
+    pub fn list_dead_letters_for_tenant(
+        &self,
+        tenant_id: &str,
+        status: Option<&str>,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeadLetterRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         let lim = limit.clamp(1, 1000) as i64;
         let mut out = Vec::new();
         match (status, workflow_id) {
@@ -1245,13 +2027,13 @@ impl Storage {
                                 failed_node, error_message, payload_json, partial_outputs_json,
                                 status, replay_count, last_replay_execution_id, created_at, replayed_at
                          FROM dead_letter_queue
-                         WHERE status = ?1 AND workflow_id = ?2
+                         WHERE tenant_id = ?1 AND status = ?2 AND workflow_id = ?3
                          ORDER BY created_at DESC, id DESC
-                         LIMIT ?3",
+                         LIMIT ?4",
                     )
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters prepare: {e}")))?;
                 let rows = stmt
-                    .query_map(params![st, wf_id, lim], decode_dlq_row)
+                    .query_map(params![tid, st, wf_id, lim], decode_dlq_row)
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters query: {e}")))?;
                 for r in rows {
                     out.push(r.map_err(|e| EngineError::Storage(format!("dlq row: {e}")))?);
@@ -1265,13 +2047,13 @@ impl Storage {
                                 failed_node, error_message, payload_json, partial_outputs_json,
                                 status, replay_count, last_replay_execution_id, created_at, replayed_at
                          FROM dead_letter_queue
-                         WHERE status = ?1
+                         WHERE tenant_id = ?1 AND status = ?2
                          ORDER BY created_at DESC, id DESC
-                         LIMIT ?2",
+                         LIMIT ?3",
                     )
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters prepare: {e}")))?;
                 let rows = stmt
-                    .query_map(params![st, lim], decode_dlq_row)
+                    .query_map(params![tid, st, lim], decode_dlq_row)
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters query: {e}")))?;
                 for r in rows {
                     out.push(r.map_err(|e| EngineError::Storage(format!("dlq row: {e}")))?);
@@ -1285,13 +2067,13 @@ impl Storage {
                                 failed_node, error_message, payload_json, partial_outputs_json,
                                 status, replay_count, last_replay_execution_id, created_at, replayed_at
                          FROM dead_letter_queue
-                         WHERE workflow_id = ?1
+                         WHERE tenant_id = ?1 AND workflow_id = ?2
                          ORDER BY created_at DESC, id DESC
-                         LIMIT ?2",
+                         LIMIT ?3",
                     )
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters prepare: {e}")))?;
                 let rows = stmt
-                    .query_map(params![wf_id, lim], decode_dlq_row)
+                    .query_map(params![tid, wf_id, lim], decode_dlq_row)
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters query: {e}")))?;
                 for r in rows {
                     out.push(r.map_err(|e| EngineError::Storage(format!("dlq row: {e}")))?);
@@ -1305,12 +2087,13 @@ impl Storage {
                                 failed_node, error_message, payload_json, partial_outputs_json,
                                 status, replay_count, last_replay_execution_id, created_at, replayed_at
                          FROM dead_letter_queue
+                         WHERE tenant_id = ?1
                          ORDER BY created_at DESC, id DESC
-                         LIMIT ?1",
+                         LIMIT ?2",
                     )
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters prepare: {e}")))?;
                 let rows = stmt
-                    .query_map(params![lim], decode_dlq_row)
+                    .query_map(params![tid, lim], decode_dlq_row)
                     .map_err(|e| EngineError::Storage(format!("list_dead_letters query: {e}")))?;
                 for r in rows {
                     out.push(r.map_err(|e| EngineError::Storage(format!("dlq row: {e}")))?);
@@ -1320,15 +2103,25 @@ impl Storage {
         Ok(out)
     }
 
-    /// Fetches a single Dead-Letter Queue entry by ID.
+    /// Fetches a single Dead-Letter Queue entry by ID in the default tenant.
     pub fn get_dead_letter(&self, id: &str) -> Result<Option<DeadLetterRecord>, EngineError> {
+        self.get_dead_letter_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Fetches a single Dead-Letter Queue entry by ID scoped strictly to `tenant_id`.
+    pub fn get_dead_letter_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<DeadLetterRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
         self.conn
             .query_row(
                 "SELECT id, execution_id, workflow_id, workflow_name, trigger_type,
                         failed_node, error_message, payload_json, partial_outputs_json,
                         status, replay_count, last_replay_execution_id, created_at, replayed_at
-                 FROM dead_letter_queue WHERE id = ?1",
-                params![id],
+                 FROM dead_letter_queue WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
                 decode_dlq_row,
             )
             .optional()
@@ -1370,8 +2163,7 @@ impl Storage {
         Ok(count.max(0) as u64)
     }
 
-    /// Replays a persisted Dead-Letter Queue entry using either its stored workflow definition
-    /// or an explicit `workflow_override`, optionally resuming strictly from `failed_node`.
+    /// Replays a persisted Dead-Letter Queue entry in the default tenant.
     pub fn replay_dead_letter(
         &self,
         dlq_id: &str,
@@ -1379,19 +2171,42 @@ impl Storage {
         options: &ExecutionOptions,
         from_failed_node: bool,
     ) -> Result<DlqReplayOutcome, EngineError> {
-        let rec = self.get_dead_letter(dlq_id)?.ok_or_else(|| {
-            EngineError::Storage(format!("dead-letter entry '{dlq_id}' not found"))
-        })?;
+        self.replay_dead_letter_for_tenant(
+            DEFAULT_TENANT_ID,
+            dlq_id,
+            workflow_override,
+            options,
+            from_failed_node,
+        )
+    }
+
+    /// Replays a persisted Dead-Letter Queue entry scoped strictly to `tenant_id`.
+    pub fn replay_dead_letter_for_tenant(
+        &self,
+        tenant_id: &str,
+        dlq_id: &str,
+        workflow_override: Option<&Workflow>,
+        options: &ExecutionOptions,
+        from_failed_node: bool,
+    ) -> Result<DlqReplayOutcome, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let rec = self
+            .get_dead_letter_for_tenant(tid, dlq_id)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!("dead-letter entry '{dlq_id}' not found"))
+            })?;
 
         let wf = if let Some(over) = workflow_override {
             over.clone()
         } else {
-            let stored = self.get_workflow(&rec.workflow_id)?.ok_or_else(|| {
-                EngineError::Storage(format!(
-                    "workflow '{}' for dead-letter entry '{dlq_id}' not found in SQLite",
-                    rec.workflow_id
-                ))
-            })?;
+            let stored = self
+                .get_workflow_for_tenant(tid, &rec.workflow_id)?
+                .ok_or_else(|| {
+                    EngineError::Storage(format!(
+                        "workflow '{}' for dead-letter entry '{dlq_id}' not found in SQLite",
+                        rec.workflow_id
+                    ))
+                })?;
             parse_workflow(&stored.json)?
         };
 
@@ -1404,7 +2219,8 @@ impl Storage {
         let mut replay_opts = options.clone();
         replay_opts.execution_mode = "dlq-replay".to_string();
 
-        let exec_id = self.enqueue_execution(
+        let exec_id = self.enqueue_execution_for_tenant(
+            tid,
             &rec.workflow_id,
             &rec.workflow_name,
             "dlq-replay",
@@ -1480,6 +2296,158 @@ impl Storage {
             }
         }
     }
+
+    // ========================================================================
+    // TTL-Bounded Webhook Idempotency-Key Deduplication Store
+    // ========================================================================
+
+    /// Looks up a non-expired cached webhook response for `(tenant_id, route_key, idempotency_key)`.
+    pub fn get_webhook_idempotency(
+        &self,
+        tenant_id: &str,
+        route_key: &str,
+        idempotency_key: &str,
+        now_unix: i64,
+    ) -> Result<Option<WebhookIdempotencyRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let _ = self.conn.execute(
+            "DELETE FROM webhook_idempotency
+             WHERE tenant_id = ?1 AND route_key = ?2 AND idempotency_key = ?3 AND expires_at_unix <= ?4",
+            params![tid, route_key, idempotency_key, now_unix],
+        );
+        self.conn
+            .query_row(
+                "SELECT tenant_id, route_key, idempotency_key, request_hash, status_code,
+                        content_type, headers_json, body_bytes, execution_id,
+                        created_at_unix, expires_at_unix
+                 FROM webhook_idempotency
+                 WHERE tenant_id = ?1 AND route_key = ?2 AND idempotency_key = ?3 AND expires_at_unix > ?4",
+                params![tid, route_key, idempotency_key, now_unix],
+                |row| {
+                    let hdrs_str: String = row.get(6)?;
+                    let headers: BTreeMap<String, String> =
+                        serde_json::from_str(&hdrs_str).unwrap_or_default();
+                    Ok(WebhookIdempotencyRecord {
+                        tenant_id: row.get(0)?,
+                        route_key: row.get(1)?,
+                        idempotency_key: row.get(2)?,
+                        request_hash: row.get(3)?,
+                        status_code: row.get::<_, i64>(4)?.clamp(100, 599) as u16,
+                        content_type: row.get(5)?,
+                        headers,
+                        body_bytes: row.get(7)?,
+                        execution_id: row.get(8)?,
+                        created_at_unix: row.get(9)?,
+                        expires_at_unix: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_webhook_idempotency failed: {e}")))
+    }
+
+    /// Persists a cached webhook response for `Idempotency-Key` deduplication.
+    pub fn save_webhook_idempotency(
+        &self,
+        rec: &WebhookIdempotencyRecord,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(&rec.tenant_id);
+        let headers_json = serde_json::to_string(&rec.headers).unwrap_or_else(|_| "{}".into());
+        self.conn
+            .execute(
+                "INSERT INTO webhook_idempotency (
+                    tenant_id, route_key, idempotency_key, request_hash, status_code,
+                    content_type, headers_json, body_bytes, execution_id,
+                    created_at_unix, expires_at_unix
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(tenant_id, route_key, idempotency_key) DO UPDATE SET
+                    request_hash = excluded.request_hash,
+                    status_code = excluded.status_code,
+                    content_type = excluded.content_type,
+                    headers_json = excluded.headers_json,
+                    body_bytes = excluded.body_bytes,
+                    execution_id = excluded.execution_id,
+                    created_at_unix = excluded.created_at_unix,
+                    expires_at_unix = excluded.expires_at_unix",
+                params![
+                    tid,
+                    rec.route_key,
+                    rec.idempotency_key,
+                    rec.request_hash,
+                    i64::from(rec.status_code),
+                    rec.content_type,
+                    headers_json,
+                    rec.body_bytes,
+                    rec.execution_id,
+                    rec.created_at_unix,
+                    rec.expires_at_unix
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("save_webhook_idempotency failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Removes all expired webhook idempotency records as of `now_unix`.
+    pub fn purge_expired_webhook_idempotency(&self, now_unix: i64) -> Result<usize, EngineError> {
+        let deleted = self
+            .conn
+            .execute(
+                "DELETE FROM webhook_idempotency WHERE expires_at_unix <= ?1",
+                params![now_unix],
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("purge_expired_webhook_idempotency failed: {e}"))
+            })?;
+        Ok(deleted)
+    }
+}
+
+fn normalize_tenant_id(tenant_id: &str) -> &str {
+    let trimmed = tenant_id.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TENANT_ID
+    } else {
+        trimmed
+    }
+}
+
+fn decode_workflow_revision_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<WorkflowRevisionRecord> {
+    Ok(WorkflowRevisionRecord {
+        id: row.get(0)?,
+        tenant_id: row.get(1)?,
+        workflow_id: row.get(2)?,
+        version: row.get::<_, i64>(3)?.max(0) as u64,
+        sha256: row.get(4)?,
+        workflow_name: row.get(5)?,
+        active: row.get::<_, i64>(6)? != 0,
+        json: row.get(7)?,
+        author: row.get(8)?,
+        message: row.get(9)?,
+        parent_version: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        is_rollback: row.get::<_, i64>(11)? != 0,
+        rollback_from_version: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
+        created_at: row.get(13)?,
+    })
+}
+
+fn decode_workflow_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowAuditRecord> {
+    let breaking_str: String = row.get(8)?;
+    let breaking_changes: Vec<BreakingChange> =
+        serde_json::from_str(&breaking_str).unwrap_or_default();
+    Ok(WorkflowAuditRecord {
+        id: row.get(0)?,
+        tenant_id: row.get(1)?,
+        workflow_id: row.get(2)?,
+        action: row.get(3)?,
+        from_version: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+        to_version: row.get::<_, i64>(5)?.max(0) as u64,
+        actor: row.get(6)?,
+        reason: row.get(7)?,
+        breaking_changes,
+        created_at: row.get(9)?,
+    })
 }
 
 fn decode_dlq_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeadLetterRecord> {

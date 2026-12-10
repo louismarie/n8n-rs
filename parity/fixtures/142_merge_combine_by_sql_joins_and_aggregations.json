@@ -1,0 +1,103 @@
+{
+  "workflow": {
+    "id": "wf-merge-sql",
+    "name": "Merge SQL Mode",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Customers",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{cid:'C1',name:'Acme'}},{json:{cid:'C2',name:'Globex'}}];"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Orders",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{oid:'O1',cid:'C1',amt:120}},{json:{oid:'O2',cid:'C1',amt:80}},{json:{oid:'O3',cid:'C2',amt:50}}];"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SqlJoin",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combineBySql",
+          "query": "SELECT input1.cid AS cid, input1.name AS customer, COUNT(input2.oid) AS orders, SUM(input2.amt) AS total FROM input1 LEFT JOIN input2 ON input1.cid = input2.cid GROUP BY input1.cid, input1.name ORDER BY total DESC"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Customers",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Orders",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Customers": {
+        "main": [
+          [
+            {
+              "node": "SqlJoin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Orders": {
+        "main": [
+          [
+            {
+              "node": "SqlJoin",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "SqlJoin": [
+        [
+          {
+            "cid": "C1",
+            "customer": "Acme",
+            "orders": 2,
+            "total": 200
+          },
+          {
+            "cid": "C2",
+            "customer": "Globex",
+            "orders": 1,
+            "total": 50
+          }
+        ]
+      ]
+    }
+  }
+}

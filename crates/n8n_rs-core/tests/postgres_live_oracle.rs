@@ -1,8 +1,10 @@
 use n8n_rs_core::{
-    execute_workflow_capturing_failure, execute_workflow_with_options, CredentialCipher,
-    ExecutionOptions, Storage, Workflow,
+    execute_http_request, execute_workflow_capturing_failure, execute_workflow_with_options,
+    CredentialCipher, ExecutionOptions, HttpRequestSpec, ServerConfig, Storage, TenantApiToken,
+    TenantRole, WebhookServer, Workflow,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -833,5 +835,238 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
     assert_eq!(
         res.node_outputs["SaveOrder"][0],
         vec![json!({ "id": "LIVE-ORD-9", "account_id": "ACC-MISSING", "amount": 950 })]
+    );
+
+    // 8. Pass 8 Multi-Tenant Isolation + Webhook Idempotency-Key + Durable Queue Commit on Live PG16
+    let mt_init_wf = parse_wf(json!({
+        "id": "pg16-p8-mt-init",
+        "name": "PG16 P8 Multi-Tenant Init",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Init",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "executeQuery",
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS p8_tenant_a_ledger",
+                        "DROP TABLE IF EXISTS p8_tenant_b_ledger",
+                        "CREATE TABLE p8_tenant_a_ledger (id TEXT PRIMARY KEY, sku TEXT NOT NULL, amount INTEGER NOT NULL)",
+                        "CREATE TABLE p8_tenant_b_ledger (id TEXT PRIMARY KEY, sku TEXT NOT NULL, amount INTEGER NOT NULL)"
+                    ],
+                    "query": "SELECT 1 AS ok"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Init", "type": "main", "index": 0 }]] } }
+    }));
+    let _ = execute_workflow_with_options(&mt_init_wf, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("p8 mt init failed: {e}"));
+
+    let wf_tenant_a = parse_wf(json!({
+        "id": "p8-tenant-a-etl",
+        "name": "Tenant A Idempotent Ledger",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": { "httpMethod": "POST", "path": "ledger/post", "idempotencyTtlSeconds": 300 }
+            },
+            {
+                "id": "2",
+                "name": "Enqueue",
+                "type": "n8n-nodes-base.queuePublish",
+                "parameters": { "tenantId": "tenant-a", "queue": "pg16-ledger", "payload": "={{ $json.body }}", "nowOverrideUnix": 9000 }
+            },
+            {
+                "id": "3",
+                "name": "Consume",
+                "type": "n8n-nodes-base.queueConsume",
+                "parameters": { "tenantId": "tenant-a", "queue": "pg16-ledger", "maxMessages": 1, "nowOverrideUnix": 9000 }
+            },
+            {
+                "id": "4",
+                "name": "CommitPg",
+                "type": "n8n-nodes-base.postgres",
+                "credentials": { "postgres": { "id": "pg-cred", "name": "Tenant PG" } },
+                "parameters": {
+                    "operation": "insert",
+                    "returning": true,
+                    "table": "p8_tenant_a_ledger",
+                    "columns": {
+                        "value": {
+                            "id": "={{ $json.payload.id }}",
+                            "sku": "={{ $json.payload.sku }}",
+                            "amount": "={{ $json.payload.amount }}"
+                        }
+                    }
+                }
+            },
+            {
+                "id": "5",
+                "name": "Ack",
+                "type": "n8n-nodes-base.queueAck",
+                "parameters": {
+                    "tenantId": "tenant-a",
+                    "queue": "pg16-ledger",
+                    "messageId": "={{ $('Consume').first().json.messageId }}",
+                    "receiptHandle": "={{ $('Consume').first().json.receiptHandle }}",
+                    "nowOverrideUnix": 9001
+                }
+            }
+        ],
+        "connections": {
+            "Hook": { "main": [[{ "node": "Enqueue", "type": "main", "index": 0 }]] },
+            "Enqueue": { "main": [[{ "node": "Consume", "type": "main", "index": 0 }]] },
+            "Consume": { "main": [[{ "node": "CommitPg", "type": "main", "index": 0 }]] },
+            "CommitPg": { "main": [[{ "node": "Ack", "type": "main", "index": 0 }]] }
+        }
+    }));
+
+    let wf_tenant_b = parse_wf(json!({
+        "id": "p8-tenant-b-etl",
+        "name": "Tenant B Secret Ledger",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": { "httpMethod": "POST", "path": "ledger/post" }
+            },
+            {
+                "id": "2",
+                "name": "Out",
+                "type": "n8n-nodes-base.set",
+                "parameters": { "keepOnlySet": true, "assignments": { "assignments": [{ "id": "1", "name": "tenant", "value": "tenant-b", "type": "string" }] } }
+            }
+        ],
+        "connections": { "Hook": { "main": [[{ "node": "Out", "type": "main", "index": 0 }]] } }
+    }));
+
+    let mut tw = BTreeMap::new();
+    tw.insert("tenant-a".to_string(), vec![wf_tenant_a]);
+    tw.insert("tenant-b".to_string(), vec![wf_tenant_b]);
+
+    let mt_server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        tenant_workflows: tw,
+        tenant_tokens: vec![
+            TenantApiToken {
+                token: "pg16-tok-a".into(),
+                tenant_id: "tenant-a".into(),
+                role: TenantRole::Admin,
+                subject: "alice".into(),
+            },
+            TenantApiToken {
+                token: "pg16-tok-b".into(),
+                tenant_id: "tenant-b".into(),
+                role: TenantRole::Admin,
+                subject: "bob".into(),
+            },
+        ],
+        encryption_key: Some("pg16-p8-mt-key".into()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })
+    .unwrap_or_else(|e| panic!("start mt_server: {e}"));
+    mt_server
+        .save_credential_for_tenant(
+            "tenant-a",
+            "pg-cred",
+            "Tenant PG",
+            "postgres",
+            &json!({"connectionString": url}),
+        )
+        .unwrap_or_else(|e| panic!("save tenant-a pg cred: {e}"));
+
+    let mut hdrs_a = BTreeMap::new();
+    hdrs_a.insert("Authorization".into(), "Bearer pg16-tok-a".into());
+    hdrs_a.insert("Idempotency-Key".into(), "pg16-idem-entry-1".into());
+    hdrs_a.insert("Content-Type".into(), "application/json".into());
+    let body_a = json!({"id": "LED-A-1", "sku": "PRO-PLAN", "amount": 9900});
+
+    let p1 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/ledger/post", mt_server.base_url()),
+        headers: hdrs_a.clone(),
+        query: BTreeMap::new(),
+        body: Some(body_a.to_string()),
+        body_json: Some(body_a.clone()),
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p1: {e}"));
+    assert_eq!(p1.status, 200);
+    assert_eq!(
+        p1.headers.get("x-idempotent-replayed").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(p1.body_json["acked"], json!(true));
+
+    // Exact retry with same Idempotency-Key -> replayed cached 200 without duplicate PG16 PK write!
+    let p2 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/ledger/post", mt_server.base_url()),
+        headers: hdrs_a,
+        query: BTreeMap::new(),
+        body: Some(body_a.to_string()),
+        body_json: Some(body_a),
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p2: {e}"));
+    assert_eq!(p2.status, 200);
+    assert_eq!(
+        p2.headers.get("x-idempotent-replayed").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(p1.body_json, p2.body_json);
+
+    // Cross-tenant access denied
+    let mut hdrs_b = BTreeMap::new();
+    hdrs_b.insert("Authorization".into(), "Bearer pg16-tok-b".into());
+    let cross = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/workflows/p8-tenant-a-etl", mt_server.base_url()),
+        headers: hdrs_b,
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("cross: {e}"));
+    assert_eq!(cross.status, 404);
+    mt_server.shutdown();
+
+    // Confirm directly in live PG16 that LED-A-1 was committed exactly once
+    let check_mt_pg = parse_wf(json!({
+        "id": "pg16-p8-mt-verify",
+        "name": "PG16 P8 Verify Ledger",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "ReadLedger",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "select",
+                    "table": "p8_tenant_a_ledger",
+                    "orderBy": "id"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "ReadLedger", "type": "main", "index": 0 }]] } }
+    }));
+    let verify_mt = execute_workflow_with_options(&check_mt_pg, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("verify mt ledger failed: {e}"));
+    assert_eq!(
+        verify_mt.node_outputs["ReadLedger"][0],
+        vec![json!({ "id": "LED-A-1", "sku": "PRO-PLAN", "amount": 9900 })]
     );
 }

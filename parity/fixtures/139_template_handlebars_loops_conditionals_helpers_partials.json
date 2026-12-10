@@ -1,0 +1,97 @@
+{
+  "workflow": {
+    "id": "wf-tpl-full",
+    "name": "Handlebars Full Features",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Render",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "partials": {
+            "badge": "[{{upper tier}}]"
+          },
+          "template": "{{> badge}} {{default title 'Untitled'}}: {{#each items}}{{@index}}:{{name}}({{currency price ../sym}}){{#unless @last}}, {{/unless}}{{/each}} | {{#if vip}}VIP{{else}}STD{{/if}}",
+          "destinationKey": "out"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Pick",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "out",
+                "value": "={{ $json.out }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Render",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Render": {
+        "main": [
+          [
+            {
+              "node": "Pick",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "tier": "pro",
+      "sym": "$",
+      "vip": true,
+      "items": [
+        {
+          "name": "A",
+          "price": 10
+        },
+        {
+          "name": "B",
+          "price": 25.5
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Pick": [
+        [
+          {
+            "out": "[PRO] Untitled: 0:A($10.00), 1:B($25.50) | VIP"
+          }
+        ]
+      ]
+    }
+  }
+}

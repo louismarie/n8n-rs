@@ -1,0 +1,199 @@
+{
+  "workflow": {
+    "id": "wf-aes-gcm",
+    "name": "AES-256-GCM Node Roundtrip",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "EncObj",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "encrypt",
+          "secret": "vault-key-2026",
+          "aad": "tenant-a",
+          "nonce": "000102030405060708090a0b",
+          "value": "={{ $json.secretText }}",
+          "dataPropertyName": "enc"
+        }
+      },
+      {
+        "id": "3",
+        "name": "DecObj",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "decrypt",
+          "secret": "vault-key-2026",
+          "aad": "tenant-a",
+          "value": "={{ $json.enc }}",
+          "dataPropertyName": "decObj"
+        }
+      },
+      {
+        "id": "4",
+        "name": "EncPacked",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "encrypt",
+          "outputFormat": "packed",
+          "secret": "vault-key-2026",
+          "aad": "ctx-2",
+          "value": "={{ $json.secretText }}",
+          "dataPropertyName": "packed"
+        }
+      },
+      {
+        "id": "5",
+        "name": "DecPacked",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "decrypt",
+          "secret": "vault-key-2026",
+          "aad": "ctx-2",
+          "value": "={{ $json.packed }}",
+          "dataPropertyName": "decPacked"
+        }
+      },
+      {
+        "id": "6",
+        "name": "BadAadDecrypt",
+        "type": "n8n-nodes-base.crypto",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "action": "decrypt",
+          "secret": "vault-key-2026",
+          "aad": "wrong-tenant",
+          "value": "={{ $json.enc }}",
+          "dataPropertyName": "shouldFail"
+        }
+      },
+      {
+        "id": "7",
+        "name": "Result",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "okObj",
+                "value": "={{ $('DecPacked').first().json.decObj }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "okPacked",
+                "value": "={{ $('DecPacked').first().json.decPacked }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "aadRejected",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "EncObj",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EncObj": {
+        "main": [
+          [
+            {
+              "node": "DecObj",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DecObj": {
+        "main": [
+          [
+            {
+              "node": "EncPacked",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EncPacked": {
+        "main": [
+          [
+            {
+              "node": "DecPacked",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DecPacked": {
+        "main": [
+          [
+            {
+              "node": "BadAadDecrypt",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "BadAadDecrypt": {
+        "main": [
+          null,
+          [
+            {
+              "node": "Result",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "secretText": "sensitive-invoice-42"
+    }
+  ],
+  "expected": {
+    "errors_count": 1,
+    "error_substrings": [
+      "AES-256-GCM authentication/decryption failed"
+    ],
+    "node_outputs": {
+      "Result": [
+        [
+          {
+            "okObj": "sensitive-invoice-42",
+            "okPacked": "sensitive-invoice-42",
+            "aadRejected": true
+          }
+        ]
+      ]
+    }
+  }
+}

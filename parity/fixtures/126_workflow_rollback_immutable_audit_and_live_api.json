@@ -1,0 +1,171 @@
+{
+  "workflow": {
+    "id": "wf-live-ver",
+    "name": "Live Versioned Hook",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "greet"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Reply",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "version",
+                "value": "v1-stable",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "skip_default_executions_check": true,
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/greet",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "version": "v1-stable"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "body": {
+        "message": "canary deploy",
+        "workflow": {
+          "id": "wf-live-ver",
+          "name": "Live Versioned Hook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "greet"
+              }
+            },
+            {
+              "id": "2",
+              "name": "Reply",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "keepOnlySet": true,
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "version",
+                      "value": "v2-canary",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "Reply",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      },
+      "expected_status": 201,
+      "expected_body_contains": [
+        "\"version\":2"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/greet",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "version": "v2-canary"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-live-ver/diff",
+      "query": {
+        "from": "1",
+        "to": "2"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"has_breaking_changes\":false",
+        "v2-canary"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows/wf-live-ver/rollback",
+      "body": {
+        "version": 1,
+        "reason": "canary rollback"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"new_version\":3",
+        "\"target_version\":1"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-live-ver/history",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"is_rollback\":true"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/greet",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "version": "v1-stable"
+      }
+    }
+  ]
+}

@@ -1,0 +1,156 @@
+{
+  "workflow": {
+    "id": "wf-pbkdf2-hmac512",
+    "name": "PBKDF2 & HMAC-SHA512",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Kdf256_1",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "pbkdf2",
+          "type": "SHA256",
+          "password": "password",
+          "salt": "salt",
+          "iterations": 1,
+          "keyLength": 32,
+          "dataPropertyName": "k256_1"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Kdf256_2",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "pbkdf2",
+          "type": "SHA256",
+          "password": "password",
+          "salt": "salt",
+          "iterations": 2,
+          "keyLength": 32,
+          "dataPropertyName": "k256_2"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Kdf512",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "pbkdf2",
+          "type": "SHA512",
+          "password": "password",
+          "salt": "salt",
+          "iterations": 1,
+          "keyLength": 64,
+          "dataPropertyName": "k512"
+        }
+      },
+      {
+        "id": "5",
+        "name": "Hmac512",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA512",
+          "secret": "top-secret-key",
+          "value": "invoice:42:paid",
+          "dataPropertyName": "h512"
+        }
+      },
+      {
+        "id": "6",
+        "name": "Hmac384",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA384",
+          "secret": "top-secret-key",
+          "value": "invoice:42:paid",
+          "dataPropertyName": "h384"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Kdf256_1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Kdf256_1": {
+        "main": [
+          [
+            {
+              "node": "Kdf256_2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Kdf256_2": {
+        "main": [
+          [
+            {
+              "node": "Kdf512",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Kdf512": {
+        "main": [
+          [
+            {
+              "node": "Hmac512",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Hmac512": {
+        "main": [
+          [
+            {
+              "node": "Hmac384",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "Hmac384": [
+        [
+          {
+            "k256_1": "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            "k256_2": "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            "k512": "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+            "h512": "032d5cddf620573f3e7e5d6da68de14bd559f66e2c29fe95bd520904891f9fb1a08d32772e64faf507b7475f527b7e46d0487a202f9363418caaf13136b2b583",
+            "h384": "9890dda5eb087d509e191bb235dd92fe926117e5f6a196c12adaaa308b894e31fa74ad2ae357a73f8c6641bf08175b0e"
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,162 @@
+{
+  "workflow": {
+    "id": "wf-dq-poison",
+    "name": "Durable Queue Poison Auto-DLQ",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Pub",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "poison-q",
+          "maxDeliveries": 2,
+          "payload": {
+            "bad": true
+          },
+          "nowOverrideUnix": 3000
+        }
+      },
+      {
+        "id": "3",
+        "name": "C1",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "poison-q",
+          "maxMessages": 1,
+          "visibilityTimeoutSeconds": 10,
+          "nowOverrideUnix": 3000
+        }
+      },
+      {
+        "id": "4",
+        "name": "C2",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "poison-q",
+          "maxMessages": 1,
+          "visibilityTimeoutSeconds": 10,
+          "nowOverrideUnix": 3015
+        }
+      },
+      {
+        "id": "5",
+        "name": "C3ReclaimToDlq",
+        "type": "n8n-nodes-base.amqp",
+        "parameters": {
+          "operation": "reclaimExpired",
+          "queue": "poison-q",
+          "nowOverrideUnix": 3030
+        }
+      },
+      {
+        "id": "6",
+        "name": "Stats",
+        "type": "n8n-nodes-base.amqp",
+        "parameters": {
+          "operation": "stats",
+          "queue": "poison-q"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Pub",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Pub": {
+        "main": [
+          [
+            {
+              "node": "C1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C1": {
+        "main": [
+          [
+            {
+              "node": "C2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C2": {
+        "main": [
+          [
+            {
+              "node": "C3ReclaimToDlq",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C3ReclaimToDlq": {
+        "main": [
+          [
+            {
+              "node": "Stats",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "C3ReclaimToDlq": [
+        [
+          {
+            "consumedCount": 0,
+            "movedToDlq": 1,
+            "queue": "poison-q",
+            "stats": {
+              "acked": 0,
+              "dead_lettered": 1,
+              "in_flight": 0,
+              "queue": "poison-q",
+              "ready": 0,
+              "tenant_id": "default"
+            }
+          }
+        ]
+      ],
+      "Stats": [
+        [
+          {
+            "tenant_id": "default",
+            "queue": "poison-q",
+            "ready": 0,
+            "in_flight": 0,
+            "acked": 0,
+            "dead_lettered": 1
+          }
+        ]
+      ]
+    }
+  }
+}

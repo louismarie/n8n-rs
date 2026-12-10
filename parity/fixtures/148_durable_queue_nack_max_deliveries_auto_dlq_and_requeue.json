@@ -1,0 +1,280 @@
+{
+  "workflow": {
+    "id": "wf-dq-nack-dlq",
+    "name": "Durable Queue Nack Auto-DLQ",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Pub",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "emails",
+          "maxDeliveries": 2,
+          "payload": "={{ $json }}",
+          "nowOverrideUnix": 2000
+        }
+      },
+      {
+        "id": "3",
+        "name": "C1",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "emails",
+          "maxMessages": 1,
+          "nowOverrideUnix": 2000
+        }
+      },
+      {
+        "id": "4",
+        "name": "Nack1",
+        "type": "n8n-nodes-base.queueNack",
+        "parameters": {
+          "queue": "emails",
+          "requeue": true,
+          "error": "smtp 421",
+          "nowOverrideUnix": 2001
+        }
+      },
+      {
+        "id": "5",
+        "name": "C2",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "emails",
+          "maxMessages": 1,
+          "nowOverrideUnix": 2002
+        }
+      },
+      {
+        "id": "6",
+        "name": "Nack2",
+        "type": "n8n-nodes-base.queueNack",
+        "parameters": {
+          "queue": "emails",
+          "requeue": true,
+          "error": "smtp 550 permanent",
+          "nowOverrideUnix": 2003
+        }
+      },
+      {
+        "id": "7",
+        "name": "ListDlq",
+        "type": "n8n-nodes-base.amqp",
+        "parameters": {
+          "operation": "dlqList",
+          "queue": "emails"
+        }
+      },
+      {
+        "id": "8",
+        "name": "RequeueDlq",
+        "type": "n8n-nodes-base.amqp",
+        "parameters": {
+          "operation": "dlqRequeue",
+          "queue": "emails",
+          "nowOverrideUnix": 2010
+        }
+      },
+      {
+        "id": "9",
+        "name": "C3",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "emails",
+          "maxMessages": 1,
+          "nowOverrideUnix": 2011
+        }
+      },
+      {
+        "id": "10",
+        "name": "Ack3",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "emails",
+          "nowOverrideUnix": 2012
+        }
+      },
+      {
+        "id": "11",
+        "name": "Check",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "nack1Dlq",
+                "value": "={{ $('Nack1').first().json.deadLettered }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a2",
+                "name": "nack2Dlq",
+                "value": "={{ $('Nack2').first().json.deadLettered }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a3",
+                "name": "dlqErr",
+                "value": "={{ $('ListDlq').first().json.lastError }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "requeued",
+                "value": "={{ $('RequeueDlq').first().json.requeued }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a5",
+                "name": "finalAcked",
+                "value": "={{ $json.acked }}",
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Pub",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Pub": {
+        "main": [
+          [
+            {
+              "node": "C1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C1": {
+        "main": [
+          [
+            {
+              "node": "Nack1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Nack1": {
+        "main": [
+          [
+            {
+              "node": "C2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C2": {
+        "main": [
+          [
+            {
+              "node": "Nack2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Nack2": {
+        "main": [
+          [
+            {
+              "node": "ListDlq",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ListDlq": {
+        "main": [
+          [
+            {
+              "node": "RequeueDlq",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RequeueDlq": {
+        "main": [
+          [
+            {
+              "node": "C3",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "C3": {
+        "main": [
+          [
+            {
+              "node": "Ack3",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Ack3": {
+        "main": [
+          [
+            {
+              "node": "Check",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "to": "user@example.com"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Check": [
+        [
+          {
+            "nack1Dlq": false,
+            "nack2Dlq": true,
+            "dlqErr": "smtp 550 permanent",
+            "requeued": true,
+            "finalAcked": true
+          }
+        ]
+      ]
+    }
+  }
+}

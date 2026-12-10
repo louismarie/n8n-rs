@@ -10,8 +10,8 @@ use n8n_rs_core::{
     execute_http_request_bytes_with_policy, execute_workflow_capturing_failure,
     execute_workflow_with_options, validate_workflow, CredentialCipher, ExecutionOptions,
     ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
-    QueueConfig, ServerConfig, Storage, WebhookRateLimitConfig, WebhookServer, Workflow,
-    DEFAULT_MULTIPART_BOUNDARY,
+    QueueConfig, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookRateLimitConfig,
+    WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -174,6 +174,10 @@ struct LiveWebhookRequestSpec {
     use_prev_dlq_get_url: bool,
     #[serde(default)]
     use_prev_dlq_replay_url: bool,
+    #[serde(default)]
+    use_prev_exec_id_get_url: bool,
+    #[serde(default)]
+    advance_clock_secs: Option<i64>,
     #[serde(default)]
     follow_redirects: Option<bool>,
     #[serde(default)]
@@ -833,6 +837,8 @@ fn eval_live_server_fixture(
             "workflow",
             "sub_workflows",
             "workflows",
+            "tenant_workflows",
+            "tenant_credentials",
             "encrypted_credentials",
         ] {
             if let Some(val) = fixture.get_mut(key) {
@@ -903,22 +909,58 @@ fn eval_live_server_fixture(
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?;
 
+    let tenant_tokens: Vec<TenantApiToken> = fixture
+        .get("tenant_tokens")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let tenant_workflows: BTreeMap<String, Vec<Workflow>> = fixture
+        .get("tenant_workflows")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let tenant_credentials: BTreeMap<String, Vec<FixtureCredentialSpec>> = fixture
+        .get("tenant_credentials")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let webhook_idempotency_ttl_secs = fixture
+        .get("server_idempotency_ttl_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS);
+
+    let mut current_clock_unix = fixture
+        .get("server_now_override_unix")
+        .and_then(Value::as_i64);
+
     let enc_creds_opt: Option<FixtureEncryptedCredentials> = fixture
         .get("encrypted_credentials")
         .map(|v| serde_json::from_value(v.clone()))
         .transpose()?;
-    let encryption_key = enc_creds_opt.as_ref().map(|c| c.encryption_key.clone());
+    let encryption_key = fixture
+        .get("server_encryption_key")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .or_else(|| enc_creds_opt.as_ref().map(|c| c.encryption_key.clone()));
 
+    let is_multi_tenant = !tenant_tokens.is_empty();
     let server = WebhookServer::start(ServerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         workflows_dir: None,
         inline_workflows: workflows,
+        tenant_workflows,
+        tenant_tokens,
         db_path: None,
         encryption_key,
         enable_cron_runner: false,
         max_upload_bytes,
         default_webhook_rate_limit,
+        webhook_idempotency_ttl_secs,
+        now_override_unix: current_clock_unix,
         ..ServerConfig::default()
     })?;
     if let Some(ref creds) = enc_creds_opt {
@@ -926,12 +968,30 @@ fn eval_live_server_fixture(
             server.save_credential(&item.id, &item.name, &item.cred_type, &item.data)?;
         }
     }
+    for (tid, creds) in &tenant_credentials {
+        for item in creds {
+            server.save_credential_for_tenant(
+                tid,
+                &item.id,
+                &item.name,
+                &item.cred_type,
+                &item.data,
+            )?;
+        }
+    }
     let base = server.base_url();
 
     let mut prev_resume_url: Option<String> = None;
     let mut prev_dlq_id: Option<String> = None;
+    let mut prev_exec_id: Option<String> = None;
 
     for (idx, req_spec) in requests.iter().enumerate() {
+        if let Some(adv) = req_spec.advance_clock_secs {
+            let base_ts = current_clock_unix.unwrap_or_else(|| chrono::Utc::now().timestamp());
+            let next_ts = base_ts.saturating_add(adv);
+            current_clock_unix = Some(next_ts);
+            server.set_clock_override_unix(Some(next_ts));
+        }
         let mut headers = req_spec.headers.clone();
         let (body_str, raw_bytes_opt) = if !req_spec.multipart_parts.is_empty() {
             let mut parts = Vec::with_capacity(req_spec.multipart_parts.len());
@@ -1023,6 +1083,18 @@ fn eval_live_server_fixture(
                         false,
                         idx,
                         format!("live webhook req {idx} requested prev dlqId replay URL, but none was returned"),
+                    ));
+                }
+            }
+        } else if req_spec.use_prev_exec_id_get_url {
+            match prev_exec_id.as_deref() {
+                Some(id) => format!("/api/v1/executions/{id}"),
+                None => {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!("live webhook req {idx} requested prev executionId GET URL, but none was returned"),
                     ));
                 }
             }
@@ -1142,6 +1214,14 @@ fn eval_live_server_fixture(
         if let Some(did) = resp.body_json.get("dlqId").and_then(Value::as_str) {
             prev_dlq_id = Some(did.to_string());
         }
+        if let Some(eid) = resp.headers.get("x-execution-id").cloned().or_else(|| {
+            resp.body_json
+                .get("executionId")
+                .and_then(Value::as_str)
+                .map(String::from)
+        }) {
+            prev_exec_id = Some(eid);
+        }
     }
 
     if let Some(handle) = mock_server {
@@ -1152,6 +1232,23 @@ fn eval_live_server_fixture(
     }
     if let Some(handle) = mock_redis {
         let _ = handle.join();
+    }
+
+    if is_multi_tenant
+        || fixture
+            .get("skip_default_executions_check")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        server.shutdown();
+        return Ok((
+            true,
+            requests.len(),
+            format!(
+                "{} live multi-tenant/idempotent HTTP round-trip(s) verified",
+                requests.len()
+            ),
+        ));
     }
 
     // Verify SQLite execution history via /api/v1/executions
@@ -1466,7 +1563,310 @@ fn eval_queue_scenario_fixture(
     ))
 }
 
+fn eval_versioning_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let storage = Storage::open_in_memory()?;
+    let scenario = &fixture["versioning_scenario"];
+    let tenant = scenario
+        .get("tenant_id")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let saves = scenario
+        .get("saves")
+        .and_then(Value::as_array)
+        .ok_or("versioning_scenario missing 'saves' array")?;
+
+    let mut wf_id = String::new();
+    let mut versions = Vec::new();
+    for (idx, save) in saves.iter().enumerate() {
+        let wf: Workflow = serde_json::from_value(save["workflow"].clone())?;
+        let author = save
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("alice");
+        let message = save.get("message").and_then(Value::as_str).unwrap_or("");
+        let deploy_dedupe = save
+            .get("deploy_dedupe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if deploy_dedupe {
+            wf_id = storage.upsert_workflow_for_tenant(tenant, &wf)?;
+        } else {
+            let rev = storage.save_workflow_revision_for_tenant(tenant, &wf, author, message)?;
+            wf_id = rev.workflow_id.clone();
+            versions.push(rev.version);
+            if let Some(exp_v) = save.get("expected_version").and_then(Value::as_u64) {
+                if rev.version != exp_v {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "save {idx} version mismatch: expected v{exp_v}, got v{}",
+                            rev.version
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(exp_history_len) = scenario
+        .get("expected_history_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+    {
+        let hist = storage.list_workflow_revisions_for_tenant(tenant, &wf_id, 50)?;
+        if hist.len() != exp_history_len {
+            return Ok((
+                false,
+                hist.len(),
+                format!(
+                    "history count mismatch: expected {exp_history_len}, got {}",
+                    hist.len()
+                ),
+            ));
+        }
+    }
+
+    if let Some(diffs) = scenario.get("diffs").and_then(Value::as_array) {
+        for (i, dspec) in diffs.iter().enumerate() {
+            let from_v = dspec["from"].as_u64().ok_or("diff missing 'from'")?;
+            let to_v = dspec["to"].as_u64().ok_or("diff missing 'to'")?;
+            let diff = storage.diff_workflow_revisions_for_tenant(tenant, &wf_id, from_v, to_v)?;
+            if let Some(exp_breaking) = dspec.get("expected_has_breaking").and_then(Value::as_bool)
+            {
+                if diff.has_breaking_changes != exp_breaking {
+                    return Ok((
+                        false,
+                        i,
+                        format!(
+                            "diff v{from_v}->v{to_v} has_breaking_changes mismatch: expected {exp_breaking}, got {} (breaking={:?})",
+                            diff.has_breaking_changes, diff.breaking_changes
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_added) = dspec.get("expected_nodes_added").and_then(Value::as_array) {
+                let actual: Vec<&str> = diff.nodes_added.iter().map(|n| n.name.as_str()).collect();
+                let exp: Vec<&str> = exp_added.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        i,
+                        format!("diff nodes_added mismatch: expected {exp:?}, got {actual:?}"),
+                    ));
+                }
+            }
+            if let Some(exp_removed) = dspec
+                .get("expected_nodes_removed")
+                .and_then(Value::as_array)
+            {
+                let actual: Vec<&str> =
+                    diff.nodes_removed.iter().map(|n| n.name.as_str()).collect();
+                let exp: Vec<&str> = exp_removed.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        i,
+                        format!("diff nodes_removed mismatch: expected {exp:?}, got {actual:?}"),
+                    ));
+                }
+            }
+            if let Some(exp_mod) = dspec
+                .get("expected_nodes_modified")
+                .and_then(Value::as_array)
+            {
+                let actual: Vec<&str> = diff
+                    .nodes_modified
+                    .iter()
+                    .map(|n| n.node_name.as_str())
+                    .collect();
+                let exp: Vec<&str> = exp_mod.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        i,
+                        format!("diff nodes_modified mismatch: expected {exp:?}, got {actual:?}"),
+                    ));
+                }
+            }
+            if let Some(exp_edges_add) = dspec
+                .get("expected_edges_added_count")
+                .and_then(Value::as_u64)
+            {
+                if diff.edges_added.len() as u64 != exp_edges_add {
+                    return Ok((
+                        false,
+                        i,
+                        format!(
+                            "diff edges_added count mismatch: expected {exp_edges_add}, got {}",
+                            diff.edges_added.len()
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_edges_rem) = dspec
+                .get("expected_edges_removed_count")
+                .and_then(Value::as_u64)
+            {
+                if diff.edges_removed.len() as u64 != exp_edges_rem {
+                    return Ok((
+                        false,
+                        i,
+                        format!(
+                            "diff edges_removed count mismatch: expected {exp_edges_rem}, got {}",
+                            diff.edges_removed.len()
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_kinds) = dspec
+                .get("expected_breaking_kinds")
+                .and_then(Value::as_array)
+            {
+                let actual_kinds: Vec<String> = diff
+                    .breaking_changes
+                    .iter()
+                    .map(|b| {
+                        serde_json::to_value(&b.kind)
+                            .ok()
+                            .and_then(|v| v.as_str().map(String::from))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                for need in exp_kinds.iter().filter_map(Value::as_str) {
+                    if !actual_kinds.iter().any(|k| k == need) {
+                        return Ok((
+                            false,
+                            i,
+                            format!(
+                                "diff v{from_v}->v{to_v} missing breaking kind '{need}', got {actual_kinds:?}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rb) = scenario.get("rollback") {
+        let target_v = rb["to"].as_u64().ok_or("rollback missing 'to'")?;
+        let actor = rb.get("actor").and_then(Value::as_str).unwrap_or("ops");
+        let reason = rb.get("reason").and_then(Value::as_str).unwrap_or("");
+        let outcome =
+            storage.rollback_workflow_for_tenant(tenant, &wf_id, target_v, actor, reason)?;
+        if let Some(exp_new_v) = rb.get("expected_new_version").and_then(Value::as_u64) {
+            if outcome.new_version != exp_new_v {
+                return Ok((
+                    false,
+                    0,
+                    format!(
+                        "rollback new_version mismatch: expected v{exp_new_v}, got v{}",
+                        outcome.new_version
+                    ),
+                ));
+            }
+        }
+        let target_rev = storage
+            .get_workflow_revision_for_tenant(tenant, &wf_id, target_v)?
+            .ok_or("target revision missing")?;
+        if outcome.sha256 != target_rev.sha256 {
+            return Ok((
+                false,
+                0,
+                "rollback restored sha256 did not match target revision sha256".into(),
+            ));
+        }
+    }
+
+    if let Some(exp_audit_len) = scenario
+        .get("expected_audit_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+    {
+        let audit = storage.list_workflow_audit_for_tenant(tenant, &wf_id, 50)?;
+        if audit.len() != exp_audit_len {
+            return Ok((
+                false,
+                audit.len(),
+                format!(
+                    "audit log count mismatch: expected {exp_audit_len}, got {}",
+                    audit.len()
+                ),
+            ));
+        }
+    }
+
+    Ok((
+        true,
+        saves.len(),
+        format!(
+            "{} revision save(s) + semantic diff/rollback/audit verified",
+            saves.len()
+        ),
+    ))
+}
+
+fn eval_multi_run_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let runs = fixture["multi_run_scenario"]
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or("multi_run_scenario missing 'runs' array")?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_db = std::env::temp_dir().join(format!(
+        "n8n-rs-multirun-{}-{}.db",
+        std::process::id(),
+        nanos
+    ));
+    let db_str = tmp_db.to_string_lossy().to_string();
+
+    let mut total_nodes = 0usize;
+    let outcome = (|| -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+        for (idx, run) in runs.iter().enumerate() {
+            let mut opts = ExecutionOptions {
+                sql_db_path: Some(db_str.clone()),
+                ..ExecutionOptions::default()
+            };
+            if let Some(now_s) = run.get("now_override").and_then(Value::as_str) {
+                let dt = chrono::DateTime::parse_from_rfc3339(now_s)?.with_timezone(&chrono::Utc);
+                opts.now_override = Some(dt);
+            }
+            let items: Vec<Value> = serde_json::from_value(run["input_items"].clone())?;
+            let expected: ExpectedAssertions = serde_json::from_value(run["expected"].clone())?;
+            let res = execute_workflow_with_options(&wf, items, &opts)?;
+            total_nodes += res.trace.len();
+            if let Err(msg) = verify_assertions(&res, &expected, None) {
+                return Ok((false, total_nodes, format!("run {idx}: {msg}")));
+            }
+        }
+        Ok((
+            true,
+            total_nodes,
+            format!("{} cross-execution SQLite WAL run(s) verified", runs.len()),
+        ))
+    })();
+
+    let _ = fs::remove_file(&tmp_db);
+    let _ = fs::remove_file(format!("{db_str}-wal"));
+    let _ = fs::remove_file(format!("{db_str}-shm"));
+    outcome
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("versioning_scenario").is_some() {
+        return eval_versioning_scenario_fixture(fixture);
+    }
+    if fixture.get("multi_run_scenario").is_some() {
+        return eval_multi_run_scenario_fixture(fixture);
+    }
     if fixture.get("queue_scenario").is_some() {
         return eval_queue_scenario_fixture(fixture);
     }
@@ -2448,7 +2848,171 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         return Err(format!("PG16 DLQ replay row mismatch: got {committed_id:?}").into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Multi-Workflow Persistent DLQ Recovery verified, container cleaned up)");
+    // Pass 8 Live PG16 Multi-Tenant Isolation + Webhook Idempotency-Key + Durable Queue Commit Oracle:
+    // - Tenant A & Tenant B have isolated credentials & isolated PG16 tables
+    // - Tenant A webhook with `Idempotency-Key` inserts into live PG16 `mt_tenant_a_orders`
+    // - Duplicate retry with same `Idempotency-Key` returns cached response WITHOUT hitting PG16 again
+    // - Tenant A token attempting to trigger Tenant B's webhook is denied with 403 Forbidden!
+    let mt_setup_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-mt-setup",
+        "name": "PG16 Multi-Tenant Setup",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "InitMt", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS mt_tenant_a_orders",
+                    "DROP TABLE IF EXISTS mt_tenant_b_orders",
+                    "CREATE TABLE mt_tenant_a_orders (id TEXT PRIMARY KEY, item TEXT NOT NULL, amount INTEGER NOT NULL)",
+                    "CREATE TABLE mt_tenant_b_orders (id TEXT PRIMARY KEY, item TEXT NOT NULL, amount INTEGER NOT NULL)"
+                ],
+                "query": "SELECT 1 AS ready"
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "InitMt", "type": "main", "index": 0}]]}}
+    }))?;
+    let _ = execute_workflow_with_options(&mt_setup_wf, vec![json!({})], &pg_live_opts)?;
+
+    let tenant_a_wf: Workflow = serde_json::from_value(json!({
+        "id": "mt-a-order-ingest",
+        "name": "Tenant A Order Ingest",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {
+                "httpMethod": "POST",
+                "path": "orders/create",
+                "idempotencyTtlSeconds": 300
+            }},
+            {"id": "2", "name": "WriteOrder", "type": "n8n-nodes-base.postgres", "parameters": {
+                "operation": "insert",
+                "returning": true,
+                "table": "mt_tenant_a_orders",
+                "columns": {"value": {
+                    "id": "={{ $json.body.orderId }}",
+                    "item": "={{ $json.body.item }}",
+                    "amount": "={{ $json.body.amount }}"
+                }}
+            }, "credentials": {"postgres": {"id": "pg-mt", "name": "Tenant PG"}}}
+        ],
+        "connections": {"Hook": {"main": [[{"node": "WriteOrder", "type": "main", "index": 0}]]}}
+    }))?;
+    let tenant_b_wf: Workflow = serde_json::from_value(json!({
+        "id": "mt-b-order-ingest",
+        "name": "Tenant B Order Ingest",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {
+                "httpMethod": "POST",
+                "path": "orders/create"
+            }},
+            {"id": "2", "name": "Reply", "type": "n8n-nodes-base.set", "parameters": {
+                "keepOnlySet": true,
+                "assignments": {"assignments": [
+                    {"id": "a1", "name": "tenant", "value": "tenant-b", "type": "string"}
+                ]}
+            }}
+        ],
+        "connections": {"Hook": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}}
+    }))?;
+    let mut mt_wfs = BTreeMap::new();
+    mt_wfs.insert("tenant-a".to_string(), vec![tenant_a_wf]);
+    mt_wfs.insert("tenant-b".to_string(), vec![tenant_b_wf]);
+
+    let mt_server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        tenant_workflows: mt_wfs,
+        tenant_tokens: vec![
+            TenantApiToken {
+                token: "tok_pg16_tenant_a".to_string(),
+                tenant_id: "tenant-a".to_string(),
+                role: TenantRole::Admin,
+                subject: "alice@tenant-a".to_string(),
+            },
+            TenantApiToken {
+                token: "tok_pg16_tenant_b".to_string(),
+                tenant_id: "tenant-b".to_string(),
+                role: TenantRole::Admin,
+                subject: "bob@tenant-b".to_string(),
+            },
+        ],
+        encryption_key: Some("pg16-mt-master-key-2026".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })?;
+    mt_server.save_credential_for_tenant(
+        "tenant-a",
+        "pg-mt",
+        "Tenant PG",
+        "postgres",
+        &json!({"connectionString": conn_url}),
+    )?;
+
+    // 1. First webhook call with Idempotency-Key executes & caches
+    let mut h_a = BTreeMap::new();
+    h_a.insert(
+        "Authorization".to_string(),
+        "Bearer tok_pg16_tenant_a".to_string(),
+    );
+    h_a.insert(
+        "Idempotency-Key".to_string(),
+        "idem-pg16-order-1".to_string(),
+    );
+    h_a.insert("Content-Type".to_string(), "application/json".to_string());
+    let payload_a = json!({"orderId": "MT-A-1", "item": "Widget", "amount": 500});
+    let r1 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/orders/create", mt_server.base_url()),
+        headers: h_a.clone(),
+        query: BTreeMap::new(),
+        body: Some(payload_a.to_string()),
+        body_json: Some(payload_a.clone()),
+        timeout_ms: 5_000,
+    })?;
+    // 2. Duplicate retry with same Idempotency-Key returns cached response (NO duplicate PK violation!)
+    let r2 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/orders/create", mt_server.base_url()),
+        headers: h_a,
+        query: BTreeMap::new(),
+        body: Some(payload_a.to_string()),
+        body_json: Some(payload_a),
+        timeout_ms: 5_000,
+    })?;
+    // 3. Adversarial cross-tenant call: Tenant A token targeting Tenant B webhook -> 403 Forbidden!
+    let mut h_cross = BTreeMap::new();
+    h_cross.insert(
+        "Authorization".to_string(),
+        "Bearer tok_pg16_tenant_a".to_string(),
+    );
+    let r3 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/t/tenant-b/orders/create", mt_server.base_url()),
+        headers: h_cross,
+        query: BTreeMap::new(),
+        body: Some("{}".into()),
+        body_json: Some(json!({})),
+        timeout_ms: 5_000,
+    })?;
+    mt_server.shutdown();
+
+    if r1.status != 200
+        || r1.headers.get("x-idempotent-replayed").map(String::as_str) != Some("false")
+        || r2.status != 200
+        || r2.headers.get("x-idempotent-replayed").map(String::as_str) != Some("true")
+        || r1.body_json != r2.body_json
+        || r3.status != 403
+    {
+        return Err(format!(
+            "Pass 8 live PG16 multi-tenant/idempotency oracle failed: r1={} r2={} r3={}",
+            r1.status, r2.status, r3.status
+        )
+        .into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency verified, container cleaned up)");
     Ok(())
 }
 

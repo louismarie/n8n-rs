@@ -12,7 +12,7 @@ use crate::nodes_ext::{cron_matches, extract_schedule_cron};
 use crate::nodes_pass3::{constant_time_eq, make_binary_entry};
 use crate::storage::{
     redact_credential_secrets, CredentialCipher, CredentialRecord, DeadLetterRecord,
-    DlqReplayOutcome, Storage,
+    DlqReplayOutcome, Storage, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
 };
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
@@ -20,7 +20,7 @@ use chrono::{DateTime, Timelike, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -138,6 +138,55 @@ impl TokenBucket {
     }
 }
 
+/// Default TTL for webhook `Idempotency-Key` deduplication entries (24 hours).
+pub const DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS: u64 = 86_400;
+
+/// Role-Based Access Control (RBAC) level assigned to a tenant API token.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum TenantRole {
+    Viewer,
+    Executor,
+    Editor,
+    Admin,
+}
+
+impl TenantRole {
+    pub fn can_read(self) -> bool {
+        true
+    }
+
+    pub fn can_execute(self) -> bool {
+        matches!(self, Self::Executor | Self::Editor | Self::Admin)
+    }
+
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Editor | Self::Admin)
+    }
+
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+/// Scoped API token granting a subject an explicit [`TenantRole`] inside a single workspace tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantApiToken {
+    pub token: String,
+    pub tenant_id: String,
+    pub role: TenantRole,
+    #[serde(default = "default_token_subject")]
+    pub subject: String,
+}
+
+fn default_token_subject() -> String {
+    "api-user".to_string()
+}
+
+fn default_tenant_id_string() -> String {
+    DEFAULT_TENANT_ID.to_string()
+}
+
 /// Configuration for [`WebhookServer`].
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -145,6 +194,10 @@ pub struct ServerConfig {
     pub port: u16,
     pub workflows_dir: Option<PathBuf>,
     pub inline_workflows: Vec<Workflow>,
+    /// Multi-tenant workflows grouped by `tenant_id`.
+    pub tenant_workflows: BTreeMap<String, Vec<Workflow>>,
+    /// Tenant API tokens enabling strict multi-tenant isolation & RBAC when non-empty.
+    pub tenant_tokens: Vec<TenantApiToken>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
     pub enable_cron_runner: bool,
@@ -153,6 +206,12 @@ pub struct ServerConfig {
     pub http_security_policy: HttpSecurityPolicy,
     pub max_upload_bytes: usize,
     pub default_webhook_rate_limit: Option<WebhookRateLimitConfig>,
+    /// Default TTL in seconds for webhook `Idempotency-Key` deduplication records.
+    pub webhook_idempotency_ttl_secs: u64,
+    /// Optional deterministic Unix clock override for webhook idempotency TTL tests.
+    pub now_override_unix: Option<i64>,
+    /// Enable live PostgreSQL wire protocol execution for Postgres nodes in webhook workflows.
+    pub live_postgres: bool,
 }
 
 impl Default for ServerConfig {
@@ -162,6 +221,8 @@ impl Default for ServerConfig {
             port: 5678,
             workflows_dir: None,
             inline_workflows: Vec::new(),
+            tenant_workflows: BTreeMap::new(),
+            tenant_tokens: Vec::new(),
             db_path: None,
             encryption_key: None,
             enable_cron_runner: true,
@@ -170,6 +231,9 @@ impl Default for ServerConfig {
             http_security_policy: HttpSecurityPolicy::default(),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             default_webhook_rate_limit: None,
+            webhook_idempotency_ttl_secs: DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+            now_override_unix: None,
+            live_postgres: false,
         }
     }
 }
@@ -177,6 +241,8 @@ impl Default for ServerConfig {
 /// Registered webhook route metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RegisteredWebhook {
+    #[serde(default = "default_tenant_id_string")]
+    pub tenant_id: String,
     pub method: String,
     pub path: String,
     pub workflow_id: String,
@@ -186,6 +252,8 @@ pub struct RegisteredWebhook {
     pub authentication: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<WebhookRateLimitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_ttl_secs: Option<u64>,
 }
 
 fn default_auth_mode() -> String {
@@ -195,6 +263,8 @@ fn default_auth_mode() -> String {
 /// Registered cron schedule metadata from `n8n-nodes-base.scheduleTrigger` workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisteredSchedule {
+    #[serde(default = "default_tenant_id_string")]
+    pub tenant_id: String,
     pub workflow_id: String,
     pub workflow_name: String,
     pub node_name: String,
@@ -213,6 +283,7 @@ pub struct CronTickReport {
 }
 
 struct PendingWaitRecord {
+    tenant_id: String,
     workflow_id: String,
     workflow_name: String,
     node_name: String,
@@ -221,18 +292,30 @@ struct PendingWaitRecord {
     paused_items: Vec<Value>,
 }
 
+#[derive(Debug, Clone)]
+struct CallerIdentity {
+    tenant_id: String,
+    role: TenantRole,
+    subject: String,
+}
+
 struct ServerState {
-    workflows: BTreeMap<String, Workflow>,
-    sub_workflows: BTreeMap<String, Workflow>,
-    webhooks: Vec<RegisteredWebhook>,
+    workflows: Mutex<BTreeMap<(String, String), Workflow>>,
+    sub_workflows: Mutex<BTreeMap<String, BTreeMap<String, Workflow>>>,
+    webhooks: Mutex<Vec<RegisteredWebhook>>,
     schedules: Vec<RegisteredSchedule>,
+    tenant_tokens: Vec<TenantApiToken>,
     storage: Mutex<Storage>,
     cipher: Option<CredentialCipher>,
     listen_addr: SocketAddr,
-    cron_fired_minutes: Mutex<BTreeSet<(String, String)>>,
+    cron_fired_minutes: Mutex<BTreeSet<(String, String, String)>>,
     waiting_executions: Mutex<BTreeMap<String, PendingWaitRecord>>,
     http_security_policy: HttpSecurityPolicy,
     max_upload_bytes: usize,
+    default_webhook_rate_limit: Option<WebhookRateLimitConfig>,
+    webhook_idempotency_ttl_secs: u64,
+    now_override_unix: Mutex<Option<i64>>,
+    live_postgres: bool,
     rate_limiters: Mutex<BTreeMap<String, TokenBucket>>,
     metrics: MetricsRegistry,
     ready: AtomicBool,
@@ -256,8 +339,12 @@ impl WebhookServerHandle {
         format!("http://{}", self.addr)
     }
 
-    pub fn registered_webhooks(&self) -> &[RegisteredWebhook] {
-        &self.state.webhooks
+    pub fn registered_webhooks(&self) -> Vec<RegisteredWebhook> {
+        self.state
+            .webhooks
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn registered_schedules(&self) -> &[RegisteredSchedule] {
@@ -265,7 +352,14 @@ impl WebhookServerHandle {
     }
 
     pub fn workflow_count(&self) -> usize {
-        self.state.workflows.len()
+        self.state.workflows.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Overrides the server's clock (Unix seconds) for deterministic webhook idempotency TTL tests.
+    pub fn set_clock_override_unix(&self, ts_unix: Option<i64>) {
+        if let Ok(mut g) = self.state.now_override_unix.lock() {
+            *g = ts_unix;
+        }
     }
 
     /// Renders the live Prometheus metrics text exposition snapshot.
@@ -273,9 +367,21 @@ impl WebhookServerHandle {
         self.state.metrics.render_prometheus()
     }
 
-    /// Saves an encrypted credential directly into this running server's SQLite store.
+    /// Saves an encrypted credential directly into this running server's SQLite store (default tenant).
     pub fn save_credential(
         &self,
+        id: &str,
+        name: &str,
+        cred_type: &str,
+        data: &Value,
+    ) -> Result<(), EngineError> {
+        self.save_credential_for_tenant(DEFAULT_TENANT_ID, id, name, cred_type, data)
+    }
+
+    /// Saves an encrypted credential scoped strictly to `tenant_id`.
+    pub fn save_credential_for_tenant(
+        &self,
+        tenant_id: &str,
         id: &str,
         name: &str,
         cred_type: &str,
@@ -290,7 +396,7 @@ impl WebhookServerHandle {
             .storage
             .lock()
             .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
-        guard.save_credential(cipher, id, name, cred_type, data)
+        guard.save_credential_for_tenant(tenant_id, cipher, id, name, cred_type, data)
     }
 
     /// Evaluates all registered `scheduleTrigger` workflows against an injected deterministic
@@ -304,9 +410,20 @@ impl WebhookServerHandle {
         evaluate_cron_tick(&self.state, now, dry_run, false)
     }
 
-    /// Lists persisted Dead-Letter Queue records from this server's SQLite store.
+    /// Lists persisted Dead-Letter Queue records from this server's SQLite store (default tenant).
     pub fn list_dead_letters(
         &self,
+        status: Option<&str>,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeadLetterRecord>, EngineError> {
+        self.list_dead_letters_for_tenant(DEFAULT_TENANT_ID, status, workflow_id, limit)
+    }
+
+    /// Lists persisted Dead-Letter Queue records scoped strictly to `tenant_id`.
+    pub fn list_dead_letters_for_tenant(
+        &self,
+        tenant_id: &str,
         status: Option<&str>,
         workflow_id: Option<&str>,
         limit: usize,
@@ -316,7 +433,7 @@ impl WebhookServerHandle {
             .storage
             .lock()
             .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
-        guard.list_dead_letters(status, workflow_id, limit)
+        guard.list_dead_letters_for_tenant(tenant_id, status, workflow_id, limit)
     }
 
     /// Replays a persisted Dead-Letter Queue record by ID using this server's workflows and credentials.
@@ -325,7 +442,13 @@ impl WebhookServerHandle {
         dlq_id: &str,
         from_failed_node: bool,
     ) -> Result<DlqReplayOutcome, EngineError> {
-        replay_server_dlq(&self.state, dlq_id, from_failed_node, BTreeMap::new())
+        replay_server_dlq(
+            &self.state,
+            DEFAULT_TENANT_ID,
+            dlq_id,
+            from_failed_node,
+            BTreeMap::new(),
+        )
     }
 
     /// Gracefully stops the server listener and cron loops and joins background threads.
@@ -401,15 +524,18 @@ impl WebhookServer {
         let dry_run = config.cron_dry_run;
         let (listener, state) = prepare_server(config)?;
         println!("Listening on http://{}", state.listen_addr);
+        let wf_len = state.workflows.lock().map(|g| g.len()).unwrap_or(0);
+        let wh_snapshot = state.webhooks.lock().map(|g| g.clone()).unwrap_or_default();
         println!(
             "Loaded {} workflow(s), {} webhook route(s), {} schedule(s)",
-            state.workflows.len(),
-            state.webhooks.len(),
+            wf_len,
+            wh_snapshot.len(),
             state.schedules.len()
         );
-        for wh in &state.webhooks {
+        for wh in &wh_snapshot {
             println!(
-                "  - {} /webhook/{} [auth={}] -> {} ({})",
+                "  - [tenant={}] {} /webhook/{} [auth={}] -> {} ({})",
+                wh.tenant_id,
                 wh.method,
                 wh.path.trim_start_matches('/'),
                 wh.authentication,
@@ -493,13 +619,37 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
     }
     loaded_workflows.extend(config.inline_workflows);
 
-    let mut workflows_map = BTreeMap::new();
-    let mut sub_workflows = BTreeMap::new();
+    let mut tenant_workflow_list: Vec<(String, Workflow)> = Vec::new();
+    for wf in loaded_workflows {
+        let tid = wf
+            .settings
+            .extra
+            .get("tenantId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TENANT_ID)
+            .to_string();
+        tenant_workflow_list.push((tid, wf));
+    }
+    for (tid, wfs) in config.tenant_workflows {
+        let norm_tid = if tid.trim().is_empty() {
+            DEFAULT_TENANT_ID.to_string()
+        } else {
+            tid.trim().to_string()
+        };
+        for wf in wfs {
+            tenant_workflow_list.push((norm_tid.clone(), wf));
+        }
+    }
+
+    let mut workflows_map: BTreeMap<(String, String), Workflow> = BTreeMap::new();
+    let mut sub_workflows: BTreeMap<String, BTreeMap<String, Workflow>> = BTreeMap::new();
     let mut webhooks = Vec::new();
     let mut schedules = Vec::new();
 
-    for wf in loaded_workflows {
-        let wf_id = storage.upsert_workflow(&wf)?;
+    for (tid, wf) in tenant_workflow_list {
+        let wf_id = storage.upsert_workflow_for_tenant(&tid, &wf)?;
         for node in &wf.nodes {
             if node.node_type == "n8n-nodes-base.webhook" && !node.disabled {
                 let raw_path = node
@@ -523,7 +673,9 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                     .to_string();
                 let rate_limit = extract_webhook_rate_limit(&node.parameters)
                     .or(config.default_webhook_rate_limit);
+                let idempotency_ttl_secs = extract_webhook_idempotency_ttl(&node.parameters);
                 webhooks.push(RegisteredWebhook {
+                    tenant_id: tid.clone(),
                     method,
                     path: clean_path,
                     workflow_id: wf_id.clone(),
@@ -531,10 +683,12 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                     node_name: node.name.clone(),
                     authentication,
                     rate_limit,
+                    idempotency_ttl_secs,
                 });
             } else if node.node_type == "n8n-nodes-base.scheduleTrigger" && !node.disabled {
                 if let Some(cron_expr) = extract_schedule_cron(&node.parameters) {
                     schedules.push(RegisteredSchedule {
+                        tenant_id: tid.clone(),
                         workflow_id: wf_id.clone(),
                         workflow_name: wf.name.clone(),
                         node_name: node.name.clone(),
@@ -544,11 +698,12 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                 }
             }
         }
-        sub_workflows.insert(wf_id.clone(), wf.clone());
+        let tenant_subs = sub_workflows.entry(tid.clone()).or_default();
+        tenant_subs.insert(wf_id.clone(), wf.clone());
         if !wf.name.is_empty() {
-            sub_workflows.insert(wf.name.clone(), wf.clone());
+            tenant_subs.insert(wf.name.clone(), wf.clone());
         }
-        workflows_map.insert(wf_id, wf);
+        workflows_map.insert((tid, wf_id), wf);
     }
 
     let bind_addr = format!("{}:{}", config.host, config.port);
@@ -567,17 +722,18 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
     for wh in &webhooks {
         if let Some(rl) = wh.rate_limit {
             rate_limiters_map.insert(
-                webhook_rate_limit_key(&wh.method, &wh.path),
+                webhook_rate_limit_key(&wh.tenant_id, &wh.method, &wh.path),
                 TokenBucket::new(rl),
             );
         }
     }
 
     let state = Arc::new(ServerState {
-        workflows: workflows_map,
-        sub_workflows,
-        webhooks,
+        workflows: Mutex::new(workflows_map),
+        sub_workflows: Mutex::new(sub_workflows),
+        webhooks: Mutex::new(webhooks),
         schedules,
+        tenant_tokens: config.tenant_tokens,
         storage: Mutex::new(storage),
         cipher,
         listen_addr,
@@ -585,6 +741,10 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         waiting_executions: Mutex::new(BTreeMap::new()),
         http_security_policy: config.http_security_policy,
         max_upload_bytes,
+        default_webhook_rate_limit: config.default_webhook_rate_limit,
+        webhook_idempotency_ttl_secs: config.webhook_idempotency_ttl_secs.max(1),
+        now_override_unix: Mutex::new(config.now_override_unix),
+        live_postgres: config.live_postgres,
         rate_limiters: Mutex::new(rate_limiters_map),
         metrics: MetricsRegistry::new(wf_count, wh_count, sc_count),
         ready: AtomicBool::new(true),
@@ -637,7 +797,11 @@ fn evaluate_cron_tick(
         }
         if dedup_per_minute {
             if let Ok(mut guard) = state.cron_fired_minutes.lock() {
-                let dedup_key = (sched.workflow_id.clone(), minute_key.clone());
+                let dedup_key = (
+                    sched.tenant_id.clone(),
+                    sched.workflow_id.clone(),
+                    minute_key.clone(),
+                );
                 if !guard.insert(dedup_key) {
                     continue;
                 }
@@ -648,13 +812,23 @@ fn evaluate_cron_tick(
             continue;
         }
 
-        let Some(wf) = state.workflows.get(&sched.workflow_id) else {
+        let wf_opt = state.workflows.lock().ok().and_then(|g| {
+            g.get(&(sched.tenant_id.clone(), sched.workflow_id.clone()))
+                .cloned()
+        });
+        let Some(wf) = wf_opt else {
             continue;
         };
-        let credentials = load_server_credentials(state);
+        let tenant_subs = state
+            .sub_workflows
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&sched.tenant_id).cloned())
+            .unwrap_or_default();
+        let credentials = load_server_credentials_for_tenant(state, &sched.tenant_id);
         let opts = ExecutionOptions {
-            sub_workflows: state.sub_workflows.clone(),
-            error_workflows: state.sub_workflows.clone(),
+            sub_workflows: tenant_subs.clone(),
+            error_workflows: tenant_subs,
             credentials,
             execution_mode: "schedule".to_string(),
             now_override: Some(now),
@@ -669,7 +843,7 @@ fn evaluate_cron_tick(
         let started_at = tick_ts.clone();
         let t0 = Instant::now();
         state.metrics.inc_active_queue();
-        let exec_res = execute_workflow_capturing_failure(wf, vec![trigger_item], &opts);
+        let exec_res = execute_workflow_capturing_failure(&wf, vec![trigger_item], &opts);
         state.metrics.dec_active_queue();
         let duration_us = t0.elapsed().as_micros() as u64;
         let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -681,7 +855,8 @@ fn evaluate_cron_tick(
                         .metrics
                         .record_workflow_execution("success", &res.trace);
                     guard
-                        .record_execution(
+                        .record_execution_for_tenant(
+                            &sched.tenant_id,
                             &sched.workflow_id,
                             &sched.workflow_name,
                             "schedule",
@@ -698,7 +873,8 @@ fn evaluate_cron_tick(
                         .record_workflow_execution("error", &snap.trace);
                     let es = snap.error.to_string();
                     let eid = guard
-                        .record_execution(
+                        .record_execution_for_tenant(
+                            &sched.tenant_id,
                             &sched.workflow_id,
                             &sched.workflow_name,
                             "schedule",
@@ -708,7 +884,8 @@ fn evaluate_cron_tick(
                             Err(&es),
                         )
                         .unwrap_or_else(|_| "unpersisted".to_string());
-                    let _ = guard.record_dead_letter(
+                    let _ = guard.record_dead_letter_for_tenant(
+                        &sched.tenant_id,
                         &eid,
                         &sched.workflow_id,
                         &sched.workflow_name,
@@ -740,14 +917,124 @@ fn evaluate_cron_tick(
     })
 }
 
-fn load_server_credentials(state: &ServerState) -> BTreeMap<String, CredentialRecord> {
+fn load_server_credentials_for_tenant(
+    state: &ServerState,
+    tenant_id: &str,
+) -> BTreeMap<String, CredentialRecord> {
     if let Some(ref cipher) = state.cipher {
         match state.storage.lock() {
-            Ok(guard) => guard.load_all_credentials(cipher).unwrap_or_default(),
+            Ok(guard) => guard
+                .load_all_credentials_for_tenant(tenant_id, cipher)
+                .unwrap_or_default(),
             Err(_) => BTreeMap::new(),
         }
     } else {
         BTreeMap::new()
+    }
+}
+
+fn authenticate_request(
+    state: &ServerState,
+    req: &ParsedHttpRequest,
+) -> Result<CallerIdentity, (u16, String)> {
+    if state.tenant_tokens.is_empty() {
+        return Ok(CallerIdentity {
+            tenant_id: DEFAULT_TENANT_ID.to_string(),
+            role: TenantRole::Admin,
+            subject: "local".to_string(),
+        });
+    }
+    let supplied = req
+        .headers
+        .get("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .or_else(|| req.headers.get("x-api-key").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(tok_str) = supplied else {
+        return Err((
+            401,
+            "missing tenant API token (Authorization: Bearer or X-API-Key)".into(),
+        ));
+    };
+
+    let mut matched: Option<&TenantApiToken> = None;
+    for candidate in &state.tenant_tokens {
+        if constant_time_eq(tok_str.as_bytes(), candidate.token.as_bytes()) {
+            matched = Some(candidate);
+        }
+    }
+    match matched {
+        Some(t) => Ok(CallerIdentity {
+            tenant_id: t.tenant_id.clone(),
+            role: t.role,
+            subject: t.subject.clone(),
+        }),
+        None => Err((401, "invalid tenant API token".into())),
+    }
+}
+
+fn sync_workflow_into_memory(state: &ServerState, tenant_id: &str, wf_id: &str, wf: &Workflow) {
+    if let Ok(mut wfs) = state.workflows.lock() {
+        wfs.insert((tenant_id.to_string(), wf_id.to_string()), wf.clone());
+    }
+    if let Ok(mut subs) = state.sub_workflows.lock() {
+        let tenant_subs = subs.entry(tenant_id.to_string()).or_default();
+        tenant_subs.insert(wf_id.to_string(), wf.clone());
+        if !wf.name.is_empty() {
+            tenant_subs.insert(wf.name.clone(), wf.clone());
+        }
+    }
+    if let Ok(mut whs) = state.webhooks.lock() {
+        whs.retain(|w| !(w.tenant_id == tenant_id && w.workflow_id == wf_id));
+        for node in &wf.nodes {
+            if node.node_type == "n8n-nodes-base.webhook" && !node.disabled {
+                let raw_path = node
+                    .parameters
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&node.name);
+                let clean_path = raw_path.trim().trim_matches('/').to_string();
+                let method = node
+                    .parameters
+                    .get("httpMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let authentication = node
+                    .parameters
+                    .get("authentication")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_string();
+                let rate_limit = extract_webhook_rate_limit(&node.parameters)
+                    .or(state.default_webhook_rate_limit);
+                let idempotency_ttl_secs = extract_webhook_idempotency_ttl(&node.parameters);
+                if let Some(rl) = rate_limit {
+                    if let Ok(mut buckets) = state.rate_limiters.lock() {
+                        buckets
+                            .entry(webhook_rate_limit_key(tenant_id, &method, &clean_path))
+                            .or_insert_with(|| TokenBucket::new(rl));
+                    }
+                }
+                whs.push(RegisteredWebhook {
+                    tenant_id: tenant_id.to_string(),
+                    method,
+                    path: clean_path,
+                    workflow_id: wf_id.to_string(),
+                    workflow_name: wf.name.clone(),
+                    node_name: node.name.clone(),
+                    authentication,
+                    rate_limit,
+                    idempotency_ttl_secs,
+                });
+            }
+        }
     }
 }
 
@@ -1050,6 +1337,7 @@ fn status_reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
@@ -1103,12 +1391,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     // 1. Health endpoint (`GET /healthz`)
     if req.method == "GET" && req.path == "/healthz" {
+        let wf_len = state.workflows.lock().map(|g| g.len()).unwrap_or(0);
+        let wh_snapshot = state.webhooks.lock().map(|g| g.clone()).unwrap_or_default();
+        let routes_json = if state.tenant_tokens.is_empty() {
+            serde_json::to_value(&wh_snapshot).unwrap_or(Value::Array(Vec::new()))
+        } else {
+            Value::Array(Vec::new())
+        };
         let body = json!({
             "status": "ok",
-            "workflows": state.workflows.len(),
-            "webhooks": state.webhooks.len(),
+            "workflows": wf_len,
+            "webhooks": wh_snapshot.len(),
             "schedules": state.schedules.len(),
-            "routes": state.webhooks,
+            "multiTenant": !state.tenant_tokens.is_empty(),
+            "routes": routes_json,
         })
         .to_string();
         write_tracked_response(
@@ -1134,11 +1430,13 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             .is_some();
         let is_ready = state.ready.load(Ordering::SeqCst) && storage_ok;
         let status = if is_ready { 200 } else { 503 };
+        let wf_len = state.workflows.lock().map(|g| g.len()).unwrap_or(0);
+        let wh_len = state.webhooks.lock().map(|g| g.len()).unwrap_or(0);
         let body = json!({
             "status": if is_ready { "ready" } else { "not_ready" },
             "storage": if storage_ok { "ok" } else { "unavailable" },
-            "workflows": state.workflows.len(),
-            "webhooks": state.webhooks.len(),
+            "workflows": wf_len,
+            "webhooks": wh_len,
             "schedules": state.schedules.len(),
             "activeQueueDepth": state.metrics.active_queue_depth(),
             "waitingExecutions": state.metrics.waiting_executions(),
@@ -1173,168 +1471,103 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     }
 
-    // 1c. REST API: GET /api/v1/schedules
-    if req.method == "GET" && req.path == "/api/v1/schedules" {
-        let body = json!({"data": state.schedules}).to_string();
-        write_tracked_response(
-            &mut stream,
-            state,
-            &req.method,
-            &req.path,
-            200,
-            "application/json",
-            &BTreeMap::new(),
-            &body,
-        );
-        return;
-    }
-
-    // 2. REST API: GET /api/v1/workflows
-    if req.method == "GET" && req.path == "/api/v1/workflows" {
-        let list: Vec<Value> = state
-            .workflows
-            .iter()
-            .map(|(id, wf)| {
-                let whs: Vec<&RegisteredWebhook> = state
-                    .webhooks
-                    .iter()
-                    .filter(|w| &w.workflow_id == id)
-                    .collect();
-                json!({
-                    "id": id,
-                    "name": wf.name,
-                    "active": wf.active,
-                    "nodeCount": wf.nodes.len(),
-                    "webhooks": whs,
-                })
-            })
-            .collect();
-        let body = json!({"data": list}).to_string();
-        write_tracked_response(
-            &mut stream,
-            state,
-            &req.method,
-            &req.path,
-            200,
-            "application/json",
-            &BTreeMap::new(),
-            &body,
-        );
-        return;
-    }
-
-    // 3. REST API: GET /api/v1/workflows/:id
-    if req.method == "GET" {
-        if let Some(wf_id) = req.path.strip_prefix("/api/v1/workflows/") {
-            if let Some(wf) = state.workflows.get(wf_id) {
-                let body = serde_json::to_string(wf).unwrap_or_else(|_| "{}".into());
+    // Enforce tenant authentication for all `/api/v1/*` endpoints
+    if req.path.starts_with("/api/v1/") {
+        let caller = match authenticate_request(state, &req) {
+            Ok(id) => id,
+            Err((status, msg)) => {
+                let body = json!({"error": msg}).to_string();
                 write_tracked_response(
                     &mut stream,
                     state,
                     &req.method,
                     &req.path,
-                    200,
+                    status,
                     "application/json",
                     &BTreeMap::new(),
                     &body,
                 );
-            } else {
-                let body = json!({"error": format!("workflow '{wf_id}' not found")}).to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    404,
-                    "application/json",
-                    &BTreeMap::new(),
-                    &body,
-                );
+                return;
             }
+        };
+
+        // 1c. REST API: GET /api/v1/schedules
+        if req.method == "GET" && req.path == "/api/v1/schedules" {
+            let tenant_scheds: Vec<&RegisteredSchedule> = state
+                .schedules
+                .iter()
+                .filter(|s| s.tenant_id == caller.tenant_id)
+                .collect();
+            let body = json!({"data": tenant_scheds}).to_string();
+            write_tracked_response(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                200,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
             return;
         }
-    }
 
-    // 4. REST API: GET /api/v1/executions
-    if req.method == "GET" && req.path == "/api/v1/executions" {
-        let limit = req
-            .query
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(50);
-        let wf_filter = req.query.get("workflowId").map(String::as_str);
-        let rows_res = match state.storage.lock() {
-            Ok(guard) => guard.list_executions(wf_filter, limit),
-            Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
-        };
-        match rows_res {
-            Ok(rows) => {
-                let body = json!({"data": rows}).to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    200,
-                    "application/json",
-                    &BTreeMap::new(),
-                    &body,
-                );
-            }
-            Err(e) => {
-                let body = json!({"error": e.to_string()}).to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    500,
-                    "application/json",
-                    &BTreeMap::new(),
-                    &body,
-                );
-            }
-        }
-        return;
-    }
-
-    // 5. REST API: GET /api/v1/executions/:id
-    if req.method == "GET" {
-        if let Some(exec_id) = req.path.strip_prefix("/api/v1/executions/") {
-            let row_res = match state.storage.lock() {
-                Ok(guard) => guard.get_execution(exec_id),
-                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
-            };
-            match row_res {
-                Ok(Some(rec)) => {
-                    let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
-                    write_tracked_response(
-                        &mut stream,
-                        state,
-                        &req.method,
-                        &req.path,
-                        200,
-                        "application/json",
-                        &BTreeMap::new(),
-                        &body,
-                    );
+        // 1d. REST API: GET /api/v1/credentials & POST /api/v1/credentials (strictly tenant-scoped)
+        if req.path == "/api/v1/credentials" {
+            if req.method == "GET" {
+                let res = match state.storage.lock() {
+                    Ok(guard) => guard.list_credential_summaries_for_tenant(&caller.tenant_id),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match res {
+                    Ok(list) => {
+                        let body = json!({"data": list}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            200,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Err(e) => {
+                        let body = json!({"error": e.to_string()}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            500,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
                 }
-                Ok(None) => {
+                return;
+            }
+            if req.method == "POST" {
+                if !caller.role.can_write() {
                     let body =
-                        json!({"error": format!("execution '{exec_id}' not found")}).to_string();
+                        json!({"error": "Forbidden: editor or admin role required"}).to_string();
                     write_tracked_response(
                         &mut stream,
                         state,
                         &req.method,
                         &req.path,
-                        404,
+                        403,
                         "application/json",
                         &BTreeMap::new(),
                         &body,
                     );
+                    return;
                 }
-                Err(e) => {
-                    let body = json!({"error": e.to_string()}).to_string();
+                let Some(ref cipher) = state.cipher else {
+                    let body =
+                        json!({"error": "server has no encryption_key configured"}).to_string();
                     write_tracked_response(
                         &mut stream,
                         state,
@@ -1345,108 +1578,98 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         &BTreeMap::new(),
                         &body,
                     );
-                }
-            }
-            return;
-        }
-    }
-
-    // 5a. REST API: Dead-Letter Queue (`GET /api/v1/dlq`, `GET /api/v1/dlq/:id`, `POST /api/v1/dlq/:id/replay`)
-    if req.method == "GET" && req.path == "/api/v1/dlq" {
-        let limit = req
-            .query
-            .get("limit")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(50);
-        let status_filter = req.query.get("status").map(String::as_str);
-        let wf_filter = req.query.get("workflowId").map(String::as_str);
-        let rows_res = match state.storage.lock() {
-            Ok(guard) => guard.list_dead_letters(status_filter, wf_filter, limit),
-            Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
-        };
-        match rows_res {
-            Ok(rows) => {
-                let body = json!({"data": rows}).to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    200,
-                    "application/json",
-                    &BTreeMap::new(),
-                    &body,
-                );
-            }
-            Err(e) => {
-                let body = json!({"error": e.to_string()}).to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    500,
-                    "application/json",
-                    &BTreeMap::new(),
-                    &body,
-                );
-            }
-        }
-        return;
-    }
-
-    if req.method == "POST" {
-        if let Some(rest) = req.path.strip_prefix("/api/v1/dlq/") {
-            if let Some(dlq_id) = rest.strip_suffix("/replay") {
-                let dlq_id = dlq_id.trim_matches('/');
-                let body_text = String::from_utf8_lossy(&req.body_bytes);
-                let parsed_req: Value = if body_text.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+                    return;
                 };
-                let from_failed_node = parsed_req
-                    .get("fromFailedNode")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut vars_override = BTreeMap::new();
-                if let Some(vmap) = parsed_req.get("vars").and_then(Value::as_object) {
-                    for (k, v) in vmap {
-                        vars_override.insert(k.clone(), v.clone());
-                    }
-                }
-
-                match replay_server_dlq(state, dlq_id, from_failed_node, vars_override) {
-                    Ok(outcome) => {
-                        let status = if outcome.status == "replayed" {
-                            200
-                        } else {
-                            500
-                        };
-                        let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
-                        let mut hdrs = BTreeMap::new();
-                        hdrs.insert("X-Execution-Id".to_string(), outcome.execution_id.clone());
+                let body_text = String::from_utf8_lossy(&req.body_bytes);
+                let parsed: Value = match serde_json::from_str(&body_text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let body = json!({"error": format!("invalid JSON: {e}")}).to_string();
                         write_tracked_response(
                             &mut stream,
                             state,
                             &req.method,
                             &req.path,
-                            status,
+                            400,
                             "application/json",
-                            &hdrs,
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    }
+                };
+                let id = parsed
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let name = parsed
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let cred_type = parsed
+                    .get("type")
+                    .or_else(|| parsed.get("cred_type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let data = parsed.get("data").cloned().unwrap_or(Value::Null);
+                if id.is_empty() || name.is_empty() || cred_type.is_empty() || data.is_null() {
+                    let body = json!({"error": "credential requires id, name, type, and data"})
+                        .to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        400,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                    return;
+                }
+                let save_res = match state.storage.lock() {
+                    Ok(guard) => guard.save_credential_for_tenant(
+                        &caller.tenant_id,
+                        cipher,
+                        id,
+                        name,
+                        cred_type,
+                        &data,
+                    ),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match save_res {
+                    Ok(()) => {
+                        let body = json!({
+                            "id": id,
+                            "name": name,
+                            "type": cred_type,
+                            "tenantId": caller.tenant_id,
+                            "stored": true,
+                        })
+                        .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            201,
+                            "application/json",
+                            &BTreeMap::new(),
                             &body,
                         );
                     }
                     Err(e) => {
-                        let msg = e.to_string();
-                        let status = if msg.contains("not found") { 404 } else { 500 };
-                        let body = json!({"error": msg}).to_string();
+                        let body = json!({"error": e.to_string()}).to_string();
                         write_tracked_response(
                             &mut stream,
                             state,
                             &req.method,
                             &req.path,
-                            status,
+                            500,
                             "application/json",
                             &BTreeMap::new(),
                             &body,
@@ -1456,18 +1679,292 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 return;
             }
         }
-    }
 
-    if req.method == "GET" {
-        if let Some(dlq_id) = req.path.strip_prefix("/api/v1/dlq/") {
-            let dlq_id = dlq_id.trim_matches('/');
-            let row_res = match state.storage.lock() {
-                Ok(guard) => guard.get_dead_letter(dlq_id),
-                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
-            };
-            match row_res {
-                Ok(Some(rec)) => {
-                    let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+        // 2. REST API: GET /api/v1/workflows & POST /api/v1/workflows
+        if req.path == "/api/v1/workflows" {
+            if req.method == "GET" {
+                let wfs = state
+                    .workflows
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let whs_all = state.webhooks.lock().map(|g| g.clone()).unwrap_or_default();
+                let list: Vec<Value> = wfs
+                    .iter()
+                    .filter(|((tid, _), _)| tid == &caller.tenant_id)
+                    .map(|((_, id), wf)| {
+                        let whs: Vec<&RegisteredWebhook> = whs_all
+                            .iter()
+                            .filter(|w| w.tenant_id == caller.tenant_id && &w.workflow_id == id)
+                            .collect();
+                        json!({
+                            "id": id,
+                            "name": wf.name,
+                            "active": wf.active,
+                            "nodeCount": wf.nodes.len(),
+                            "webhooks": whs,
+                        })
+                    })
+                    .collect();
+                let body = json!({"data": list}).to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    200,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+                return;
+            }
+            if req.method == "POST" {
+                if !caller.role.can_write() {
+                    let body =
+                        json!({"error": "Forbidden: editor or admin role required"}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        403,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                    return;
+                }
+                let body_text = String::from_utf8_lossy(&req.body_bytes);
+                let parsed_req: Value = match serde_json::from_str(&body_text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let body =
+                            json!({"error": format!("invalid workflow JSON: {e}")}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            400,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    }
+                };
+                let message = parsed_req
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let wf_val = parsed_req.get("workflow").cloned().unwrap_or(parsed_req);
+                let wf: Workflow = match serde_json::from_value(wf_val) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let body =
+                            json!({"error": format!("invalid workflow schema: {e}")}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            400,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    }
+                };
+                let report = validate_workflow(&wf);
+                if !report.valid {
+                    let body = json!({"error": report.errors.join("; ")}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        422,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                    return;
+                }
+                let rev_res = match state.storage.lock() {
+                    Ok(guard) => guard.save_workflow_revision_for_tenant(
+                        &caller.tenant_id,
+                        &wf,
+                        &caller.subject,
+                        &message,
+                    ),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match rev_res {
+                    Ok(rev) => {
+                        sync_workflow_into_memory(state, &caller.tenant_id, &rev.workflow_id, &wf);
+                        let body = serde_json::to_string(&rev).unwrap_or_else(|_| "{}".into());
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            201,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Err(e) => {
+                        let body = json!({"error": e.to_string()}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            500,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
+        // 3. REST API: /api/v1/workflows/:id[/history|/diff|/rollback]
+        if let Some(rest) = req.path.strip_prefix("/api/v1/workflows/") {
+            if req.method == "GET" {
+                if let Some(wf_id) = rest.strip_suffix("/history") {
+                    let wf_id = wf_id.trim_matches('/');
+                    let limit = req
+                        .query
+                        .get("limit")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(50);
+                    let res = match state.storage.lock() {
+                        Ok(guard) => guard.list_workflow_revisions_for_tenant(
+                            &caller.tenant_id,
+                            wf_id,
+                            limit,
+                        ),
+                        Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                    };
+                    match res {
+                        Ok(revs) if !revs.is_empty() => {
+                            let body = json!({"data": revs}).to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                200,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                        Ok(_) => {
+                            let body = json!({"error": format!("workflow '{wf_id}' not found")})
+                                .to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                404,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                        Err(e) => {
+                            let body = json!({"error": e.to_string()}).to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                500,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                    }
+                    return;
+                }
+                if let Some(wf_id) = rest.strip_suffix("/diff") {
+                    let wf_id = wf_id.trim_matches('/');
+                    let from_v = req.query.get("from").and_then(|s| s.parse::<u64>().ok());
+                    let to_v = req.query.get("to").and_then(|s| s.parse::<u64>().ok());
+                    let (Some(fv), Some(tv)) = (from_v, to_v) else {
+                        let body =
+                            json!({"error": "query parameters 'from' and 'to' are required"})
+                                .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            400,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    };
+                    let res = match state.storage.lock() {
+                        Ok(guard) => guard.diff_workflow_revisions_for_tenant(
+                            &caller.tenant_id,
+                            wf_id,
+                            fv,
+                            tv,
+                        ),
+                        Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                    };
+                    match res {
+                        Ok(diff) => {
+                            let body = serde_json::to_string(&diff).unwrap_or_else(|_| "{}".into());
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                200,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let status = if msg.contains("not found") { 404 } else { 500 };
+                            let body = json!({"error": msg}).to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                status,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                    }
+                    return;
+                }
+                let wf_id = rest.trim_matches('/');
+                let wf_opt = state.workflows.lock().ok().and_then(|g| {
+                    g.get(&(caller.tenant_id.clone(), wf_id.to_string()))
+                        .cloned()
+                });
+                if let Some(wf) = wf_opt {
+                    let body = serde_json::to_string(&wf).unwrap_or_else(|_| "{}".into());
                     write_tracked_response(
                         &mut stream,
                         state,
@@ -1478,16 +1975,147 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         &BTreeMap::new(),
                         &body,
                     );
-                }
-                Ok(None) => {
-                    let body = json!({"error": format!("dead-letter entry '{dlq_id}' not found")})
-                        .to_string();
+                } else {
+                    let body =
+                        json!({"error": format!("workflow '{wf_id}' not found")}).to_string();
                     write_tracked_response(
                         &mut stream,
                         state,
                         &req.method,
                         &req.path,
                         404,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+                return;
+            }
+            if req.method == "POST" {
+                if let Some(wf_id) = rest.strip_suffix("/rollback") {
+                    if !caller.role.can_write() {
+                        let body = json!({"error": "Forbidden: editor or admin role required"})
+                            .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            403,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let body_text = String::from_utf8_lossy(&req.body_bytes);
+                    let parsed_req: Value =
+                        serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}));
+                    let Some(target_v) = parsed_req
+                        .get("version")
+                        .or_else(|| parsed_req.get("to"))
+                        .and_then(Value::as_u64)
+                    else {
+                        let body = json!({"error": "rollback requires numeric 'version' field"})
+                            .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            400,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    };
+                    let reason = parsed_req
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let rb_res = match state.storage.lock() {
+                        Ok(guard) => (|| {
+                            let outcome = guard.rollback_workflow_for_tenant(
+                                &caller.tenant_id,
+                                wf_id,
+                                target_v,
+                                &caller.subject,
+                                reason,
+                            )?;
+                            let restored = guard
+                                .get_workflow_for_tenant(&caller.tenant_id, wf_id)?
+                                .and_then(|rec| parse_workflow(&rec.json).ok());
+                            Ok((outcome, restored))
+                        })(),
+                        Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                    };
+                    match rb_res {
+                        Ok((outcome, restored_wf)) => {
+                            if let Some(wf) = restored_wf {
+                                sync_workflow_into_memory(state, &caller.tenant_id, wf_id, &wf);
+                            }
+                            let body =
+                                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                200,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let status = if msg.contains("not found") || msg.contains("no revision")
+                            {
+                                404
+                            } else {
+                                500
+                            };
+                            let body = json!({"error": msg}).to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                status,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 4. REST API: GET /api/v1/executions
+        if req.method == "GET" && req.path == "/api/v1/executions" {
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            let wf_filter = req.query.get("workflowId").map(String::as_str);
+            let rows_res = match state.storage.lock() {
+                Ok(guard) => guard.list_executions_for_tenant(&caller.tenant_id, wf_filter, limit),
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match rows_res {
+                Ok(rows) => {
+                    let body = json!({"data": rows}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        200,
                         "application/json",
                         &BTreeMap::new(),
                         &body,
@@ -1509,6 +2137,260 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             }
             return;
         }
+
+        // 5. REST API: GET /api/v1/executions/:id
+        if req.method == "GET" {
+            if let Some(exec_id) = req.path.strip_prefix("/api/v1/executions/") {
+                let row_res = match state.storage.lock() {
+                    Ok(guard) => guard.get_execution_for_tenant(&caller.tenant_id, exec_id),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match row_res {
+                    Ok(Some(rec)) => {
+                        let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            200,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Ok(None) => {
+                        let body = json!({"error": format!("execution '{exec_id}' not found")})
+                            .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            404,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Err(e) => {
+                        let body = json!({"error": e.to_string()}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            500,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
+        // 5a. REST API: Dead-Letter Queue (`GET /api/v1/dlq`, `GET /api/v1/dlq/:id`, `POST /api/v1/dlq/:id/replay`)
+        if req.method == "GET" && req.path == "/api/v1/dlq" {
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            let status_filter = req.query.get("status").map(String::as_str);
+            let wf_filter = req.query.get("workflowId").map(String::as_str);
+            let rows_res = match state.storage.lock() {
+                Ok(guard) => guard.list_dead_letters_for_tenant(
+                    &caller.tenant_id,
+                    status_filter,
+                    wf_filter,
+                    limit,
+                ),
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match rows_res {
+                Ok(rows) => {
+                    let body = json!({"data": rows}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        200,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({"error": e.to_string()}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        500,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+            }
+            return;
+        }
+
+        if req.method == "POST" {
+            if let Some(rest) = req.path.strip_prefix("/api/v1/dlq/") {
+                if let Some(dlq_id) = rest.strip_suffix("/replay") {
+                    if !caller.role.can_write() {
+                        let body = json!({"error": "Forbidden: editor or admin role required"})
+                            .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            403,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                        return;
+                    }
+                    let dlq_id = dlq_id.trim_matches('/');
+                    let body_text = String::from_utf8_lossy(&req.body_bytes);
+                    let parsed_req: Value = if body_text.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+                    };
+                    let from_failed_node = parsed_req
+                        .get("fromFailedNode")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut vars_override = BTreeMap::new();
+                    if let Some(vmap) = parsed_req.get("vars").and_then(Value::as_object) {
+                        for (k, v) in vmap {
+                            vars_override.insert(k.clone(), v.clone());
+                        }
+                    }
+
+                    match replay_server_dlq(
+                        state,
+                        &caller.tenant_id,
+                        dlq_id,
+                        from_failed_node,
+                        vars_override,
+                    ) {
+                        Ok(outcome) => {
+                            let status = if outcome.status == "replayed" {
+                                200
+                            } else {
+                                500
+                            };
+                            let body =
+                                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
+                            let mut hdrs = BTreeMap::new();
+                            hdrs.insert("X-Execution-Id".to_string(), outcome.execution_id.clone());
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                status,
+                                "application/json",
+                                &hdrs,
+                                &body,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let status = if msg.contains("not found") { 404 } else { 500 };
+                            let body = json!({"error": msg}).to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                status,
+                                "application/json",
+                                &BTreeMap::new(),
+                                &body,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        if req.method == "GET" {
+            if let Some(dlq_id) = req.path.strip_prefix("/api/v1/dlq/") {
+                let dlq_id = dlq_id.trim_matches('/');
+                let row_res = match state.storage.lock() {
+                    Ok(guard) => guard.get_dead_letter_for_tenant(&caller.tenant_id, dlq_id),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match row_res {
+                    Ok(Some(rec)) => {
+                        let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            200,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Ok(None) => {
+                        let body =
+                            json!({"error": format!("dead-letter entry '{dlq_id}' not found")})
+                                .to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            404,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                    Err(e) => {
+                        let body = json!({"error": e.to_string()}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            500,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
+        let body = json!({"error": "API route not found", "path": req.path}).to_string();
+        write_tracked_response(
+            &mut stream,
+            state,
+            &req.method,
+            &req.path,
+            404,
+            "application/json",
+            &BTreeMap::new(),
+            &body,
+        );
+        return;
     }
 
     // 5b. Wait Resume-Webhook endpoint: `/webhook-waiting/:token` (or `/webhook-waiting/:token/...`)
@@ -1537,7 +2419,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             );
             return;
         };
-        let Some(wf) = state.workflows.get(&pending.workflow_id) else {
+        let wf_opt = state.workflows.lock().ok().and_then(|g| {
+            g.get(&(pending.tenant_id.clone(), pending.workflow_id.clone()))
+                .cloned()
+        });
+        let Some(wf) = wf_opt else {
             let body = json!({"error": "registered workflow missing"}).to_string();
             write_tracked_response(
                 &mut stream,
@@ -1558,10 +2444,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             serde_json::from_str::<Value>(&body_text)
                 .unwrap_or_else(|_| Value::String(body_text.clone()))
         };
-        let credentials = load_server_credentials(state);
+        let tenant_subs = state
+            .sub_workflows
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&pending.tenant_id).cloned())
+            .unwrap_or_default();
+        let credentials = load_server_credentials_for_tenant(state, &pending.tenant_id);
         let opts = ExecutionOptions {
-            sub_workflows: state.sub_workflows.clone(),
-            error_workflows: state.sub_workflows.clone(),
+            sub_workflows: tenant_subs.clone(),
+            error_workflows: tenant_subs,
             credentials: credentials.clone(),
             execution_id: Some(pending.execution_id.clone()),
             execution_mode: "webhook-resume".to_string(),
@@ -1574,7 +2466,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         let t0 = Instant::now();
         state.metrics.inc_active_queue();
         let exec_res = execute_workflow_from_node_capturing_failure(
-            wf,
+            &wf,
             &pending.node_name,
             pending.prior_outputs,
             pending.paused_items,
@@ -1590,7 +2482,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     .record_workflow_execution("success", &res.trace);
                 let exec_id = match state.storage.lock() {
                     Ok(guard) => guard
-                        .record_execution(
+                        .record_execution_for_tenant(
+                            &pending.tenant_id,
                             &pending.workflow_id,
                             &pending.workflow_name,
                             "webhook-resume",
@@ -1664,7 +2557,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let safe_err = redact_credential_secrets(&snap.error.to_string(), &credentials);
                 let exec_id = match state.storage.lock() {
                     Ok(guard) => guard
-                        .record_execution(
+                        .record_execution_for_tenant(
+                            &pending.tenant_id,
                             &pending.workflow_id,
                             &pending.workflow_name,
                             "webhook-resume",
@@ -1694,17 +2588,88 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     }
 
-    // 6. Live webhook matching (`/webhook/<path>`, `/webhook-test/<path>`, or `/<path>`)
-    let norm_req_path = req
-        .path
-        .strip_prefix("/webhook/")
-        .or_else(|| req.path.strip_prefix("/webhook-test/"))
-        .unwrap_or(&req.path)
-        .trim_matches('/');
+    // 6. Live webhook matching (`/webhook/t/<tenant>/<path>`, `/webhook/<path>`, `/webhook-test/<path>`, or `/<path>`)
+    let (explicit_tenant_opt, norm_req_path) =
+        if let Some(rest) = req.path.strip_prefix("/webhook/t/") {
+            match rest.split_once('/') {
+                Some((t, p)) if !t.is_empty() => (Some(t.to_string()), p.trim_matches('/')),
+                _ => (None, rest.trim_matches('/')),
+            }
+        } else {
+            let p = req
+                .path
+                .strip_prefix("/webhook/")
+                .or_else(|| req.path.strip_prefix("/webhook-test/"))
+                .unwrap_or(&req.path)
+                .trim_matches('/');
+            (None, p)
+        };
 
-    let matched = state.webhooks.iter().find(|wh| {
-        wh.path == norm_req_path
-            && (wh.method == "*" || wh.method == "ANY" || wh.method == req.method)
+    let target_tenant = if !state.tenant_tokens.is_empty() {
+        let caller = match authenticate_request(state, &req) {
+            Ok(id) => id,
+            Err((status, msg)) => {
+                let body = json!({"error": msg}).to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    status,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+                return;
+            }
+        };
+        if !caller.role.can_execute() {
+            let body =
+                json!({"error": "Forbidden: executor, editor, or admin role required"}).to_string();
+            write_tracked_response(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                403,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
+            return;
+        }
+        if let Some(ref url_tid) = explicit_tenant_opt {
+            if url_tid != &caller.tenant_id {
+                let body = json!({
+                    "error": "Forbidden: cross-tenant webhook trigger denied",
+                })
+                .to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    403,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+                return;
+            }
+        }
+        caller.tenant_id
+    } else {
+        explicit_tenant_opt.unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+    };
+
+    let matched = state.webhooks.lock().ok().and_then(|whs| {
+        whs.iter()
+            .find(|wh| {
+                wh.tenant_id == target_tenant
+                    && wh.path == norm_req_path
+                    && (wh.method == "*" || wh.method == "ANY" || wh.method == req.method)
+            })
+            .cloned()
     });
 
     let Some(wh) = matched else {
@@ -1722,7 +2687,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     };
 
-    let Some(wf) = state.workflows.get(&wh.workflow_id) else {
+    let wf_opt = state.workflows.lock().ok().and_then(|g| {
+        g.get(&(wh.tenant_id.clone(), wh.workflow_id.clone()))
+            .cloned()
+    });
+    let Some(wf) = wf_opt else {
         let body = json!({"error": "registered workflow missing"}).to_string();
         write_tracked_response(
             &mut stream,
@@ -1740,7 +2709,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     // Enforce per-webhook token-bucket rate limit (`429 Too Many Requests` + `Retry-After`)
     let mut rate_limit_headers: BTreeMap<String, String> = BTreeMap::new();
     if wh.rate_limit.is_some() {
-        let rl_key = webhook_rate_limit_key(&wh.method, &wh.path);
+        let rl_key = webhook_rate_limit_key(&wh.tenant_id, &wh.method, &wh.path);
         let rl_outcome = if let Ok(mut buckets) = state.rate_limiters.lock() {
             buckets.get_mut(&rl_key).map(TokenBucket::try_consume)
         } else {
@@ -1780,11 +2749,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     }
 
-    // Load decrypted credentials from SQLite if cipher is configured
-    let credentials = load_server_credentials(state);
+    // Load decrypted credentials strictly scoped to this webhook's tenant
+    let credentials = load_server_credentials_for_tenant(state, &wh.tenant_id);
 
     // Enforce webhook authentication (none | basicAuth | headerAuth | hmacAuth / Stripe-style HMAC-SHA256)
-    if let Some(wh_node) = wf.nodes.iter().find(|n| n.name == wh.node_name) {
+    let wh_node_opt = wf.nodes.iter().find(|n| n.name == wh.node_name);
+    if let Some(wh_node) = wh_node_opt {
         if let Err((reason, www_auth)) = verify_webhook_auth(wh_node, &req, &credentials) {
             let mut hdrs = BTreeMap::new();
             if let Some(challenge) = www_auth {
@@ -1807,6 +2777,106 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             );
             return;
         }
+    }
+
+    // Enforce TTL-bounded SQLite `Idempotency-Key` deduplication before executing workflow side effects
+    let idempotency_key_opt = req
+        .headers
+        .get("idempotency-key")
+        .or_else(|| req.headers.get("x-idempotency-key"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut idempotency_ctx: Option<(String, String, String, i64, u64)> = None;
+    if let Some(ref idem_key) = idempotency_key_opt {
+        if idem_key.len() > 256 {
+            let body =
+                json!({"error": "Idempotency-Key exceeds maximum length (256 bytes)"}).to_string();
+            write_tracked_response(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                400,
+                "application/json",
+                &BTreeMap::new(),
+                &body,
+            );
+            return;
+        }
+        let route_key = webhook_rate_limit_key(&wh.tenant_id, &wh.method, &wh.path);
+        let mut hasher = Sha256::new();
+        hasher.update(&req.body_bytes);
+        let request_hash = hex::encode(hasher.finalize());
+        let now_unix = state
+            .now_override_unix
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or_else(|| {
+                wh_node_opt
+                    .and_then(|n| n.parameters.get("nowOverrideUnix").and_then(Value::as_i64))
+            })
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let ttl_secs = wh
+            .idempotency_ttl_secs
+            .unwrap_or(state.webhook_idempotency_ttl_secs)
+            .max(1);
+
+        let cached_opt = match state.storage.lock() {
+            Ok(guard) => guard
+                .get_webhook_idempotency(&wh.tenant_id, &route_key, idem_key, now_unix)
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        if let Some(cached) = cached_opt {
+            if cached.request_hash != request_hash {
+                let mut hdrs = rate_limit_headers.clone();
+                hdrs.insert("Idempotency-Key".to_string(), idem_key.clone());
+                let body = json!({
+                    "error": "Idempotency-Key reused with different request payload",
+                    "idempotencyKey": idem_key,
+                })
+                .to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    409,
+                    "application/json",
+                    &hdrs,
+                    &body,
+                );
+                return;
+            }
+            let mut hdrs = cached.headers;
+            for (k, v) in &rate_limit_headers {
+                hdrs.insert(k.clone(), v.clone());
+            }
+            hdrs.insert("Idempotency-Key".to_string(), idem_key.clone());
+            hdrs.insert("X-Idempotent-Replayed".to_string(), "true".to_string());
+            hdrs.insert("X-Execution-Id".to_string(), cached.execution_id);
+            write_tracked_response_bytes(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                cached.status_code,
+                &cached.content_type,
+                &hdrs,
+                &cached.body_bytes,
+            );
+            return;
+        }
+        idempotency_ctx = Some((
+            route_key,
+            idem_key.clone(),
+            request_hash,
+            now_unix,
+            ttl_secs,
+        ));
     }
 
     // Build n8n webhook payload item (supporting JSON, plain text, and `multipart/form-data` binary uploads)
@@ -1903,19 +2973,26 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     }
     let webhook_item = Value::Object(wh_map);
 
+    let tenant_subs = state
+        .sub_workflows
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&wh.tenant_id).cloned())
+        .unwrap_or_default();
     let opts = ExecutionOptions {
-        sub_workflows: state.sub_workflows.clone(),
-        error_workflows: state.sub_workflows.clone(),
+        sub_workflows: tenant_subs.clone(),
+        error_workflows: tenant_subs,
         credentials: credentials.clone(),
         execution_mode: "webhook".to_string(),
         http_security_policy: state.http_security_policy.clone(),
+        live_postgres: state.live_postgres,
         ..ExecutionOptions::default()
     };
 
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let t0 = Instant::now();
     state.metrics.inc_active_queue();
-    let exec_res = execute_workflow_capturing_failure(wf, vec![webhook_item.clone()], &opts);
+    let exec_res = execute_workflow_capturing_failure(&wf, vec![webhook_item.clone()], &opts);
     state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
     let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1932,7 +3009,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .record_workflow_execution(status_label, &res.trace);
             let exec_id = match state.storage.lock() {
                 Ok(guard) => guard
-                    .record_execution(
+                    .record_execution_for_tenant(
+                        &wh.tenant_id,
                         &wh.workflow_id,
                         &wh.workflow_name,
                         "webhook",
@@ -1945,100 +3023,117 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 Err(_) => "unpersisted".to_string(),
             };
 
-            if let Some(wait_tok) = res.pending_resume {
-                let waiting_len = if let Ok(mut map) = state.waiting_executions.lock() {
-                    map.insert(
-                        wait_tok.token.clone(),
-                        PendingWaitRecord {
-                            workflow_id: wh.workflow_id.clone(),
-                            workflow_name: wh.workflow_name.clone(),
-                            node_name: wait_tok.node_name.clone(),
-                            execution_id: wait_tok.execution_id.clone(),
-                            prior_outputs: res.node_outputs.clone(),
-                            paused_items: wait_tok.paused_items.clone(),
-                        },
-                    );
-                    map.len()
-                } else {
-                    0
-                };
-                state.metrics.set_waiting_executions(waiting_len);
-                let mut hdrs = rate_limit_headers.clone();
-                hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
-                let body = json!({
-                    "status": "waiting",
-                    "executionId": exec_id,
-                    "resumeToken": wait_tok.token,
-                    "resumeUrl": wait_tok.resume_url,
-                })
-                .to_string();
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    202,
-                    "application/json",
-                    &hdrs,
-                    &body,
-                );
-            } else if let Some(resp_spec) = res.webhook_response {
-                let mut hdrs = rate_limit_headers.clone();
-                for (k, v) in resp_spec.headers {
-                    hdrs.insert(k, v);
-                }
-                hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                if let Some(ref raw_bytes) = resp_spec.body_bytes {
-                    write_tracked_response_bytes(
-                        &mut stream,
-                        state,
-                        &req.method,
-                        &req.path,
-                        resp_spec.status_code,
-                        &resp_spec.content_type,
-                        &hdrs,
-                        raw_bytes,
-                    );
-                } else {
-                    write_tracked_response(
-                        &mut stream,
-                        state,
-                        &req.method,
-                        &req.path,
-                        resp_spec.status_code,
-                        &resp_spec.content_type,
-                        &hdrs,
-                        &resp_spec.body,
-                    );
-                }
-            } else {
-                let last_val = res
-                    .trace
-                    .last()
-                    .and_then(|t| res.node_outputs.get(&t.node_name))
-                    .and_then(|b| b.first())
-                    .and_then(|items| {
-                        if items.len() == 1 {
-                            items.first().cloned()
-                        } else {
-                            Some(Value::Array(items.clone()))
-                        }
+            let (resp_status, resp_ct, mut resp_hdrs, resp_bytes) =
+                if let Some(wait_tok) = res.pending_resume {
+                    let waiting_len = if let Ok(mut map) = state.waiting_executions.lock() {
+                        map.insert(
+                            wait_tok.token.clone(),
+                            PendingWaitRecord {
+                                tenant_id: wh.tenant_id.clone(),
+                                workflow_id: wh.workflow_id.clone(),
+                                workflow_name: wh.workflow_name.clone(),
+                                node_name: wait_tok.node_name.clone(),
+                                execution_id: wait_tok.execution_id.clone(),
+                                prior_outputs: res.node_outputs.clone(),
+                                paused_items: wait_tok.paused_items.clone(),
+                            },
+                        );
+                        map.len()
+                    } else {
+                        0
+                    };
+                    state.metrics.set_waiting_executions(waiting_len);
+                    let mut hdrs = rate_limit_headers.clone();
+                    hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+                    let body = json!({
+                        "status": "waiting",
+                        "executionId": exec_id,
+                        "resumeToken": wait_tok.token,
+                        "resumeUrl": wait_tok.resume_url,
                     })
-                    .unwrap_or_else(|| json!({"status": "ok", "executionId": exec_id}));
-                let mut hdrs = rate_limit_headers.clone();
-                hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    200,
-                    "application/json",
-                    &hdrs,
-                    &body,
-                );
+                    .to_string();
+                    (
+                        202u16,
+                        "application/json".to_string(),
+                        hdrs,
+                        body.into_bytes(),
+                    )
+                } else if let Some(resp_spec) = res.webhook_response {
+                    let mut hdrs = rate_limit_headers.clone();
+                    for (k, v) in resp_spec.headers {
+                        hdrs.insert(k, v);
+                    }
+                    hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+                    let bytes = resp_spec
+                        .body_bytes
+                        .unwrap_or_else(|| resp_spec.body.into_bytes());
+                    (resp_spec.status_code, resp_spec.content_type, hdrs, bytes)
+                } else {
+                    let last_val = res
+                        .trace
+                        .last()
+                        .and_then(|t| res.node_outputs.get(&t.node_name))
+                        .and_then(|b| b.first())
+                        .and_then(|items| {
+                            if items.len() == 1 {
+                                items.first().cloned()
+                            } else {
+                                Some(Value::Array(items.clone()))
+                            }
+                        })
+                        .unwrap_or_else(|| json!({"status": "ok", "executionId": exec_id}));
+                    let mut hdrs = rate_limit_headers.clone();
+                    hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+                    let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
+                    (
+                        200u16,
+                        "application/json".to_string(),
+                        hdrs,
+                        body.into_bytes(),
+                    )
+                };
+
+            if let Some((route_key, idem_key, request_hash, now_unix, ttl_secs)) = idempotency_ctx {
+                if resp_status < 500 {
+                    let mut cached_hdrs = BTreeMap::new();
+                    for (k, v) in &resp_hdrs {
+                        if !k.eq_ignore_ascii_case("x-ratelimit-limit")
+                            && !k.eq_ignore_ascii_case("x-ratelimit-remaining")
+                        {
+                            cached_hdrs.insert(k.clone(), v.clone());
+                        }
+                    }
+                    let rec = WebhookIdempotencyRecord {
+                        tenant_id: wh.tenant_id.clone(),
+                        route_key,
+                        idempotency_key: idem_key.clone(),
+                        request_hash,
+                        status_code: resp_status,
+                        content_type: resp_ct.clone(),
+                        headers: cached_hdrs,
+                        body_bytes: resp_bytes.clone(),
+                        execution_id: exec_id.clone(),
+                        created_at_unix: now_unix,
+                        expires_at_unix: now_unix.saturating_add(ttl_secs as i64),
+                    };
+                    if let Ok(guard) = state.storage.lock() {
+                        let _ = guard.save_webhook_idempotency(&rec);
+                    }
+                }
+                resp_hdrs.insert("Idempotency-Key".to_string(), idem_key);
+                resp_hdrs.insert("X-Idempotent-Replayed".to_string(), "false".to_string());
             }
+
+            write_tracked_response_bytes(
+                &mut stream,
+                state,
+                &req.method,
+                &req.path,
+                resp_status,
+                &resp_ct,
+                &resp_hdrs,
+                &resp_bytes,
+            );
         }
         Err(snap) => {
             state
@@ -2048,7 +3143,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             let (exec_id, dlq_id) = match state.storage.lock() {
                 Ok(guard) => {
                     let eid = guard
-                        .record_execution(
+                        .record_execution_for_tenant(
+                            &wh.tenant_id,
                             &wh.workflow_id,
                             &wh.workflow_name,
                             "webhook",
@@ -2059,7 +3155,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         )
                         .unwrap_or_else(|_| "unpersisted".to_string());
                     let did = guard
-                        .record_dead_letter(
+                        .record_dead_letter_for_tenant(
+                            &wh.tenant_id,
                             &eid,
                             &wh.workflow_id,
                             &wh.workflow_name,
@@ -2108,8 +3205,26 @@ pub fn compute_hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> Result<String, 
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
-fn webhook_rate_limit_key(method: &str, path: &str) -> String {
-    format!("{}:{}", method.to_ascii_uppercase(), path.trim_matches('/'))
+fn webhook_rate_limit_key(tenant_id: &str, method: &str, path: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        tenant_id.trim(),
+        method.to_ascii_uppercase(),
+        path.trim_matches('/')
+    )
+}
+
+fn extract_webhook_idempotency_ttl(params: &Value) -> Option<u64> {
+    params
+        .get("idempotencyTtlSeconds")
+        .or_else(|| {
+            params
+                .get("options")
+                .and_then(|o| o.get("idempotencyTtlSeconds"))
+        })
+        .or_else(|| params.get("idempotency").and_then(|i| i.get("ttlSeconds")))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
 }
 
 fn extract_webhook_rate_limit(params: &Value) -> Option<WebhookRateLimitConfig> {
@@ -2148,14 +3263,21 @@ fn extract_webhook_rate_limit(params: &Value) -> Option<WebhookRateLimitConfig> 
 
 fn replay_server_dlq(
     state: &ServerState,
+    tenant_id: &str,
     dlq_id: &str,
     from_failed_node: bool,
     vars_override: BTreeMap<String, Value>,
 ) -> Result<DlqReplayOutcome, EngineError> {
-    let credentials = load_server_credentials(state);
+    let tenant_subs = state
+        .sub_workflows
+        .lock()
+        .ok()
+        .and_then(|g| g.get(tenant_id).cloned())
+        .unwrap_or_default();
+    let credentials = load_server_credentials_for_tenant(state, tenant_id);
     let opts = ExecutionOptions {
-        sub_workflows: state.sub_workflows.clone(),
-        error_workflows: state.sub_workflows.clone(),
+        sub_workflows: tenant_subs.clone(),
+        error_workflows: tenant_subs,
         credentials,
         vars: vars_override,
         execution_mode: "dlq-replay".to_string(),
@@ -2167,10 +3289,22 @@ fn replay_server_dlq(
         .lock()
         .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
     let wf_override = guard
-        .get_dead_letter(dlq_id)?
-        .and_then(|rec| state.workflows.get(&rec.workflow_id));
+        .get_dead_letter_for_tenant(tenant_id, dlq_id)?
+        .and_then(|rec| {
+            state
+                .workflows
+                .lock()
+                .ok()
+                .and_then(|wfs| wfs.get(&(tenant_id.to_string(), rec.workflow_id)).cloned())
+        });
     state.metrics.inc_active_queue();
-    let res = guard.replay_dead_letter(dlq_id, wf_override, &opts, from_failed_node);
+    let res = guard.replay_dead_letter_for_tenant(
+        tenant_id,
+        dlq_id,
+        wf_override.as_ref(),
+        &opts,
+        from_failed_node,
+    );
     state.metrics.dec_active_queue();
     if let Ok(ref outcome) = res {
         if let Some(ref exec_res) = outcome.result {
