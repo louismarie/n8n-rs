@@ -1,14 +1,16 @@
 use crate::error::EngineError;
 use crate::nodes_ext::{format_utc_datetime_with_spec, parse_datetime_utc, shift_datetime};
+use crate::secrets::SecretsManager;
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const MAX_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 4096;
 
 /// Runtime workflow & execution metadata exposed to n8n expressions
-/// (`$env`, `$vars`, `$execution`, `$workflow`, `$runIndex`, `$now`, `$today`).
+/// (`$env`, `$vars`, `$secrets`, `$execution`, `$workflow`, `$runIndex`, `$now`, `$today`).
 #[derive(Debug, Clone, Default)]
 pub struct ExprRuntimeMeta {
     pub execution_id: String,
@@ -20,6 +22,7 @@ pub struct ExprRuntimeMeta {
     pub env: BTreeMap<String, String>,
     pub vars: BTreeMap<String, Value>,
     pub now_override: Option<DateTime<Utc>>,
+    pub secrets: Option<Arc<SecretsManager>>,
 }
 
 /// Evaluation context for n8n expressions (`={{ ... }}`).
@@ -80,13 +83,20 @@ impl<'a> ExprContext<'a> {
 /// - Strings starting with `=` containing text around one or more `{{ expr }}` blocks interpolate
 ///   each block into a `Value::String`.
 pub fn evaluate_string(input: &str, ctx: &ExprContext<'_>) -> Result<Value, EngineError> {
-    let Some(rest) = input.strip_prefix('=') else {
+    let rest = if let Some(stripped) = input.strip_prefix('=') {
+        if !stripped.contains("{{") {
+            return Ok(Value::String(stripped.to_string()));
+        }
+        stripped
+    } else if input.contains("{{$secrets.")
+        || input.contains("{{ $secrets.")
+        || input.contains("{{$secrets[")
+        || input.contains("{{ $secrets[")
+    {
+        input
+    } else {
         return Ok(Value::String(input.to_string()));
     };
-
-    if !rest.contains("{{") {
-        return Ok(Value::String(rest.to_string()));
-    }
 
     let segments = split_template_segments(rest)?;
 
@@ -1135,6 +1145,9 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
                     return Ok(lookup_env_var(property, ctx));
                 }
             }
+            if let Some(provider) = extract_secrets_provider_expr(object, ctx, depth + 1)? {
+                return lookup_external_secret(&provider, property, ctx);
+            }
             let obj = eval_ast(object, ctx, depth + 1)?;
             if *optional && obj.is_null() {
                 return Ok(Value::Null);
@@ -1142,7 +1155,7 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
             Ok(access_property(&obj, property))
         }
         Expr::Index { object, index } => {
-            // Special cases: $node["NodeName"] and $env["VAR"]
+            // Special cases: $node["NodeName"], $env["VAR"], and $secrets.<provider>["key"]
             if let Expr::Ident(ref name) = **object {
                 if name == "$node" {
                     let key_val = eval_ast(index, ctx, depth + 1)?;
@@ -1155,12 +1168,73 @@ fn eval_ast(expr: &Expr, ctx: &ExprContext<'_>, depth: usize) -> Result<Value, E
                     return Ok(lookup_env_var(&env_key, ctx));
                 }
             }
+            if let Some(provider) = extract_secrets_provider_expr(object, ctx, depth + 1)? {
+                let key_val = eval_ast(index, ctx, depth + 1)?;
+                let key = value_to_string(&key_val);
+                return lookup_external_secret(&provider, &key, ctx);
+            }
             let obj = eval_ast(object, ctx, depth + 1)?;
             let idx = eval_ast(index, ctx, depth + 1)?;
             Ok(access_index(&obj, &idx))
         }
         Expr::Call { callee, args } => eval_call(callee, args, ctx, depth + 1),
     }
+}
+
+fn extract_secrets_provider_expr(
+    object: &Expr,
+    ctx: &ExprContext<'_>,
+    depth: usize,
+) -> Result<Option<String>, EngineError> {
+    match object {
+        Expr::Member {
+            object: inner,
+            property,
+            ..
+        } => {
+            if let Expr::Ident(ref name) = **inner {
+                if name == "$secrets" {
+                    return Ok(Some(property.clone()));
+                }
+            }
+            Ok(None)
+        }
+        Expr::Index {
+            object: inner,
+            index,
+        } => {
+            if let Expr::Ident(ref name) = **inner {
+                if name == "$secrets" {
+                    let prov_val = eval_ast(index, ctx, depth + 1)?;
+                    return Ok(Some(value_to_string(&prov_val)));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn lookup_external_secret(
+    provider: &str,
+    key: &str,
+    ctx: &ExprContext<'_>,
+) -> Result<Value, EngineError> {
+    if let Some(secrets) = ctx.meta.and_then(|m| m.secrets.as_ref()) {
+        return secrets.resolve(provider, key);
+    }
+    if provider.eq_ignore_ascii_case("env") {
+        let val = lookup_env_var(key, ctx);
+        if !val.is_null() {
+            return Ok(val);
+        }
+        return Err(EngineError::Expression(format!(
+            "external secret 'env.{key}' not found"
+        )));
+    }
+    Err(EngineError::Expression(format!(
+        "external secrets provider '{provider}' is not configured for '$secrets.{provider}.{key}'"
+    )))
 }
 
 fn lookup_env_var(key: &str, ctx: &ExprContext<'_>) -> Value {

@@ -1,0 +1,69 @@
+{
+  "schedule_engine_scenario": {
+    "cases": [
+      {
+        "cron": "*/20 30 9 * JAN-DEC MON-FRI",
+        "timezone": "UTC",
+        "from": "2026-03-06T09:29:50Z",
+        "count": 4,
+        "expected_utc": [
+          "2026-03-06T09:30:00Z",
+          "2026-03-06T09:30:20Z",
+          "2026-03-06T09:30:40Z",
+          "2026-03-09T09:30:00Z"
+        ]
+      },
+      {
+        "cron": "0 8 * * FRI-SUN",
+        "timezone": "UTC",
+        "from": "2026-03-05T12:00:00Z",
+        "count": 3,
+        "expected_utc": [
+          "2026-03-06T08:00:00Z",
+          "2026-03-07T08:00:00Z",
+          "2026-03-08T08:00:00Z"
+        ]
+      },
+      {
+        "cron": "@hourly",
+        "timezone": "UTC",
+        "from": "2026-05-01T10:15:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-05-01T11:00:00Z",
+          "2026-05-01T12:00:00Z"
+        ]
+      },
+      {
+        "cron": "@daily",
+        "timezone": "UTC",
+        "from": "2026-05-01T10:15:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-05-02T00:00:00Z",
+          "2026-05-03T00:00:00Z"
+        ]
+      },
+      {
+        "cron": "@weekly",
+        "timezone": "UTC",
+        "from": "2026-05-01T10:15:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-05-03T00:00:00Z",
+          "2026-05-10T00:00:00Z"
+        ]
+      },
+      {
+        "cron": "@monthly",
+        "timezone": "UTC",
+        "from": "2026-05-01T10:15:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-06-01T00:00:00Z",
+          "2026-07-01T00:00:00Z"
+        ]
+      }
+    ]
+  }
+}

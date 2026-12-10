@@ -1,0 +1,54 @@
+{
+  "schedule_engine_scenario": {
+    "cases": [
+      {
+        "cron": "0 9 * * *",
+        "timezone": "+05:30",
+        "from": "2026-06-01T00:00:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-06-01T03:30:00Z",
+          "2026-06-02T03:30:00Z"
+        ],
+        "expected_local": [
+          "2026-06-01T09:00:00+05:30",
+          "2026-06-02T09:00:00+05:30"
+        ]
+      },
+      {
+        "cron": "0 9 * * *",
+        "timezone": "Australia/Sydney",
+        "from": "2026-10-03T20:00:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2026-10-03T22:00:00Z",
+          "2026-10-04T22:00:00Z"
+        ],
+        "expected_local": [
+          "2026-10-04T09:00:00+11:00",
+          "2026-10-05T09:00:00+11:00"
+        ]
+      },
+      {
+        "cron": "0 0 29 2 *",
+        "timezone": "UTC",
+        "from": "2026-01-01T00:00:00Z",
+        "count": 2,
+        "expected_utc": [
+          "2028-02-29T00:00:00Z",
+          "2032-02-29T00:00:00Z"
+        ]
+      },
+      {
+        "cron": "*/0 * * * *",
+        "timezone": "UTC",
+        "expect_error_contains": "step must be >= 1"
+      },
+      {
+        "cron": "0 0 * * *",
+        "timezone": "Mars/Olympus",
+        "expect_error_contains": "unsupported timezone"
+      }
+    ]
+  }
+}

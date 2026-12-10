@@ -1,0 +1,86 @@
+{
+  "workflow": {
+    "id": "wf-p11-hdr-cap",
+    "name": "Header Auth Capture",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "secure-hook",
+          "authentication": "headerAuth",
+          "headerName": "X-Auth-Token",
+          "headerValue": "hdr_auth_secret_221"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { event: $json.body.event } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Respond",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/secure-hook",
+      "headers": {
+        "X-Auth-Token": "hdr_auth_secret_221"
+      },
+      "body": {
+        "event": "invoice.paid"
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "CID": "x-webhook-capture-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/webhooks/captures/{{CID}}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "auth_mode": "headerAuth",
+        "auth_verified": true,
+        "headers.x-auth-token": "[REDACTED]"
+      },
+      "expected_body_not_contains": [
+        "hdr_auth_secret_221"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID}}/replay",
+      "body": {
+        "dryRun": false
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "status": "replayed",
+        "replay_count": 1,
+        "webhook_response.body_json.event": "invoice.paid"
+      }
+    }
+  ],
+  "expected_persisted_executions": 2
+}

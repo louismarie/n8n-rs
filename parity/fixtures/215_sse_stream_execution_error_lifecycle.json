@@ -1,0 +1,77 @@
+{
+  "workflow": {
+    "id": "wf-p11-sse-err",
+    "name": "Pass 11 SSE Error",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "sse-err"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Boom",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "payment gateway declined"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Boom",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/sse-err",
+      "body": {
+        "tx": "tx-err-215"
+      },
+      "expected_status": 500,
+      "capture_header": {
+        "EID": "x-execution-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "expected_status": 200,
+      "expected_sse_events": [
+        "execution.started",
+        "node.started",
+        "node.finished",
+        "node.started",
+        "node.finished",
+        "execution.error"
+      ],
+      "expected_sse_ids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "expected_body_contains": [
+        "payment gateway declined"
+      ]
+    }
+  ],
+  "expected_persisted_executions": 1
+}

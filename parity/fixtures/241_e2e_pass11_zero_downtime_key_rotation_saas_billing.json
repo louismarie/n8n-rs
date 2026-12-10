@@ -1,0 +1,174 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/charge",
+      "status": 200,
+      "body": {
+        "charged": true,
+        "txId": "TX-241"
+      }
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "server_encryption_key": "billing-key-v1-241",
+  "api_keys": [
+    {
+      "key": "bill_admin_241",
+      "tenant_id": "billing",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_credentials": {
+    "billing": [
+      {
+        "id": "c-pay-241",
+        "name": "Pay Gateway",
+        "cred_type": "httpBearerAuth",
+        "data": {
+          "token": "pay_gw_secret_241"
+        }
+      }
+    ]
+  },
+  "tenant_workflows": {
+    "billing": [
+      {
+        "id": "wf-bill-241",
+        "name": "Billing Charge",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "charge"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Pay",
+            "type": "n8n-nodes-base.httpRequest",
+            "credentials": {
+              "httpBearerAuth": {
+                "id": "c-pay-241",
+                "name": "Pay Gateway"
+              }
+            },
+            "parameters": {
+              "method": "POST",
+              "url": "{{MOCK_SERVER_URL}}/charge",
+              "body": {
+                "amount": "={{ $json.body.amount }}"
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseBody": "={{ $json }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Pay",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Pay": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/billing/charge",
+      "body": {
+        "amount": 4900
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "charged": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/secrets/rotate",
+      "headers": {
+        "X-N8N-API-KEY": "bill_admin_241"
+      },
+      "body": {
+        "oldKey": "billing-key-v1-241",
+        "newKey": "billing-key-v2-241"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "rotated_count": 1,
+        "verified": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/billing/charge",
+      "body": {
+        "amount": 9900
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "charged": true,
+        "txId": "TX-241"
+      },
+      "capture_header": {
+        "EID": "x-execution-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "bill_admin_241"
+      },
+      "expected_status": 200,
+      "expected_sse_ids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "expected_body_not_contains": [
+        "pay_gw_secret_241",
+        "billing-key-v1-241",
+        "billing-key-v2-241"
+      ]
+    }
+  ]
+}

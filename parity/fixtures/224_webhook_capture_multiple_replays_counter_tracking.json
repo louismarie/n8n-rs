@@ -1,0 +1,124 @@
+{
+  "workflow": {
+    "id": "wf-p11-sse-basic",
+    "name": "Pass 11 SSE Basic",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "sse-basic"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Enrich",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "orderId",
+                "value": "={{ $json.body.orderId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "doubled",
+                "value": "={{ $json.body.qty * 2 }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { ok: true, orderId: $json.orderId, doubled: $json.doubled } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Enrich",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Enrich": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/sse-basic",
+      "body": {
+        "orderId": "ORD-224",
+        "qty": 9
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "CID": "x-webhook-capture-id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID}}/replay",
+      "body": {
+        "dryRun": false
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "replay_count": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID}}/replay",
+      "body": {
+        "dryRun": false
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "replay_count": 2
+      },
+      "capture_json": {
+        "LAST_REPLAY_EID": "execution_id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/webhooks/captures/{{CID}}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "replay_count": 2,
+        "last_replay_execution_id": "{{LAST_REPLAY_EID}}"
+      }
+    }
+  ],
+  "expected_persisted_executions": 3
+}

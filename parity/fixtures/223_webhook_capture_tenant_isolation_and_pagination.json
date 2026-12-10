@@ -1,0 +1,166 @@
+{
+  "api_keys": [
+    {
+      "key": "key_t1_223",
+      "tenant_id": "t1",
+      "role": "admin",
+      "subject": "t1",
+      "scopes": []
+    },
+    {
+      "key": "key_t2_223",
+      "tenant_id": "t2",
+      "role": "admin",
+      "subject": "t2",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t1": [
+      {
+        "id": "wf-p11-sse-basic",
+        "name": "Pass 11 SSE Basic",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "sse-basic"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Enrich",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "orderId",
+                    "value": "={{ $json.body.orderId }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "doubled",
+                    "value": "={{ $json.body.qty * 2 }}",
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { ok: true, orderId: $json.orderId, doubled: $json.doubled } }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Enrich",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Enrich": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t1/sse-basic",
+      "body": {
+        "orderId": "ORD-A",
+        "qty": 1
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "CID1": "x-webhook-capture-id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t1/sse-basic",
+      "body": {
+        "orderId": "ORD-B",
+        "qty": 2
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/webhooks/captures",
+      "headers": {
+        "X-N8N-API-KEY": "key_t1_223"
+      },
+      "query": {
+        "limit": "1"
+      },
+      "expected_status": 200,
+      "capture_json": {
+        "CUR": "nextCursor"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/webhooks/captures",
+      "headers": {
+        "X-N8N-API-KEY": "key_t1_223"
+      },
+      "query": {
+        "limit": "1",
+        "cursor": "{{CUR}}"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "nextCursor": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/webhooks/captures/{{CID1}}",
+      "headers": {
+        "X-N8N-API-KEY": "key_t2_223"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID1}}/replay",
+      "headers": {
+        "X-N8N-API-KEY": "key_t2_223"
+      },
+      "body": {
+        "dryRun": true
+      },
+      "expected_status": 404
+    }
+  ]
+}

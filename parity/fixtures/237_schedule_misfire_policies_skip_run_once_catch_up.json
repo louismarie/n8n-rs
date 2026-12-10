@@ -1,0 +1,49 @@
+{
+  "schedule_engine_scenario": {
+    "cases": [
+      {
+        "cron": "*/10 * * * *",
+        "timezone": "UTC",
+        "misfire": {
+          "last_run": "2026-06-01T10:00:00Z",
+          "now": "2026-06-01T10:55:00Z",
+          "policy": "skip",
+          "expected_missed_total": 5,
+          "expected_skipped": 5,
+          "expected_fire_utc": []
+        }
+      },
+      {
+        "cron": "*/10 * * * *",
+        "timezone": "UTC",
+        "misfire": {
+          "last_run": "2026-06-01T10:00:00Z",
+          "now": "2026-06-01T10:55:00Z",
+          "policy": "run-once",
+          "expected_missed_total": 5,
+          "expected_skipped": 4,
+          "expected_fire_utc": [
+            "2026-06-01T10:50:00Z"
+          ]
+        }
+      },
+      {
+        "cron": "*/10 * * * *",
+        "timezone": "UTC",
+        "misfire": {
+          "last_run": "2026-06-01T10:00:00Z",
+          "now": "2026-06-01T10:55:00Z",
+          "policy": "catch-up",
+          "max_catch_up": 3,
+          "expected_missed_total": 5,
+          "expected_skipped": 2,
+          "expected_fire_utc": [
+            "2026-06-01T10:10:00Z",
+            "2026-06-01T10:20:00Z",
+            "2026-06-01T10:30:00Z"
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,9 +1,9 @@
 use n8n_rs_core::{
     compute_shopify_webhook_signature, debug_workflow, execute_http_request,
-    execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
-    ApiKeySpec, CredentialCipher, DebugOptions, ExecutionOptions, HttpRequestSpec,
-    ResilienceController, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookServer,
-    Workflow,
+    execute_workflow_capturing_failure, execute_workflow_with_options, parse_sse_frames,
+    profile_workflow, ApiKeySpec, CredentialCipher, DebugOptions, EnvSecretsConfig,
+    ExecutionOptions, HttpRequestSpec, ResilienceController, SecretsConfig, SecretsManager,
+    ServerConfig, Storage, TenantApiToken, TenantRole, WebhookServer, Workflow,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1490,4 +1490,263 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
     let cnt_res = execute_workflow_with_options(&cnt_wf, vec![json!({})], &live_opts)
         .unwrap_or_else(|e| panic!("cnt_res: {e}"));
     assert_eq!(cnt_res.node_outputs["Cnt"][0][0]["cnt"], json!(1));
+
+    // =========================================================================
+    // Pass 11 Live PG16 Oracle: External Secrets -> Atomic Key Rotation ->
+    // Webhook Capture (redacted) -> Live PG16 UPSERT -> SSE Execution Stream
+    // + Last-Event-ID resume -> Updated Workflow Webhook Replay (dry-run & apply)
+    // =========================================================================
+    let p11_api_key = "n8n_api_p11_live_pg16_key";
+    let p11_old_enc = "p11-oracle-old-master-key";
+    let p11_new_enc = "p11-oracle-new-master-key";
+    let p11_bearer_tok = "p11_webhook_bearer_secret_9944";
+    let p11_ext_secret = "p11_external_env_secret_7733";
+    let p11_secrets = Arc::new(SecretsManager::new(SecretsConfig {
+        env: EnvSecretsConfig {
+            overrides: BTreeMap::from([("P11_SIGN_KEY".to_string(), p11_ext_secret.to_string())]),
+            allow_process_env: false,
+            prefix: None,
+        },
+        ..SecretsConfig::default()
+    }));
+
+    let p11_wf_v1: Workflow = serde_json::from_value(json!({
+        "id": "wf-p11-pg16-sse",
+        "name": "Pass 11 PG16 SSE Replay Pipeline",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "p11-ledger"}},
+            {"id": "2", "name": "TagSecret", "type": "n8n-nodes-base.set", "parameters": {
+                "assignments": {"assignments": [
+                    {"id": "a1", "name": "entry_id", "value": "={{ $json.body.entry_id }}", "type": "string"},
+                    {"id": "a2", "name": "amount", "value": "={{ $json.body.amount }}", "type": "number"},
+                    {"id": "a3", "name": "version", "value": "v1", "type": "string"},
+                    {"id": "a4", "name": "sec_len", "value": "={{ $secrets.env.P11_SIGN_KEY.length }}", "type": "number"}
+                ]}
+            }},
+            {"id": "3", "name": "PgUpsert", "type": "n8n-nodes-base.postgres", "credentials": {"postgres": {"id": "pg16-p11-cred", "name": "PG16 P11"}}, "parameters": {
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS p11_ledger",
+                    "CREATE TABLE p11_ledger (entry_id TEXT PRIMARY KEY, amount INTEGER NOT NULL, version TEXT NOT NULL, sec_len INTEGER NOT NULL)"
+                ],
+                "query": "INSERT INTO p11_ledger (entry_id, amount, version, sec_len) VALUES ($1, $2, $3, $4) ON CONFLICT (entry_id) DO UPDATE SET amount = EXCLUDED.amount, version = EXCLUDED.version, sec_len = EXCLUDED.sec_len RETURNING entry_id, amount, version, sec_len",
+                "queryParams": ["={{ $json.entry_id }}", "={{ $json.amount }}", "={{ $json.version }}", "={{ $json.sec_len }}"]
+            }},
+            {"id": "4", "name": "Reply", "type": "n8n-nodes-base.respondToWebhook", "parameters": {"respondWith": "json", "responseBody": "={{ $json }}"}}
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "TagSecret", "type": "main", "index": 0}]]},
+            "TagSecret": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]},
+            "PgUpsert": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    }))
+    .unwrap_or_else(|e| panic!("p11_wf_v1: {e}"));
+
+    let p11_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p11_wf_v1],
+        api_keys: vec![ApiKeySpec {
+            key: p11_api_key.to_string(),
+            tenant_id: "default".to_string(),
+            role: TenantRole::Admin,
+            subject: "p11-ci".to_string(),
+            scopes: vec![],
+        }],
+        encryption_key: Some(p11_old_enc.to_string()),
+        secrets: Some(p11_secrets),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })
+    .unwrap_or_else(|e| panic!("p11_srv: {e}"));
+
+    p11_srv
+        .save_credential(
+            "pg16-p11-cred",
+            "PG16 P11",
+            "postgres",
+            &json!({"connectionString": url}),
+        )
+        .unwrap_or_else(|e| panic!("save p11 cred: {e}"));
+
+    let mut p11_api_hdrs = BTreeMap::new();
+    p11_api_hdrs.insert("X-N8N-API-KEY".to_string(), p11_api_key.to_string());
+    p11_api_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+
+    // Wrong key rotation fails cleanly (400) without breaking credential decryption
+    let bad_rot = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/secrets/rotate", p11_srv.base_url()),
+        headers: p11_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!({"oldKey": "wrong-key", "newKey": p11_new_enc}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("bad rot: {e}"));
+    assert_eq!(bad_rot.status, 400);
+
+    // Atomic zero-downtime key rotation succeeds (200)
+    let ok_rot = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/secrets/rotate", p11_srv.base_url()),
+        headers: p11_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!({"oldKey": p11_old_enc, "newKey": p11_new_enc}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("ok rot: {e}"));
+    assert_eq!(ok_rot.status, 200);
+    assert_eq!(ok_rot.body_json["rotated_count"], json!(1));
+    assert_eq!(ok_rot.body_json["verified"], json!(true));
+
+    // Fire webhook after zero-downtime key rotation -> hits live PG16 with rotated credential!
+    let mut p11_wh_hdrs = BTreeMap::new();
+    p11_wh_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+    p11_wh_hdrs.insert(
+        "Authorization".to_string(),
+        format!("Bearer {p11_bearer_tok}"),
+    );
+    let p11_wh = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p11-ledger", p11_srv.base_url()),
+        headers: p11_wh_hdrs,
+        query: BTreeMap::new(),
+        body: Some(json!({"entry_id": "LEDGER-11", "amount": 500}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p11 wh: {e}"));
+    assert_eq!(p11_wh.status, 200);
+    assert_eq!(p11_wh.body_json["entry_id"], json!("LEDGER-11"));
+    assert_eq!(p11_wh.body_json["version"], json!("v1"));
+    assert_eq!(p11_wh.body_json["sec_len"], json!(p11_ext_secret.len()));
+    let p11_exec_id = p11_wh
+        .headers
+        .get("x-execution-id")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing X-Execution-Id"));
+    let p11_cap_id = p11_wh
+        .headers
+        .get("x-webhook-capture-id")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing X-Webhook-Capture-Id"));
+
+    // Stream SSE events + resume via Last-Event-ID -> zero leak of PG_PASS, bearer token, or external secret!
+    let p11_sse = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!(
+            "{}/api/v1/executions/{p11_exec_id}/stream",
+            p11_srv.base_url()
+        ),
+        headers: p11_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p11 sse: {e}"));
+    assert_eq!(p11_sse.status, 200);
+    assert!(!p11_sse.body_text.contains(PG_PASS));
+    assert!(!p11_sse.body_text.contains(p11_bearer_tok));
+    assert!(!p11_sse.body_text.contains(p11_ext_secret));
+    let p11_frames = parse_sse_frames(&p11_sse.body_text);
+    assert!(p11_frames.len() >= 10);
+    assert_eq!(
+        p11_frames.first().and_then(|f| f.event.as_deref()),
+        Some("execution.started")
+    );
+    assert_eq!(
+        p11_frames.last().and_then(|f| f.event.as_deref()),
+        Some("execution.finished")
+    );
+
+    let mut resume_hdrs = p11_api_hdrs.clone();
+    resume_hdrs.insert(
+        "Last-Event-ID".to_string(),
+        (p11_frames.len() - 2).to_string(),
+    );
+    let p11_sse_res = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!(
+            "{}/api/v1/executions/{p11_exec_id}/stream",
+            p11_srv.base_url()
+        ),
+        headers: resume_hdrs,
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p11 sse resume: {e}"));
+    assert_eq!(parse_sse_frames(&p11_sse_res.body_text).len(), 2);
+
+    // Update workflow to v2 (doubles amount) and replay captured webhook (--apply) into live PG16!
+    let p11_wf_v2 = json!({
+        "id": "wf-p11-pg16-sse",
+        "name": "Pass 11 PG16 SSE Replay Pipeline v2",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "p11-ledger"}},
+            {"id": "2", "name": "TagSecret", "type": "n8n-nodes-base.set", "parameters": {
+                "assignments": {"assignments": [
+                    {"id": "a1", "name": "entry_id", "value": "={{ $json.body.entry_id }}", "type": "string"},
+                    {"id": "a2", "name": "amount", "value": "={{ $json.body.amount * 2 }}", "type": "number"},
+                    {"id": "a3", "name": "version", "value": "v2", "type": "string"},
+                    {"id": "a4", "name": "sec_len", "value": "={{ $secrets.env.P11_SIGN_KEY.length }}", "type": "number"}
+                ]}
+            }},
+            {"id": "3", "name": "PgUpsert", "type": "n8n-nodes-base.postgres", "credentials": {"postgres": {"id": "pg16-p11-cred", "name": "PG16 P11"}}, "parameters": {
+                "operation": "executeQuery",
+                "query": "INSERT INTO p11_ledger (entry_id, amount, version, sec_len) VALUES ($1, $2, $3, $4) ON CONFLICT (entry_id) DO UPDATE SET amount = EXCLUDED.amount, version = EXCLUDED.version, sec_len = EXCLUDED.sec_len RETURNING entry_id, amount, version, sec_len",
+                "queryParams": ["={{ $json.entry_id }}", "={{ $json.amount }}", "={{ $json.version }}", "={{ $json.sec_len }}"]
+            }},
+            {"id": "4", "name": "Reply", "type": "n8n-nodes-base.respondToWebhook", "parameters": {"respondWith": "json", "responseBody": "={{ $json }}"}}
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "TagSecret", "type": "main", "index": 0}]]},
+            "TagSecret": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]},
+            "PgUpsert": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    });
+    let put_v2 = execute_http_request(&HttpRequestSpec {
+        method: "PUT".into(),
+        url: format!("{}/api/v1/workflows/wf-p11-pg16-sse", p11_srv.base_url()),
+        headers: p11_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(p11_wf_v2.to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("put v2: {e}"));
+    assert_eq!(put_v2.status, 200);
+
+    let replay_apply = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/webhooks/captures/{p11_cap_id}/replay",
+            p11_srv.base_url()
+        ),
+        headers: p11_api_hdrs,
+        query: BTreeMap::new(),
+        body: Some(json!({"dryRun": false}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("replay apply: {e}"));
+    assert_eq!(replay_apply.status, 200);
+    assert_eq!(replay_apply.body_json["status"], json!("replayed"));
+    assert_eq!(replay_apply.body_json["replay_count"], json!(1));
+    assert_eq!(
+        replay_apply.body_json["node_outputs"]["PgUpsert"][0][0]["amount"],
+        json!(1000)
+    );
+    assert_eq!(
+        replay_apply.body_json["node_outputs"]["PgUpsert"][0][0]["version"],
+        json!("v2")
+    );
+    p11_srv.shutdown();
 }

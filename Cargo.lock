@@ -828,6 +828,7 @@ dependencies = [
 name = "n8n_rs-cli"
 version = "0.3.0"
 dependencies = [
+ "chrono",
  "clap",
  "n8n_rs-core",
  "serde_json",

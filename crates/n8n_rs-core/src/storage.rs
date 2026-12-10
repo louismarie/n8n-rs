@@ -3,7 +3,12 @@ use crate::engine::{
     ExecutionOptions, ExecutionResult,
 };
 use crate::error::EngineError;
+use crate::event_stream::ExecutionStreamEvent;
+use crate::nodes_ext::WebhookResponseSpec;
 use crate::postgres_wire::redact_postgres_url;
+use crate::secrets::{
+    redact_string_with_list, redact_value_with_list, KeyRotationReport, SecretsManager,
+};
 use crate::versioning::{
     canonical_workflow_sha256, compute_workflow_diff, BreakingChange, WorkflowAuditRecord,
     WorkflowDiff, WorkflowRevisionRecord, WorkflowRollbackOutcome,
@@ -29,6 +34,7 @@ static EXEC_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DLQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TAG_COUNTER: AtomicU64 = AtomicU64::new(1);
 static CRED_COUNTER: AtomicU64 = AtomicU64::new(1);
+static WEBHOOK_CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Default workspace tenant ID used in single-tenant mode.
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -171,6 +177,57 @@ pub struct ExecutionSearchHit {
     pub duration_us: u64,
     pub rank: f64,
     pub snippet: String,
+}
+
+/// Persisted incoming webhook envelope (strictly secret-redacted) enabling inspection
+/// and deterministic replay against updated workflows (`n8n-rs webhooks replay`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CapturedWebhookRecord {
+    pub id: String,
+    pub tenant_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub node_name: String,
+    pub method: String,
+    pub path: String,
+    pub route_path: String,
+    pub headers: BTreeMap<String, String>,
+    pub query: BTreeMap<String, String>,
+    pub raw_body: String,
+    pub body: Value,
+    pub content_type: String,
+    pub auth_mode: String,
+    pub auth_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    pub status_code: u16,
+    pub replay_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_replay_execution_id: Option<String>,
+    pub captured_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_replayed_at: Option<String>,
+}
+
+/// Outcome returned when replaying a captured historical webhook (`--dry-run` or `--apply`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WebhookReplayOutcome {
+    pub capture_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub dry_run: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    pub replay_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_response: Option<WebhookResponseSpec>,
+    pub node_outputs: Value,
+    pub trace: Value,
 }
 
 /// Collects all sensitive secret strings from decrypted credentials so they can be
@@ -526,6 +583,15 @@ impl CredentialCipher {
         Self::from_passphrase(&key)
     }
 
+    /// Computes a safe, non-reversible 12-hex-char fingerprint of this key for rotation reports.
+    pub fn fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"n8n-rs::cipher-fp::v1::");
+        hasher.update(self.key_bytes);
+        let full = hex::encode(hasher.finalize());
+        full.get(..12).unwrap_or(&full).to_string()
+    }
+
     /// Encrypts a JSON credential payload with a fresh 96-bit random nonce.
     /// Returns `(nonce_12_bytes, ciphertext_with_auth_tag)`.
     pub fn encrypt_json(&self, data: &Value) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
@@ -762,6 +828,51 @@ impl Storage {
                     node_names,
                     redacted_summary
                 );
+
+                CREATE TABLE IF NOT EXISTS execution_events (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    execution_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, execution_id, seq)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_execution_events_lookup
+                    ON execution_events (tenant_id, execution_id, seq ASC);
+
+                CREATE TABLE IF NOT EXISTS captured_webhooks (
+                    id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    route_path TEXT NOT NULL,
+                    headers_json TEXT NOT NULL,
+                    query_json TEXT NOT NULL,
+                    raw_body TEXT NOT NULL,
+                    body_json TEXT NOT NULL,
+                    content_type TEXT NOT NULL,
+                    auth_mode TEXT NOT NULL DEFAULT 'none',
+                    auth_verified INTEGER NOT NULL DEFAULT 1,
+                    execution_id TEXT,
+                    status_code INTEGER NOT NULL DEFAULT 200,
+                    replay_count INTEGER NOT NULL DEFAULT 0,
+                    last_replay_execution_id TEXT,
+                    captured_at TEXT NOT NULL,
+                    last_replayed_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_captured_webhooks_tenant_captured
+                    ON captured_webhooks (tenant_id, captured_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_captured_webhooks_workflow
+                    ON captured_webhooks (tenant_id, workflow_id, captured_at DESC);
                 ",
             )
             .map_err(|e| EngineError::Storage(format!("schema init failed: {e}")))?;
@@ -1435,6 +1546,11 @@ impl Storage {
         )
     }
 
+    /// Generates a unique deterministic-format execution ID (`exec-<us>-<seq>`).
+    pub fn generate_execution_id() -> String {
+        generate_execution_id()
+    }
+
     /// Persists an execution outcome scoped to `tenant_id`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_execution_for_tenant(
@@ -1448,36 +1564,83 @@ impl Storage {
         duration_us: u64,
         result: Result<&ExecutionResult, &str>,
     ) -> Result<String, EngineError> {
-        let tid = normalize_tenant_id(tenant_id);
         let exec_id = generate_execution_id();
+        self.record_execution_with_id_for_tenant(
+            &exec_id,
+            tenant_id,
+            workflow_id,
+            workflow_name,
+            trigger_type,
+            started_at,
+            finished_at,
+            duration_us,
+            result,
+            &BTreeMap::new(),
+            None,
+        )
+    }
+
+    /// Persists an execution outcome using a pre-allocated `exec_id` (enabling live SSE stream
+    /// correlation before completion) with strict credential and external secret redaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_execution_with_id_for_tenant(
+        &self,
+        exec_id: &str,
+        tenant_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        trigger_type: &str,
+        started_at: &str,
+        finished_at: &str,
+        duration_us: u64,
+        result: Result<&ExecutionResult, &str>,
+        credentials: &BTreeMap<String, CredentialRecord>,
+        secrets: Option<&SecretsManager>,
+    ) -> Result<String, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let ext_list: Vec<String> = secrets
+            .map(SecretsManager::collect_redaction_values)
+            .unwrap_or_default();
         let (status, outputs_json, trace_json, errors_json, error_msg) = match result {
             Ok(res) => {
-                let empty_creds = BTreeMap::new();
-                let safe_outputs = redact_dlq_payload(
+                let mut safe_outputs = redact_dlq_payload(
                     &serde_json::to_value(&res.node_outputs).unwrap_or(Value::Null),
-                    &empty_creds,
+                    credentials,
                 );
-                let safe_trace = redact_dlq_payload(
+                let mut safe_trace = redact_dlq_payload(
                     &serde_json::to_value(&res.trace).unwrap_or(Value::Null),
-                    &empty_creds,
+                    credentials,
                 );
-                let safe_errs = redact_dlq_payload(
+                let mut safe_errs = redact_dlq_payload(
                     &serde_json::to_value(&res.errors).unwrap_or(Value::Null),
-                    &empty_creds,
+                    credentials,
                 );
+                if !ext_list.is_empty() {
+                    safe_outputs = redact_value_with_list(&safe_outputs, &ext_list);
+                    safe_trace = redact_value_with_list(&safe_trace, &ext_list);
+                    safe_errs = redact_value_with_list(&safe_errs, &ext_list);
+                }
                 let outputs = serde_json::to_string(&safe_outputs).unwrap_or_else(|_| "{}".into());
                 let trace = serde_json::to_string(&safe_trace).unwrap_or_else(|_| "[]".into());
                 let errs = serde_json::to_string(&safe_errs).unwrap_or_else(|_| "[]".into());
-                ("success", outputs, trace, errs, None)
+                let st = if res.pending_resume.is_some() {
+                    "waiting"
+                } else {
+                    "success"
+                };
+                (st, outputs, trace, errs, None)
             }
             Err(err) => {
-                let empty_creds = BTreeMap::new();
+                let mut safe_err = redact_dlq_string(err, credentials);
+                if !ext_list.is_empty() {
+                    safe_err = redact_string_with_list(&safe_err, &ext_list);
+                }
                 (
                     "error",
                     "{}".to_string(),
                     "[]".to_string(),
                     "[]".to_string(),
-                    Some(redact_dlq_string(err, &empty_creds)),
+                    Some(safe_err),
                 )
             }
         };
@@ -1508,9 +1671,8 @@ impl Storage {
             )
             .map_err(|e| EngineError::Storage(format!("record_execution failed: {e}")))?;
 
-        let empty_creds = BTreeMap::new();
         self.upsert_execution_fts_row(
-            &exec_id,
+            exec_id,
             tid,
             workflow_id,
             workflow_name,
@@ -1520,10 +1682,10 @@ impl Storage {
             error_msg.as_deref(),
             &trace_json,
             &outputs_json,
-            &empty_creds,
+            credentials,
         )?;
 
-        Ok(exec_id)
+        Ok(exec_id.to_string())
     }
 
     /// Inserts a newly queued execution record (`status = 'queued'`) in the default tenant.
@@ -2477,6 +2639,705 @@ impl Storage {
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 Err(e)
+            }
+        }
+    }
+
+    /// Atomically re-encrypts every credential row across all tenants inside a single
+    /// `BEGIN IMMEDIATE ... COMMIT` transaction, verifies every newly encrypted blob decrypts
+    /// cleanly under `new_cipher` prior to commit, and executes a complete `ROLLBACK` on wrong key
+    /// or any failure. Returns a secret-free [`KeyRotationReport`].
+    pub fn rotate_credentials_atomic(
+        &self,
+        old_cipher: &CredentialCipher,
+        new_cipher: &CredentialCipher,
+    ) -> Result<KeyRotationReport, EngineError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| {
+            EngineError::Storage(format!("rotate_credentials_atomic BEGIN failed: {e}"))
+        })?;
+
+        let result = (|| -> Result<(usize, Vec<String>, String), EngineError> {
+            let rows_to_rotate: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT tenant_id, id, nonce, ciphertext FROM credentials ORDER BY tenant_id ASC, id ASC",
+                    )
+                    .map_err(|e| {
+                        EngineError::Storage(format!("rotate_credentials_atomic prepare: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                            row.get::<_, Vec<u8>>(3)?,
+                        ))
+                    })
+                    .map_err(|e| {
+                        EngineError::Storage(format!("rotate_credentials_atomic query: {e}"))
+                    })?;
+                let mut collected = Vec::new();
+                for r in rows {
+                    collected.push(r.map_err(|e| {
+                        EngineError::Storage(format!("rotate_credentials_atomic row: {e}"))
+                    })?);
+                }
+                collected
+            };
+
+            let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let mut rotated = 0usize;
+            let mut tenants = BTreeSet::new();
+
+            for (tid, id, old_nonce, old_ct) in rows_to_rotate {
+                let old_tenant_cipher = old_cipher.for_tenant(&tid);
+                let new_tenant_cipher = new_cipher.for_tenant(&tid);
+                let decrypted = old_tenant_cipher.decrypt_json(&old_nonce, &old_ct)?;
+                let (new_nonce, new_ct) = new_tenant_cipher.encrypt_json(&decrypted)?;
+                // Verify newly encrypted blob decrypts back identically before committing
+                let roundtrip = new_tenant_cipher.decrypt_json(&new_nonce, &new_ct)?;
+                if roundtrip != decrypted {
+                    return Err(EngineError::Crypto(format!(
+                        "envelope rotation roundtrip mismatch for credential '{id}'"
+                    )));
+                }
+                self.conn
+                    .execute(
+                        "UPDATE credentials SET nonce = ?1, ciphertext = ?2, updated_at = ?3
+                         WHERE tenant_id = ?4 AND id = ?5",
+                        params![new_nonce, new_ct, now, tid, id],
+                    )
+                    .map_err(|e| {
+                        EngineError::Storage(format!(
+                            "rotate_credentials_atomic update failed: {e}"
+                        ))
+                    })?;
+                tenants.insert(tid);
+                rotated += 1;
+            }
+            Ok((rotated, tenants.into_iter().collect(), now))
+        })();
+
+        match result {
+            Ok((rotated_count, tenants_rotated, rotated_at)) => {
+                self.conn.execute_batch("COMMIT;").map_err(|e| {
+                    EngineError::Storage(format!("rotate_credentials_atomic COMMIT failed: {e}"))
+                })?;
+                Ok(KeyRotationReport {
+                    rotated_count,
+                    tenants_rotated,
+                    old_key_fingerprint: old_cipher.fingerprint(),
+                    new_key_fingerprint: new_cipher.fingerprint(),
+                    rotated_at,
+                    verified: true,
+                })
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    // ========================================================================
+    // Persisted SSE Execution Event Log (for Last-Event-ID resume across restarts)
+    // ========================================================================
+
+    /// Persists already-redacted SSE execution events for `execution_id` in `tenant_id`.
+    pub fn record_execution_events_for_tenant(
+        &self,
+        tenant_id: &str,
+        events: &[ExecutionStreamEvent],
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        for ev in events {
+            let data_json = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".to_string());
+            self.conn
+                .execute(
+                    "INSERT INTO execution_events (
+                        tenant_id, execution_id, seq, event_type,
+                        workflow_id, workflow_name, timestamp, data_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(tenant_id, execution_id, seq) DO UPDATE SET
+                        event_type = excluded.event_type,
+                        timestamp = excluded.timestamp,
+                        data_json = excluded.data_json",
+                    params![
+                        tid,
+                        ev.execution_id,
+                        ev.seq as i64,
+                        ev.event_type,
+                        ev.workflow_id,
+                        ev.workflow_name,
+                        ev.timestamp,
+                        data_json
+                    ],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("record_execution_events failed: {e}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Loads persisted SSE events for `execution_id` with `seq > after_seq`, ordered by `seq ASC`.
+    pub fn list_execution_events_for_tenant(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<ExecutionStreamEvent>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT seq, event_type, execution_id, workflow_id, workflow_name, tenant_id, timestamp, data_json
+                 FROM execution_events
+                 WHERE tenant_id = ?1 AND execution_id = ?2 AND seq > ?3
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| EngineError::Storage(format!("list_execution_events prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![tid, execution_id, after_seq as i64], |row| {
+                let data_str: String = row.get(7)?;
+                Ok(ExecutionStreamEvent {
+                    seq: row.get::<_, i64>(0)?.max(0) as u64,
+                    event_type: row.get(1)?,
+                    execution_id: row.get(2)?,
+                    workflow_id: row.get(3)?,
+                    workflow_name: row.get(4)?,
+                    tenant_id: row.get(5)?,
+                    timestamp: row.get(6)?,
+                    data: serde_json::from_str(&data_str).unwrap_or(Value::Null),
+                })
+            })
+            .map_err(|e| EngineError::Storage(format!("list_execution_events query: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| EngineError::Storage(format!("execution_event row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    // ========================================================================
+    // Captured Webhook Envelope Inspector & Deterministic Replay
+    // ========================================================================
+
+    /// Persists a strictly secret-redacted incoming webhook envelope in the default tenant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_captured_webhook(
+        &self,
+        workflow_id: &str,
+        workflow_name: &str,
+        node_name: &str,
+        method: &str,
+        path: &str,
+        route_path: &str,
+        headers: &BTreeMap<String, String>,
+        query: &BTreeMap<String, String>,
+        raw_body: &str,
+        body: &Value,
+        content_type: &str,
+        auth_mode: &str,
+        auth_verified: bool,
+        execution_id: Option<&str>,
+        status_code: u16,
+        credentials: &BTreeMap<String, CredentialRecord>,
+        secrets: Option<&SecretsManager>,
+    ) -> Result<String, EngineError> {
+        self.record_captured_webhook_for_tenant(
+            DEFAULT_TENANT_ID,
+            workflow_id,
+            workflow_name,
+            node_name,
+            method,
+            path,
+            route_path,
+            headers,
+            query,
+            raw_body,
+            body,
+            content_type,
+            auth_mode,
+            auth_verified,
+            execution_id,
+            status_code,
+            credentials,
+            secrets,
+        )
+    }
+
+    /// Persists a strictly secret-redacted incoming webhook envelope scoped to `tenant_id`.
+    /// All auth/signature/cookie/API-key headers, credential values, and resolved external secrets
+    /// are replaced with `[REDACTED]` prior to persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_captured_webhook_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        node_name: &str,
+        method: &str,
+        path: &str,
+        route_path: &str,
+        headers: &BTreeMap<String, String>,
+        query: &BTreeMap<String, String>,
+        raw_body: &str,
+        body: &Value,
+        content_type: &str,
+        auth_mode: &str,
+        auth_verified: bool,
+        execution_id: Option<&str>,
+        status_code: u16,
+        credentials: &BTreeMap<String, CredentialRecord>,
+        secrets: Option<&SecretsManager>,
+    ) -> Result<String, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let id = generate_webhook_capture_id();
+        let captured_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ext_list: Vec<String> = secrets
+            .map(SecretsManager::collect_redaction_values)
+            .unwrap_or_default();
+
+        // Redact headers (always scrub sensitive auth/signature headers + inline secrets)
+        let mut safe_headers = BTreeMap::new();
+        for (k, v) in headers {
+            if is_sensitive_dlq_key(k) {
+                safe_headers.insert(k.clone(), "[REDACTED]".to_string());
+            } else {
+                let mut sv = redact_dlq_string(v, credentials);
+                if !ext_list.is_empty() {
+                    sv = redact_string_with_list(&sv, &ext_list);
+                }
+                safe_headers.insert(k.clone(), sv);
+            }
+        }
+
+        // Redact query parameters
+        let mut safe_query = BTreeMap::new();
+        for (k, v) in query {
+            if is_sensitive_dlq_key(k) {
+                safe_query.insert(k.clone(), "[REDACTED]".to_string());
+            } else {
+                let mut sv = redact_dlq_string(v, credentials);
+                if !ext_list.is_empty() {
+                    sv = redact_string_with_list(&sv, &ext_list);
+                }
+                safe_query.insert(k.clone(), sv);
+            }
+        }
+
+        // Redact parsed body & raw body
+        let mut safe_body = redact_dlq_payload(body, credentials);
+        if !ext_list.is_empty() {
+            safe_body = redact_value_with_list(&safe_body, &ext_list);
+        }
+
+        let safe_raw_body = if let Ok(parsed_raw) = serde_json::from_str::<Value>(raw_body) {
+            let mut clean_raw_val = redact_dlq_payload(&parsed_raw, credentials);
+            if !ext_list.is_empty() {
+                clean_raw_val = redact_value_with_list(&clean_raw_val, &ext_list);
+            }
+            serde_json::to_string(&clean_raw_val).unwrap_or_default()
+        } else {
+            let mut s = redact_dlq_string(raw_body, credentials);
+            if !ext_list.is_empty() {
+                s = redact_string_with_list(&s, &ext_list);
+            }
+            s
+        };
+
+        let headers_json = serde_json::to_string(&safe_headers).unwrap_or_else(|_| "{}".into());
+        let query_json = serde_json::to_string(&safe_query).unwrap_or_else(|_| "{}".into());
+        let body_json = serde_json::to_string(&safe_body).unwrap_or_else(|_| "{}".into());
+
+        self.conn
+            .execute(
+                "INSERT INTO captured_webhooks (
+                    id, tenant_id, workflow_id, workflow_name, node_name,
+                    method, path, route_path, headers_json, query_json,
+                    raw_body, body_json, content_type, auth_mode, auth_verified,
+                    execution_id, status_code, replay_count, last_replay_execution_id,
+                    captured_at, last_replayed_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, 0, NULL,
+                    ?18, NULL
+                 )",
+                params![
+                    id,
+                    tid,
+                    workflow_id,
+                    workflow_name,
+                    node_name,
+                    method.to_ascii_uppercase(),
+                    path,
+                    route_path,
+                    headers_json,
+                    query_json,
+                    safe_raw_body,
+                    body_json,
+                    content_type,
+                    auth_mode,
+                    if auth_verified { 1i64 } else { 0i64 },
+                    execution_id,
+                    i64::from(status_code),
+                    captured_at
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("record_captured_webhook failed: {e}")))?;
+
+        Ok(id)
+    }
+
+    /// Lists captured webhook envelopes in the default tenant, newest first.
+    pub fn list_captured_webhooks(
+        &self,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CapturedWebhookRecord>, EngineError> {
+        self.list_captured_webhooks_for_tenant(DEFAULT_TENANT_ID, workflow_id, limit)
+    }
+
+    /// Lists captured webhook envelopes scoped to `tenant_id`, newest first.
+    pub fn list_captured_webhooks_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CapturedWebhookRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let lim = limit.clamp(1, 1000) as i64;
+        let mut out = Vec::new();
+        if let Some(wf_id) = workflow_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, tenant_id, workflow_id, workflow_name, node_name,
+                            method, path, route_path, headers_json, query_json,
+                            raw_body, body_json, content_type, auth_mode, auth_verified,
+                            execution_id, status_code, replay_count, last_replay_execution_id,
+                            captured_at, last_replayed_at
+                     FROM captured_webhooks
+                     WHERE tenant_id = ?1 AND workflow_id = ?2
+                     ORDER BY captured_at DESC, id DESC LIMIT ?3",
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("list_captured_webhooks prepare: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![tid, wf_id, lim], decode_captured_webhook_row)
+                .map_err(|e| EngineError::Storage(format!("list_captured_webhooks query: {e}")))?;
+            for r in rows {
+                out.push(
+                    r.map_err(|e| EngineError::Storage(format!("captured_webhook row: {e}")))?,
+                );
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, tenant_id, workflow_id, workflow_name, node_name,
+                            method, path, route_path, headers_json, query_json,
+                            raw_body, body_json, content_type, auth_mode, auth_verified,
+                            execution_id, status_code, replay_count, last_replay_execution_id,
+                            captured_at, last_replayed_at
+                     FROM captured_webhooks
+                     WHERE tenant_id = ?1
+                     ORDER BY captured_at DESC, id DESC LIMIT ?2",
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("list_captured_webhooks prepare: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![tid, lim], decode_captured_webhook_row)
+                .map_err(|e| EngineError::Storage(format!("list_captured_webhooks query: {e}")))?;
+            for r in rows {
+                out.push(
+                    r.map_err(|e| EngineError::Storage(format!("captured_webhook row: {e}")))?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches a single captured webhook envelope in the default tenant.
+    pub fn get_captured_webhook(
+        &self,
+        capture_id: &str,
+    ) -> Result<Option<CapturedWebhookRecord>, EngineError> {
+        self.get_captured_webhook_for_tenant(DEFAULT_TENANT_ID, capture_id)
+    }
+
+    /// Fetches a single captured webhook envelope scoped to `tenant_id`.
+    pub fn get_captured_webhook_for_tenant(
+        &self,
+        tenant_id: &str,
+        capture_id: &str,
+    ) -> Result<Option<CapturedWebhookRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        self.conn
+            .query_row(
+                "SELECT id, tenant_id, workflow_id, workflow_name, node_name,
+                        method, path, route_path, headers_json, query_json,
+                        raw_body, body_json, content_type, auth_mode, auth_verified,
+                        execution_id, status_code, replay_count, last_replay_execution_id,
+                        captured_at, last_replayed_at
+                 FROM captured_webhooks
+                 WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, capture_id],
+                decode_captured_webhook_row,
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_captured_webhook failed: {e}")))
+    }
+
+    /// Replays a captured historical webhook envelope in the default tenant against the latest
+    /// persisted (or explicitly overridden) workflow in either `--dry-run` or `--apply` mode.
+    pub fn replay_captured_webhook(
+        &self,
+        capture_id: &str,
+        workflow_override: Option<&Workflow>,
+        options: &ExecutionOptions,
+        dry_run: bool,
+    ) -> Result<WebhookReplayOutcome, EngineError> {
+        self.replay_captured_webhook_for_tenant(
+            DEFAULT_TENANT_ID,
+            capture_id,
+            workflow_override,
+            options,
+            dry_run,
+        )
+    }
+
+    /// Replays a captured historical webhook envelope scoped to `tenant_id`.
+    /// - When `dry_run == true`: executes deterministically in memory without persisting an
+    ///   execution record or incrementing `replay_count`, returning the full redacted preview.
+    /// - When `dry_run == false` (`--apply`): executes against the latest workflow, persists
+    ///   the new execution (`trigger_type = "webhook_replay"`), and updates `replay_count` and
+    ///   `last_replay_execution_id` in SQLite.
+    pub fn replay_captured_webhook_for_tenant(
+        &self,
+        tenant_id: &str,
+        capture_id: &str,
+        workflow_override: Option<&Workflow>,
+        options: &ExecutionOptions,
+        dry_run: bool,
+    ) -> Result<WebhookReplayOutcome, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let cap = self
+            .get_captured_webhook_for_tenant(tid, capture_id)?
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!("captured webhook '{capture_id}' not found"))
+            })?;
+
+        let wf = match workflow_override {
+            Some(w) => w.clone(),
+            None => {
+                let stored = self
+                    .get_workflow_for_tenant(tid, &cap.workflow_id)?
+                    .ok_or_else(|| {
+                        EngineError::InvalidWorkflow(format!(
+                            "workflow '{}' referenced by captured webhook '{}' not found in storage",
+                            cap.workflow_id, cap.id
+                        ))
+                    })?;
+                parse_workflow(&stored.json)?
+            }
+        };
+
+        // Reconstruct deterministic n8n webhook item from captured envelope
+        let mut headers_map = serde_json::Map::new();
+        for (k, v) in &cap.headers {
+            headers_map.insert(k.clone(), Value::String(v.clone()));
+        }
+        let mut query_map = serde_json::Map::new();
+        for (k, v) in &cap.query {
+            query_map.insert(k.clone(), Value::String(v.clone()));
+        }
+        let mut wh_item = serde_json::Map::new();
+        wh_item.insert("headers".to_string(), Value::Object(headers_map));
+        wh_item.insert("params".to_string(), Value::Object(serde_json::Map::new()));
+        wh_item.insert("query".to_string(), Value::Object(query_map));
+        wh_item.insert("body".to_string(), cap.body.clone());
+        wh_item.insert("rawBody".to_string(), Value::String(cap.raw_body.clone()));
+        wh_item.insert("webhookUrl".to_string(), Value::String(cap.path.clone()));
+        wh_item.insert(
+            "executionMode".to_string(),
+            Value::String(if dry_run {
+                "webhook_replay_dry_run".to_string()
+            } else {
+                "webhook_replay".to_string()
+            }),
+        );
+        wh_item.insert(
+            "replayedFromCaptureId".to_string(),
+            Value::String(cap.id.clone()),
+        );
+        let input_items = vec![Value::Object(wh_item)];
+
+        let mut replay_opts = options.clone();
+        replay_opts.execution_mode = if dry_run {
+            "webhook_replay_dry_run".to_string()
+        } else {
+            "webhook_replay".to_string()
+        };
+        let planned_exec_id = if dry_run {
+            format!("dryrun-{}", generate_execution_id())
+        } else {
+            generate_execution_id()
+        };
+        replay_opts.execution_id = Some(planned_exec_id.clone());
+
+        let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let t0 = Instant::now();
+        let exec_res = execute_workflow_capturing_failure(&wf, input_items, &replay_opts);
+        let duration_us = t0.elapsed().as_micros() as u64;
+        let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        let ext_list: Vec<String> = replay_opts
+            .secrets
+            .as_deref()
+            .map(SecretsManager::collect_redaction_values)
+            .unwrap_or_default();
+
+        match exec_res {
+            Ok(res) => {
+                let mut safe_outputs = redact_dlq_payload(
+                    &serde_json::to_value(&res.node_outputs).unwrap_or(Value::Null),
+                    &replay_opts.credentials,
+                );
+                let mut safe_trace = redact_dlq_payload(
+                    &serde_json::to_value(&res.trace).unwrap_or(Value::Null),
+                    &replay_opts.credentials,
+                );
+                if !ext_list.is_empty() {
+                    safe_outputs = redact_value_with_list(&safe_outputs, &ext_list);
+                    safe_trace = redact_value_with_list(&safe_trace, &ext_list);
+                }
+
+                let (persisted_exec_id, new_replay_count) = if dry_run {
+                    (None, cap.replay_count)
+                } else {
+                    let eid = self.record_execution_with_id_for_tenant(
+                        &planned_exec_id,
+                        tid,
+                        &cap.workflow_id,
+                        &wf.name,
+                        "webhook_replay",
+                        &started_at,
+                        &finished_at,
+                        duration_us,
+                        Ok(&res),
+                        &replay_opts.credentials,
+                        replay_opts.secrets.as_deref(),
+                    )?;
+                    let next_cnt = cap.replay_count.saturating_add(1);
+                    self.conn
+                        .execute(
+                            "UPDATE captured_webhooks
+                             SET replay_count = ?1, last_replay_execution_id = ?2, last_replayed_at = ?3
+                             WHERE tenant_id = ?4 AND id = ?5",
+                            params![next_cnt as i64, eid, finished_at, tid, cap.id],
+                        )
+                        .map_err(|e| {
+                            EngineError::Storage(format!(
+                                "replay_captured_webhook update failed: {e}"
+                            ))
+                        })?;
+                    (Some(eid), next_cnt)
+                };
+
+                Ok(WebhookReplayOutcome {
+                    capture_id: cap.id,
+                    workflow_id: cap.workflow_id,
+                    workflow_name: wf.name,
+                    dry_run,
+                    status: if dry_run {
+                        "dry_run_ok".to_string()
+                    } else {
+                        "replayed".to_string()
+                    },
+                    execution_id: persisted_exec_id,
+                    replay_count: new_replay_count,
+                    failed_node: None,
+                    error_message: None,
+                    webhook_response: res.webhook_response,
+                    node_outputs: safe_outputs,
+                    trace: safe_trace,
+                })
+            }
+            Err(snap) => {
+                let mut safe_err =
+                    redact_dlq_string(&snap.error.to_string(), &replay_opts.credentials);
+                let mut safe_outputs = redact_dlq_payload(
+                    &serde_json::to_value(&snap.partial_outputs).unwrap_or(Value::Null),
+                    &replay_opts.credentials,
+                );
+                let mut safe_trace = redact_dlq_payload(
+                    &serde_json::to_value(&snap.trace).unwrap_or(Value::Null),
+                    &replay_opts.credentials,
+                );
+                if !ext_list.is_empty() {
+                    safe_err = redact_string_with_list(&safe_err, &ext_list);
+                    safe_outputs = redact_value_with_list(&safe_outputs, &ext_list);
+                    safe_trace = redact_value_with_list(&safe_trace, &ext_list);
+                }
+
+                let (persisted_exec_id, new_replay_count) = if dry_run {
+                    (None, cap.replay_count)
+                } else {
+                    let eid = self.record_execution_with_id_for_tenant(
+                        &planned_exec_id,
+                        tid,
+                        &cap.workflow_id,
+                        &wf.name,
+                        "webhook_replay",
+                        &started_at,
+                        &finished_at,
+                        duration_us,
+                        Err(&safe_err),
+                        &replay_opts.credentials,
+                        replay_opts.secrets.as_deref(),
+                    )?;
+                    let next_cnt = cap.replay_count.saturating_add(1);
+                    self.conn
+                        .execute(
+                            "UPDATE captured_webhooks
+                             SET replay_count = ?1, last_replay_execution_id = ?2, last_replayed_at = ?3
+                             WHERE tenant_id = ?4 AND id = ?5",
+                            params![next_cnt as i64, eid, finished_at, tid, cap.id],
+                        )
+                        .map_err(|e| {
+                            EngineError::Storage(format!(
+                                "replay_captured_webhook update failed: {e}"
+                            ))
+                        })?;
+                    (Some(eid), next_cnt)
+                };
+
+                Ok(WebhookReplayOutcome {
+                    capture_id: cap.id,
+                    workflow_id: cap.workflow_id,
+                    workflow_name: wf.name,
+                    dry_run,
+                    status: if dry_run {
+                        "dry_run_error".to_string()
+                    } else {
+                        "error".to_string()
+                    },
+                    execution_id: persisted_exec_id,
+                    replay_count: new_replay_count,
+                    failed_node: snap.failed_node,
+                    error_message: Some(safe_err),
+                    webhook_response: None,
+                    node_outputs: safe_outputs,
+                    trace: safe_trace,
+                })
             }
         }
     }
@@ -3593,4 +4454,39 @@ fn generate_tag_id() -> String {
     let seq = TAG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = Utc::now().timestamp_micros();
     format!("tag-{ts}-{seq:04}")
+}
+
+fn generate_webhook_capture_id() -> String {
+    let seq = WEBHOOK_CAPTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = Utc::now().timestamp_micros();
+    format!("whcap-{ts}-{seq:04}")
+}
+
+fn decode_captured_webhook_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CapturedWebhookRecord> {
+    let headers_str: String = row.get(8)?;
+    let query_str: String = row.get(9)?;
+    let body_str: String = row.get(11)?;
+    Ok(CapturedWebhookRecord {
+        id: row.get(0)?,
+        tenant_id: row.get(1)?,
+        workflow_id: row.get(2)?,
+        workflow_name: row.get(3)?,
+        node_name: row.get(4)?,
+        method: row.get(5)?,
+        path: row.get(6)?,
+        route_path: row.get(7)?,
+        headers: serde_json::from_str(&headers_str).unwrap_or_default(),
+        query: serde_json::from_str(&query_str).unwrap_or_default(),
+        raw_body: row.get(10)?,
+        body: serde_json::from_str(&body_str).unwrap_or(Value::Null),
+        content_type: row.get(12)?,
+        auth_mode: row.get(13)?,
+        auth_verified: row.get::<_, i64>(14)? != 0,
+        execution_id: row.get(15)?,
+        status_code: row.get::<_, i64>(16)?.clamp(0, 999) as u16,
+        replay_count: row.get::<_, i64>(17)?.max(0) as u64,
+        last_replay_execution_id: row.get(18)?,
+        captured_at: row.get(19)?,
+        last_replayed_at: row.get(20)?,
+    })
 }

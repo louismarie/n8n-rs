@@ -10,6 +10,7 @@ name = "n8n-rs"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 n8n_rs-core = { path = "../n8n_rs-core" }
 serde_json.workspace = true

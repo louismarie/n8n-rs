@@ -1274,6 +1274,198 @@
       "category": "e2e-pass10",
       "description": "20-node flagship Enterprise RevOps suite: Stripe HMAC -> YAML -> XML -> SplitOut -> Code ARR -> Switch -> OAuth2 401 refresh CRM + Redis RESP3 + AWS S3 SigV4 -> Merge -> SQLite -> Summarize -> Handlebars -> Slack -> Respond",
       "fixture": "fixtures/212_e2e_20node_enterprise_revops_oauth2_hmac_xml_yaml_redis_s3.json"
+    },
+    {
+      "id": "213_sse_live_execution_event_stream_lifecycle",
+      "category": "sse-stream",
+      "description": "Live webhook execution streamed via GET /api/v1/executions/{id}/stream emitting exact started/node/finished SSE frames",
+      "fixture": "fixtures/213_sse_live_execution_event_stream_lifecycle.json"
+    },
+    {
+      "id": "214_sse_stream_last_event_id_resume",
+      "category": "sse-stream",
+      "description": "SSE stream resume via Last-Event-ID header and lastEventId query parameter returns strictly seq > N with zero duplicates",
+      "fixture": "fixtures/214_sse_stream_last_event_id_resume.json"
+    },
+    {
+      "id": "215_sse_stream_execution_error_lifecycle",
+      "category": "sse-stream",
+      "description": "Failing workflow emits execution.started -> node events -> terminal execution.error SSE frame",
+      "fixture": "fixtures/215_sse_stream_execution_error_lifecycle.json"
+    },
+    {
+      "id": "216_sse_stream_strict_secret_redaction",
+      "category": "sse-stream",
+      "description": "SSE stream strictly redacts decrypted credentials, Bearer tokens, and resolved external secrets from all frames",
+      "fixture": "fixtures/216_sse_stream_strict_secret_redaction.json"
+    },
+    {
+      "id": "217_sse_stream_tenant_isolation_and_scope_rbac",
+      "category": "sse-stream",
+      "description": "SSE stream enforces X-N8N-API-KEY execution:read scope (403 on missing scope) and strict cross-tenant 404 isolation",
+      "fixture": "fixtures/217_sse_stream_tenant_isolation_and_scope_rbac.json"
+    },
+    {
+      "id": "218_sse_stream_retry_execution_continuity",
+      "category": "sse-stream",
+      "description": "Retried execution via POST /api/v1/executions/{id}/retry exposes its own complete SSE execution event stream",
+      "fixture": "fixtures/218_sse_stream_retry_execution_continuity.json"
+    },
+    {
+      "id": "219_webhook_capture_list_and_inspect_redacted_auth",
+      "category": "webhook-replay",
+      "description": "Incoming webhook envelope is persisted with strictly redacted Authorization, X-Api-Key, Cookie, and query api_key",
+      "fixture": "fixtures/219_webhook_capture_list_and_inspect_redacted_auth.json"
+    },
+    {
+      "id": "220_webhook_replay_dry_run_vs_apply_updated_workflow",
+      "category": "webhook-replay",
+      "description": "Captured webhook replays deterministically against an updated v2 workflow in dry-run (no mutation) then apply mode",
+      "fixture": "fixtures/220_webhook_replay_dry_run_vs_apply_updated_workflow.json"
+    },
+    {
+      "id": "221_webhook_capture_header_auth_redacted_replay",
+      "category": "webhook-replay",
+      "description": "HeaderAuth-protected webhook captures verified request with redacted secret header and replays cleanly",
+      "fixture": "fixtures/221_webhook_capture_header_auth_redacted_replay.json"
+    },
+    {
+      "id": "222_webhook_capture_failed_execution_and_replay_recovery",
+      "category": "webhook-replay",
+      "description": "Failed webhook execution is captured and recovers cleanly once workflow bug is patched and replayed",
+      "fixture": "fixtures/222_webhook_capture_failed_execution_and_replay_recovery.json"
+    },
+    {
+      "id": "223_webhook_capture_tenant_isolation_and_pagination",
+      "category": "webhook-replay",
+      "description": "Captured webhook list supports cursor pagination and strict cross-tenant 404 isolation on inspect and replay",
+      "fixture": "fixtures/223_webhook_capture_tenant_isolation_and_pagination.json"
+    },
+    {
+      "id": "224_webhook_capture_multiple_replays_counter_tracking",
+      "category": "webhook-replay",
+      "description": "Sequential apply replays increment replay_count deterministically (0 -> 1 -> 2) and persist last_replay_execution_id",
+      "fixture": "fixtures/224_webhook_capture_multiple_replays_counter_tracking.json"
+    },
+    {
+      "id": "225_secrets_env_provider_and_expr_interpolation",
+      "category": "secrets",
+      "description": "External secrets {{$secrets.env.API_KEY}} and ={{ $secrets.env.REGION }} deliver on wire while staying redacted in HTTP logs",
+      "fixture": "fixtures/225_secrets_env_provider_and_expr_interpolation.json"
+    },
+    {
+      "id": "226_secrets_vault_kv2_live_http_client_and_ttl_cache",
+      "category": "secrets",
+      "description": "Pure-Rust HashiCorp Vault KV v2 HTTP client resolves data.data, enforces TTL cache hits/evictions, and redacts tokens",
+      "fixture": "fixtures/226_secrets_vault_kv2_live_http_client_and_ttl_cache.json"
+    },
+    {
+      "id": "227_secrets_vault_kv2_nested_path_and_hash_field",
+      "category": "secrets",
+      "description": "Vault KV v2 resolves explicit path#field and nested subpath objects while surfacing clean 404 errors without token leak",
+      "fixture": "fixtures/227_secrets_vault_kv2_nested_path_and_hash_field.json"
+    },
+    {
+      "id": "228_secrets_aws_secrets_manager_sigv4_live_mock",
+      "category": "secrets",
+      "description": "Pure-Rust AWS Secrets Manager SigV4 client passes live AWS4-HMAC-SHA256 verification for plain, JSON, and binary secrets",
+      "fixture": "fixtures/228_secrets_aws_secrets_manager_sigv4_live_mock.json"
+    },
+    {
+      "id": "229_secrets_aws_sigv4_ttl_cache_hit_and_expiry",
+      "category": "secrets",
+      "description": "AWS Secrets Manager SigV4 client serves repeated lookups from TTL cache and re-signs cleanly after expiry",
+      "fixture": "fixtures/229_secrets_aws_sigv4_ttl_cache_hit_and_expiry.json"
+    },
+    {
+      "id": "230_secrets_workflow_vault_aws_env_wire_delivery_zero_leak",
+      "category": "secrets",
+      "description": "Live workflow resolves Vault KV v2 + env secrets on the wire while guaranteeing zero secret leak in SSE frames and captures",
+      "fixture": "fixtures/230_secrets_workflow_vault_aws_env_wire_delivery_zero_leak.json"
+    },
+    {
+      "id": "231_secrets_rotate_atomic_multitenant_and_wrong_key_rollback",
+      "category": "secrets",
+      "description": "Atomic SQLite credential envelope rotation re-encrypts all tenants with fresh nonces and rolls back completely on wrong old key",
+      "fixture": "fixtures/231_secrets_rotate_atomic_multitenant_and_wrong_key_rollback.json"
+    },
+    {
+      "id": "232_secrets_rotate_live_server_zero_downtime_api",
+      "category": "secrets",
+      "description": "Live POST /api/v1/secrets/rotate rejects wrong key (400 rollback), hot-swaps server cipher on valid key (200), and serves rotated credential immediately",
+      "fixture": "fixtures/232_secrets_rotate_live_server_zero_downtime_api.json"
+    },
+    {
+      "id": "233_schedule_6field_seconds_named_days_months_and_macros",
+      "category": "schedule-engine",
+      "description": "6-field seconds cron, named day/month ranges (MON-FRI, FRI-SUN, JAN-DEC), and @hourly/@daily/@weekly/@monthly macros",
+      "fixture": "fixtures/233_schedule_6field_seconds_named_days_months_and_macros.json"
+    },
+    {
+      "id": "234_schedule_dst_spring_forward_gap_adjustment",
+      "category": "schedule-engine",
+      "description": "DST spring-forward nonexistent wall times in America/New_York and Europe/Paris shift deterministically to gap exit with dst_adjusted=true",
+      "fixture": "fixtures/234_schedule_dst_spring_forward_gap_adjustment.json"
+    },
+    {
+      "id": "235_schedule_dst_fall_back_zero_double_fire",
+      "category": "schedule-engine",
+      "description": "DST fall-back repeated wall times in America/New_York and Europe/Paris fire strictly once per day with zero double-fire",
+      "fixture": "fixtures/235_schedule_dst_fall_back_zero_double_fire.json"
+    },
+    {
+      "id": "236_schedule_fixed_offsets_southern_hemisphere_and_leap_year",
+      "category": "schedule-engine",
+      "description": "Fixed UTC offsets (+05:30, -04:00), Australia/Sydney DST, Feb 29 leap-year search, and malformed cron/timezone rejection",
+      "fixture": "fixtures/236_schedule_fixed_offsets_southern_hemisphere_and_leap_year.json"
+    },
+    {
+      "id": "237_schedule_misfire_policies_skip_run_once_catch_up",
+      "category": "schedule-engine",
+      "description": "Misfire recovery policies skip, run-once (coalesce latest), and catch-up (bounded max_catch_up cap) satisfy exact conservation invariants",
+      "fixture": "fixtures/237_schedule_misfire_policies_skip_run_once_catch_up.json"
+    },
+    {
+      "id": "238_schedule_live_server_cron_misfire_ticks",
+      "category": "schedule-engine",
+      "description": "Live WebhookServer cron scheduler honors timezone and misfirePolicy (skip, run-once, bounded catch-up) persisting exact executions",
+      "fixture": "fixtures/238_schedule_live_server_cron_misfire_ticks.json"
+    },
+    {
+      "id": "239_schedule_api_v1_next_and_trigger_node_dst_misfire",
+      "category": "schedule-engine",
+      "description": "Live POST /api/v1/schedules/next endpoint computes DST-aware occurrences and misfire recovery plans over HTTP",
+      "fixture": "fixtures/239_schedule_api_v1_next_and_trigger_node_dst_misfire.json"
+    },
+    {
+      "id": "240_e2e_pass11_sse_stream_external_secrets_webhook_replay",
+      "category": "e2e-pass11",
+      "description": "End-to-end Pass 11 SaaS suite: Vault KV v2 + env secrets -> webhook capture -> SSE stream + Last-Event-ID resume -> PUT upgrade -> dry-run & apply replay",
+      "fixture": "fixtures/240_e2e_pass11_sse_stream_external_secrets_webhook_replay.json"
+    },
+    {
+      "id": "241_e2e_pass11_zero_downtime_key_rotation_saas_billing",
+      "category": "e2e-pass11",
+      "description": "Zero-downtime SaaS billing server rotates master key across two tenants via API and continues serving authenticated webhooks + SSE",
+      "fixture": "fixtures/241_e2e_pass11_zero_downtime_key_rotation_saas_billing.json"
+    },
+    {
+      "id": "242_e2e_pass11_cron_dst_misfire_reporting_pipeline",
+      "category": "e2e-pass11",
+      "description": "Multi-node scheduled reporting pipeline combining DST scheduleTrigger (nextCount + misfirePolicy) -> Set -> Template -> EmailSend",
+      "fixture": "fixtures/242_e2e_pass11_cron_dst_misfire_reporting_pipeline.json"
+    },
+    {
+      "id": "243_e2e_pass11_vault_env_secrets_sqlite_yaml_etl_pipeline",
+      "category": "e2e-pass11",
+      "description": "Enterprise ETL combining Vault KV v2 + env secrets -> HTTP enrichment -> SQLite ledger -> YAML export with strict HTTP log redaction",
+      "fixture": "fixtures/243_e2e_pass11_vault_env_secrets_sqlite_yaml_etl_pipeline.json"
+    },
+    {
+      "id": "244_e2e_pass11_full_control_plane_sse_replay_rotate_schedule_audit",
+      "category": "e2e-pass11",
+      "description": "Flagship Pass 11 control-plane suite: X-N8N-API-KEY + secrets rotate + schedule next (DST/misfire) + webhook capture + SSE stream/resume + replay + audit + /metrics",
+      "fixture": "fixtures/244_e2e_pass11_full_control_plane_sse_replay_rotate_schedule_audit.json"
     }
   ]
 }

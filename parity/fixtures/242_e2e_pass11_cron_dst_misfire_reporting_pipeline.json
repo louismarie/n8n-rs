@@ -1,0 +1,147 @@
+{
+  "workflow": {
+    "name": "DST Misfire Digest Pipeline",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Schedule",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "parameters": {
+          "cronExpression": "30 2 * * *",
+          "timezone": "America/New_York",
+          "nextCount": 2,
+          "misfirePolicy": "catch-up",
+          "maxCatchUp": 2,
+          "lastRun": "2026-03-05T00:00:00Z"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Summary",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "includeOtherFields": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "tz",
+                "value": "={{ $json.timezone }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "nextFirstUtc",
+                "value": "={{ $json.nextOccurrences[0].utc_rfc3339 }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "dstAdjusted",
+                "value": "={{ $json.nextOccurrences[0].dst_adjusted }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a4",
+                "name": "missedTotal",
+                "value": "={{ $json.misfire.missed_total }}",
+                "type": "number"
+              },
+              {
+                "id": "a5",
+                "name": "toFireCount",
+                "value": "={{ $json.misfire.to_fire.length }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Render",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "template": "TZ={{tz}} NEXT={{nextFirstUtc}} ADJ={{dstAdjusted}} MISSED={{missedTotal}} FIRE={{toFireCount}}",
+          "destinationKey": "digest"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Notify",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "ops@example.test",
+          "toEmail": "oncall@example.test",
+          "subject": "Cron Digest",
+          "text": "={{ $json.digest }}"
+        }
+      }
+    ],
+    "connections": {
+      "Schedule": {
+        "main": [
+          [
+            {
+              "node": "Summary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Summary": {
+        "main": [
+          [
+            {
+              "node": "Render",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Render": {
+        "main": [
+          [
+            {
+              "node": "Notify",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "timestamp": "2026-03-08T06:00:00Z"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Summary": [
+        [
+          {
+            "tz": "America/New_York",
+            "nextFirstUtc": "2026-03-08T07:00:00Z",
+            "dstAdjusted": true,
+            "missedTotal": 3,
+            "toFireCount": 2
+          }
+        ]
+      ]
+    },
+    "sent_emails": [
+      {
+        "from": "ops@example.test",
+        "to": [
+          "oncall@example.test"
+        ],
+        "subject": "Cron Digest",
+        "text_contains": "TZ=America/New_York NEXT=2026-03-08T07:00:00Z ADJ=true MISSED=3 FIRE=2"
+      }
+    ]
+  }
+}

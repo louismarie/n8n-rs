@@ -1,0 +1,162 @@
+{
+  "api_keys": [
+    {
+      "key": "key_alpha_read_217",
+      "tenant_id": "alpha",
+      "role": "viewer",
+      "subject": "a-ro",
+      "scopes": [
+        "execution:read"
+      ]
+    },
+    {
+      "key": "key_alpha_noscope_217",
+      "tenant_id": "alpha",
+      "role": "viewer",
+      "subject": "a-no",
+      "scopes": [
+        "tag:read"
+      ]
+    },
+    {
+      "key": "key_beta_admin_217",
+      "tenant_id": "beta",
+      "role": "admin",
+      "subject": "b-adm",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "alpha": [
+      {
+        "id": "wf-p11-sse-basic",
+        "name": "Pass 11 SSE Basic",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "sse-basic"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Enrich",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "orderId",
+                    "value": "={{ $json.body.orderId }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "doubled",
+                    "value": "={{ $json.body.qty * 2 }}",
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { ok: true, orderId: $json.orderId, doubled: $json.doubled } }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Enrich",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Enrich": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/alpha/sse-basic",
+      "body": {
+        "orderId": "ORD-217",
+        "qty": 2
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "EID": "x-execution-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "key_alpha_read_217"
+      },
+      "expected_status": 200,
+      "expected_sse_ids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "key_alpha_noscope_217"
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "key_beta_admin_217"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/exec-does-not-exist/stream",
+      "headers": {
+        "X-N8N-API-KEY": "key_alpha_read_217"
+      },
+      "expected_status": 404
+    }
+  ]
+}

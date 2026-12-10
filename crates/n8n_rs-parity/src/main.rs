@@ -8,12 +8,13 @@ use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConf
 use n8n_rs_core::{
     build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
     debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
-    execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
-    validate_workflow, ApiKeySpec, CredentialCipher, CredentialRecord, DebugOptions,
-    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
-    MultipartOutPart, QueueConfig, ResilienceController, ServerConfig, Storage, TenantApiToken,
-    TenantRole, WebhookRateLimitConfig, WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY,
-    DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+    execute_workflow_capturing_failure, execute_workflow_with_options, parse_sse_frames,
+    profile_workflow, validate_workflow, verify_aws_v4_authorization, ApiKeySpec, CredentialCipher,
+    CredentialRecord, CronSchedule, DebugOptions, EnvSecretsConfig, ExecutionOptions,
+    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MisfirePolicy,
+    MultipartOutPart, QueueConfig, ResilienceController, ScheduleTimezone, SecretsConfig,
+    SecretsManager, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookRateLimitConfig,
+    WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -183,6 +184,8 @@ struct LiveWebhookRequestSpec {
     #[serde(default)]
     advance_resilience_clock_ms: Option<u64>,
     #[serde(default)]
+    advance_secrets_clock_ms: Option<u64>,
+    #[serde(default)]
     follow_redirects: Option<bool>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
@@ -214,6 +217,10 @@ struct LiveWebhookRequestSpec {
     #[serde(default)]
     expected_json_eq: BTreeMap<String, Value>,
     #[serde(default)]
+    expected_sse_events: Vec<String>,
+    #[serde(default)]
+    expected_sse_ids: Vec<u64>,
+    #[serde(default)]
     capture_json: BTreeMap<String, String>,
     #[serde(default)]
     capture_header: BTreeMap<String, String>,
@@ -222,6 +229,8 @@ struct LiveWebhookRequestSpec {
 #[derive(Debug, Deserialize)]
 struct CronTickSpec {
     timestamp: String,
+    #[serde(default)]
+    last_run: Option<String>,
     #[serde(default)]
     dry_run: bool,
     expected_triggered: Vec<String>,
@@ -864,6 +873,7 @@ fn eval_live_server_fixture(
             "tenant_workflows",
             "tenant_credentials",
             "encrypted_credentials",
+            "secrets_config",
             "live_webhook_requests",
         ] {
             if let Some(val) = fixture.get_mut(key) {
@@ -985,6 +995,21 @@ fn eval_live_server_fixture(
         .map(String::from)
         .or_else(|| enc_creds_opt.as_ref().map(|c| c.encryption_key.clone()));
 
+    let secrets_mgr: Option<Arc<SecretsManager>> = if let Some(sv) = fixture.get("secrets_config") {
+        let mut sc: SecretsConfig = serde_json::from_value(sv.clone())?;
+        sc.http_security_policy.ssrf_protection = false;
+        let mgr = Arc::new(SecretsManager::new(sc));
+        if let Some(init_ms) = fixture
+            .get("server_secrets_clock_ms")
+            .and_then(Value::as_u64)
+        {
+            mgr.set_clock_ms(Some(init_ms));
+        }
+        Some(mgr)
+    } else {
+        None
+    };
+
     let is_multi_tenant = !tenant_tokens.is_empty() || !api_keys.is_empty();
     let server = WebhookServer::start(ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -995,6 +1020,7 @@ fn eval_live_server_fixture(
         tenant_tokens,
         api_keys,
         resilience: Some(Arc::clone(&resilience)),
+        secrets: secrets_mgr.clone(),
         db_path: None,
         encryption_key,
         enable_cron_runner: false,
@@ -1036,6 +1062,11 @@ fn eval_live_server_fixture(
         }
         if let Some(adv_ms) = req_spec.advance_resilience_clock_ms {
             resilience.advance_clock_ms(adv_ms);
+        }
+        if let Some(adv_ms) = req_spec.advance_secrets_clock_ms {
+            if let Some(ref mgr) = secrets_mgr {
+                mgr.advance_clock_ms(adv_ms);
+            }
         }
         let apply_vars_str = |s: &str, vars: &BTreeMap<String, String>| -> String {
             let mut out = s.to_string();
@@ -1272,6 +1303,38 @@ fn eval_live_server_fixture(
                 ));
             }
         }
+        if !req_spec.expected_sse_events.is_empty() || !req_spec.expected_sse_ids.is_empty() {
+            let frames = parse_sse_frames(&resp.body_text);
+            if !req_spec.expected_sse_events.is_empty() {
+                let actual_ev: Vec<String> =
+                    frames.iter().filter_map(|f| f.event.clone()).collect();
+                if actual_ev != req_spec.expected_sse_events {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "live webhook req {idx} SSE events mismatch: expected {:?}, got {:?}",
+                            req_spec.expected_sse_events, actual_ev
+                        ),
+                    ));
+                }
+            }
+            if !req_spec.expected_sse_ids.is_empty() {
+                let actual_ids: Vec<u64> = frames.iter().filter_map(|f| f.id).collect();
+                if actual_ids != req_spec.expected_sse_ids {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "live webhook req {idx} SSE ids mismatch: expected {:?}, got {:?}",
+                            req_spec.expected_sse_ids, actual_ids
+                        ),
+                    ));
+                }
+            }
+        }
         for (dot_path, expected_val) in &req_spec.expected_json_eq {
             let actual_val = resolve_dot_path(&resp.body_json, dot_path);
             let mut exp_resolved = expected_val.clone();
@@ -1467,7 +1530,12 @@ fn eval_cron_scheduler_fixture(
     let mut total_triggered_live = 0usize;
     for (idx, tick) in ticks.iter().enumerate() {
         let dt = chrono::DateTime::parse_from_rfc3339(&tick.timestamp)?.with_timezone(&chrono::Utc);
-        let report = server.run_cron_tick_at(dt, tick.dry_run)?;
+        let report = if let Some(ref lr_str) = tick.last_run {
+            let lr = chrono::DateTime::parse_from_rfc3339(lr_str)?.with_timezone(&chrono::Utc);
+            server.run_cron_tick_with_misfire(lr, dt, tick.dry_run)?
+        } else {
+            server.run_cron_tick_at(dt, tick.dry_run)?
+        };
         if report.triggered_workflows != tick.expected_triggered {
             server.shutdown();
             return Ok((
@@ -1559,6 +1627,12 @@ fn eval_queue_scenario_fixture(
     let mut ok_ids = Vec::new();
     for i in 0..4usize {
         let mut opts = ExecutionOptions::default();
+
+        if let Some(sc_val) = fixture.get("secrets_config") {
+            let mut sc: SecretsConfig = serde_json::from_value(sc_val.clone())?;
+            sc.http_security_policy.ssrf_protection = false;
+            opts.secrets = Some(Arc::new(SecretsManager::new(sc)));
+        }
         opts.vars.insert("fail_step".into(), Value::Bool(false));
         let eid = queue.enqueue(
             &wf_id,
@@ -2022,6 +2096,12 @@ fn eval_debugger_scenario_fixture(
     let scenario = &fixture["debugger_scenario"];
 
     let mut opts = ExecutionOptions::default();
+
+    if let Some(sc_val) = fixture.get("secrets_config") {
+        let mut sc: SecretsConfig = serde_json::from_value(sc_val.clone())?;
+        sc.http_security_policy.ssrf_protection = false;
+        opts.secrets = Some(Arc::new(SecretsManager::new(sc)));
+    }
     let mut zero_leak_secrets: Vec<String> = Vec::new();
     if let Some(cred_val) = fixture.get("encrypted_credentials") {
         let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
@@ -3054,7 +3134,559 @@ fn eval_resilience_scenario_fixture(
     ))
 }
 
+fn eval_secrets_rotation_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    // Optional Vault / AWS Secrets Manager live mock HTTP server (with optional SigV4 verification!)
+    let mut mock_hits_arc: Option<Arc<Mutex<usize>>> = None;
+    let mock_handle = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_reqs = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let server = spawn_mock_http_server(routes, expected_reqs)?;
+        for key in ["secrets_rotation_scenario", "secrets_config"] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
+        }
+        Some((server.captured, server.handle))
+    } else if let Some(aws_mock) = fixture.get("mock_aws_secrets") {
+        let akid = aws_mock["access_key_id"]
+            .as_str()
+            .unwrap_or("DEMOAKID")
+            .to_string();
+        let skey = aws_mock["secret_access_key"]
+            .as_str()
+            .unwrap_or("DEMOSECRET")
+            .to_string();
+        let secrets_map: BTreeMap<String, Value> =
+            serde_json::from_value(aws_mock["secrets"].clone())?;
+        let expected_reqs = aws_mock
+            .get("expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(1);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let hits = Arc::new(Mutex::new(0usize));
+        let hits_bg = Arc::clone(&hits);
+        mock_hits_arc = Some(hits);
+        let h = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for _ in 0..expected_reqs {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            break s;
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hend = None;
+                let mut clen = 0usize;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hend.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hend = Some(pos);
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            for l in head.split("\r\n") {
+                                if let Some((k, v)) = l.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(p) = hend {
+                        if raw.len() >= p + 4 + clen {
+                            break;
+                        }
+                    }
+                }
+                let p = hend.unwrap_or(raw.len());
+                let head = String::from_utf8_lossy(&raw[..p]).to_string();
+                let body = String::from_utf8_lossy(&raw[(p + 4).min(raw.len())..]).to_string();
+                let mut lines = head.lines();
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("POST");
+                let path = parts.next().unwrap_or("/");
+                let mut hdrs = BTreeMap::new();
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                if let Ok(mut g) = hits_bg.lock() {
+                    *g += 1;
+                }
+                let target_ok = hdrs.get("x-amz-target").map(String::as_str)
+                    == Some("secretsmanager.GetSecretValue");
+                let sig_ok = verify_aws_v4_authorization(
+                    method,
+                    path,
+                    &[],
+                    &hdrs,
+                    body.as_bytes(),
+                    &akid,
+                    &skey,
+                )
+                .unwrap_or(false);
+                let (st, resp_body) = if !target_ok || !sig_ok {
+                    (
+                        403,
+                        json!({"__type": "InvalidSignatureException"}).to_string(),
+                    )
+                } else {
+                    let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let sid = parsed.get("SecretId").and_then(Value::as_str).unwrap_or("");
+                    match secrets_map.get(sid) {
+                        Some(v) => (200, v.to_string()),
+                        None => (
+                            404,
+                            json!({"__type": "ResourceNotFoundException"}).to_string(),
+                        ),
+                    }
+                };
+                let reason = if st == 200 { "OK" } else { "Error" };
+                let resp = format!(
+                    "HTTP/1.1 {st} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        for key in ["secrets_rotation_scenario", "secrets_config"] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_AWS_SECRETS_URL}}", &base_url);
+            }
+        }
+        Some((Arc::new(Mutex::new(Vec::new())), h))
+    } else {
+        None
+    };
+
+    let scen = &fixture["secrets_rotation_scenario"];
+    let mut checks = 0usize;
+
+    // 1. Optional SecretsManager TTL cache & provider resolution assertions
+    if let Some(sc_val) = fixture.get("secrets_config") {
+        let mut sc: SecretsConfig = serde_json::from_value(sc_val.clone())?;
+        sc.http_security_policy.ssrf_protection = false;
+        let mgr = SecretsManager::new(sc);
+        mgr.set_clock_ms(Some(1_000_000));
+        if let Some(lookups) = scen.get("lookups").and_then(Value::as_array) {
+            for (i, lk) in lookups.iter().enumerate() {
+                if let Some(adv) = lk.get("advance_ms").and_then(Value::as_u64) {
+                    mgr.advance_clock_ms(adv);
+                }
+                let prov = lk["provider"].as_str().unwrap_or("");
+                let key = lk["key"].as_str().unwrap_or("");
+                let res = mgr.resolve(prov, key);
+                if let Some(exp_err) = lk.get("expect_error_contains").and_then(Value::as_str) {
+                    match res {
+                        Ok(v) => {
+                            return Ok((
+                                false,
+                                checks,
+                                format!("lookup {i} expected error '{exp_err}', got {v}"),
+                            ));
+                        }
+                        Err(e) if !e.to_string().contains(exp_err) => {
+                            return Ok((
+                                false,
+                                checks,
+                                format!("lookup {i} error '{e}' did not contain '{exp_err}'"),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                } else {
+                    let val = res?;
+                    if let Some(exp_v) = lk.get("expected_value") {
+                        if &val != exp_v {
+                            return Ok((
+                                false,
+                                checks,
+                                format!("lookup {i} ({prov}.{key}) mismatch: expected {exp_v}, got {val}"),
+                            ));
+                        }
+                    }
+                }
+                checks += 1;
+            }
+        }
+        let stats = mgr.stats();
+        if let Some(eh) = scen.get("expected_cache_hits").and_then(Value::as_u64) {
+            if stats.hits != eh {
+                return Ok((
+                    false,
+                    checks,
+                    format!("cache hits mismatch: expected {eh}, got {}", stats.hits),
+                ));
+            }
+        }
+        if let Some(em) = scen.get("expected_cache_misses").and_then(Value::as_u64) {
+            if stats.misses != em {
+                return Ok((
+                    false,
+                    checks,
+                    format!("cache misses mismatch: expected {em}, got {}", stats.misses),
+                ));
+            }
+        }
+        if let Some(ep) = scen.get("expected_provider_calls").and_then(Value::as_u64) {
+            if stats.provider_calls != ep {
+                return Ok((
+                    false,
+                    checks,
+                    format!(
+                        "provider_calls mismatch: expected {ep}, got {}",
+                        stats.provider_calls
+                    ),
+                ));
+            }
+        }
+        if let Some(ee) = scen.get("expected_evictions").and_then(Value::as_u64) {
+            if stats.expired_evictions != ee {
+                return Ok((
+                    false,
+                    checks,
+                    format!(
+                        "expired_evictions mismatch: expected {ee}, got {}",
+                        stats.expired_evictions
+                    ),
+                ));
+            }
+        }
+        if let Some(sample) = scen.get("redact_sample").and_then(Value::as_str) {
+            let cleaned = mgr.redact_str(sample);
+            if let Some(forbid) = scen
+                .get("assert_redacted_secrets")
+                .and_then(Value::as_array)
+            {
+                for s in forbid.iter().filter_map(Value::as_str) {
+                    if cleaned.contains(s) {
+                        return Ok((
+                            false,
+                            checks,
+                            format!("redacted sample leaked secret '{s}'"),
+                        ));
+                    }
+                }
+            }
+            checks += 1;
+        }
+    }
+
+    // 2. Optional SQLite atomic key rotation & wrong-key rollback assertions
+    if let Some(rot) = scen.get("key_rotation") {
+        let storage = Storage::open_in_memory()?;
+        let old_key = rot["old_key"].as_str().unwrap_or("");
+        let new_key = rot["new_key"].as_str().unwrap_or("");
+        let old_c = CredentialCipher::from_passphrase(old_key)?;
+        let new_c = CredentialCipher::from_passphrase(new_key)?;
+        let creds = rot["credentials"]
+            .as_array()
+            .ok_or("key_rotation missing credentials array")?;
+        for c in creds {
+            let tid = c
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            storage.save_credential_for_tenant(
+                tid,
+                &old_c,
+                c["id"].as_str().unwrap_or("c"),
+                c["name"].as_str().unwrap_or("n"),
+                c["cred_type"].as_str().unwrap_or("httpBearerAuth"),
+                &c["data"],
+            )?;
+        }
+        let mut snapshots = Vec::new();
+        for c in creds {
+            let tid = c
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let id = c["id"].as_str().unwrap_or("c");
+            snapshots.push((
+                tid.to_string(),
+                id.to_string(),
+                storage.raw_credential_ciphertext_for_tenant(tid, id)?,
+            ));
+        }
+
+        if let Some(wrong_key) = rot.get("wrong_old_key").and_then(Value::as_str) {
+            let wrong_c = CredentialCipher::from_passphrase(wrong_key)?;
+            if storage.rotate_credentials_atomic(&wrong_c, &new_c).is_ok() {
+                return Ok((false, checks, "wrong old key unexpectedly succeeded".into()));
+            }
+            for (tid, id, before) in &snapshots {
+                let after = storage.raw_credential_ciphertext_for_tenant(tid, id)?;
+                if &after != before {
+                    return Ok((
+                        false,
+                        checks,
+                        format!("rollback failed: ciphertext changed for {tid}/{id}"),
+                    ));
+                }
+            }
+            checks += 1;
+        }
+
+        let report = storage.rotate_credentials_atomic(&old_c, &new_c)?;
+        if report.rotated_count != creds.len() || !report.verified {
+            return Ok((
+                false,
+                checks,
+                format!("rotation report mismatch: {report:?}"),
+            ));
+        }
+        for (i, c) in creds.iter().enumerate() {
+            let tid = c
+                .get("tenant_id")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let id = c["id"].as_str().unwrap_or("c");
+            if storage.load_credential_for_tenant(tid, &old_c, id).is_ok() {
+                return Ok((
+                    false,
+                    checks,
+                    format!("old key still decrypted {tid}/{id} after rotation"),
+                ));
+            }
+            let loaded = storage
+                .load_credential_for_tenant(tid, &new_c, id)?
+                .ok_or("missing credential after rotation")?;
+            if loaded.data != c["data"] {
+                return Ok((
+                    false,
+                    checks,
+                    format!("decrypted data mismatch after rotation for {tid}/{id}"),
+                ));
+            }
+            let after_raw = storage.raw_credential_ciphertext_for_tenant(tid, id)?;
+            if after_raw == snapshots[i].2 {
+                return Ok((
+                    false,
+                    checks,
+                    format!("nonce/ciphertext unchanged after rotation for {tid}/{id}"),
+                ));
+            }
+        }
+        checks += creds.len();
+    }
+
+    if let Some((_cap, h)) = mock_handle {
+        let _ = h.join();
+    }
+    if let Some(hm) = mock_hits_arc {
+        if let Some(exp_hits) = fixture
+            .get("mock_aws_secrets")
+            .and_then(|m| m.get("expected_count"))
+            .and_then(Value::as_u64)
+        {
+            let got = hm.lock().map(|g| *g).unwrap_or(0) as u64;
+            if got != exp_hits {
+                return Ok((
+                    false,
+                    checks,
+                    format!("mock AWS SigV4 server expected {exp_hits} calls, got {got}"),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        checks,
+        format!("{checks} external-secrets / atomic key-rotation assertion(s) verified"),
+    ))
+}
+
+fn eval_schedule_engine_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let scen = &fixture["schedule_engine_scenario"];
+    let cases = scen
+        .get("cases")
+        .and_then(Value::as_array)
+        .ok_or("schedule_engine_scenario missing 'cases' array")?;
+
+    let mut verified = 0usize;
+    for (idx, c) in cases.iter().enumerate() {
+        let cron_str = c["cron"].as_str().unwrap_or("");
+        let tz_str = c.get("timezone").and_then(Value::as_str).unwrap_or("UTC");
+
+        if let Some(exp_err) = c.get("expect_error_contains").and_then(Value::as_str) {
+            let res = CronSchedule::parse(cron_str).and_then(|_| ScheduleTimezone::parse(tz_str));
+            match res {
+                Ok(_) => {
+                    return Ok((
+                        false,
+                        idx,
+                        format!("schedule case {idx} expected error '{exp_err}', got Ok"),
+                    ));
+                }
+                Err(e) if !e.to_string().contains(exp_err) => {
+                    return Ok((
+                        false,
+                        idx,
+                        format!("schedule case {idx} error '{e}' did not contain '{exp_err}'"),
+                    ));
+                }
+                Err(_) => {
+                    verified += 1;
+                    continue;
+                }
+            }
+        }
+
+        let sched = CronSchedule::parse(cron_str)?;
+        let tz = ScheduleTimezone::parse(tz_str)?;
+
+        if let Some(from_str) = c.get("from").and_then(Value::as_str) {
+            let from_dt =
+                chrono::DateTime::parse_from_rfc3339(from_str)?.with_timezone(&chrono::Utc);
+            let count = c.get("count").and_then(Value::as_u64).unwrap_or(3) as usize;
+            let occs = sched.next_n(from_dt, count, &tz)?;
+
+            if let Some(exp_utc) = c.get("expected_utc").and_then(Value::as_array) {
+                let actual: Vec<&str> = occs.iter().map(|o| o.utc_rfc3339.as_str()).collect();
+                let exp: Vec<&str> = exp_utc.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "schedule case {idx} UTC mismatch: expected {exp:?}, got {actual:?}"
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_local) = c.get("expected_local").and_then(Value::as_array) {
+                let actual: Vec<&str> = occs.iter().map(|o| o.local_rfc3339.as_str()).collect();
+                let exp: Vec<&str> = exp_local.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "schedule case {idx} local mismatch: expected {exp:?}, got {actual:?}"
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_adj) = c
+                .get("expected_first_dst_adjusted")
+                .and_then(Value::as_bool)
+            {
+                let got_adj = occs.first().map(|o| o.dst_adjusted).unwrap_or(false);
+                if got_adj != exp_adj {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "schedule case {idx} dst_adjusted mismatch: expected {exp_adj}, got {got_adj}"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if let Some(mf) = c.get("misfire") {
+            let last_dt =
+                chrono::DateTime::parse_from_rfc3339(mf["last_run"].as_str().unwrap_or(""))?
+                    .with_timezone(&chrono::Utc);
+            let now_dt = chrono::DateTime::parse_from_rfc3339(mf["now"].as_str().unwrap_or(""))?
+                .with_timezone(&chrono::Utc);
+            let pol_str = mf["policy"].as_str().unwrap_or("skip");
+            let max_cu = mf
+                .get("max_catch_up")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let pol = MisfirePolicy::parse(pol_str, max_cu)?;
+            let dec = sched.evaluate_misfire_window(&tz, last_dt, now_dt, pol)?;
+
+            if let Some(em) = mf.get("expected_missed_total").and_then(Value::as_u64) {
+                if dec.missed_total as u64 != em {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "misfire case {idx} missed_total mismatch: expected {em}, got {}",
+                            dec.missed_total
+                        ),
+                    ));
+                }
+            }
+            if let Some(es) = mf.get("expected_skipped").and_then(Value::as_u64) {
+                if dec.skipped_count as u64 != es {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "misfire case {idx} skipped mismatch: expected {es}, got {}",
+                            dec.skipped_count
+                        ),
+                    ));
+                }
+            }
+            if let Some(ef) = mf.get("expected_fire_utc").and_then(Value::as_array) {
+                let actual: Vec<&str> =
+                    dec.to_fire.iter().map(|o| o.utc_rfc3339.as_str()).collect();
+                let exp: Vec<&str> = ef.iter().filter_map(Value::as_str).collect();
+                if actual != exp {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "misfire case {idx} to_fire mismatch: expected {exp:?}, got {actual:?}"
+                        ),
+                    ));
+                }
+            }
+        }
+        verified += 1;
+    }
+
+    Ok((
+        true,
+        verified,
+        format!("{verified} DST-aware cron schedule & misfire case(s) verified"),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("secrets_rotation_scenario").is_some() {
+        return eval_secrets_rotation_scenario_fixture(fixture);
+    }
+    if fixture.get("schedule_engine_scenario").is_some() {
+        return eval_schedule_engine_scenario_fixture(fixture);
+    }
     if fixture.get("resilience_scenario").is_some() {
         return eval_resilience_scenario_fixture(fixture);
     }
@@ -3105,6 +3737,7 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
             "workflow",
             "sub_workflows",
             "encrypted_credentials",
+            "secrets_config",
             "input_items",
         ] {
             if let Some(val) = fixture.get_mut(key) {
@@ -3123,6 +3756,7 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
             "workflow",
             "sub_workflows",
             "encrypted_credentials",
+            "secrets_config",
             "input_items",
         ] {
             if let Some(val) = fixture.get_mut(key) {
@@ -3142,6 +3776,7 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
             "workflow",
             "sub_workflows",
             "encrypted_credentials",
+            "secrets_config",
             "input_items",
         ] {
             if let Some(val) = fixture.get_mut(key) {
@@ -3164,6 +3799,12 @@ fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std
     }
 
     let mut opts = ExecutionOptions::default();
+
+    if let Some(sc_val) = fixture.get("secrets_config") {
+        let mut sc: SecretsConfig = serde_json::from_value(sc_val.clone())?;
+        sc.http_security_policy.ssrf_protection = false;
+        opts.secrets = Some(Arc::new(SecretsManager::new(sc)));
+    }
 
     if let Some(sub_val) = fixture.get("sub_workflows") {
         let subs: BTreeMap<String, Workflow> = serde_json::from_value(sub_val.clone())?;
@@ -4651,7 +5292,167 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         return Err("Pass 10 live PG16 idempotent DLQ replay double-delivery check failed".into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay verified, container cleaned up)");
+    // Pass 11 Live PG16 Oracle: External Secrets -> Atomic Key Rotation -> Webhook Capture (redacted)
+    // -> Live PG16 UPSERT -> SSE Execution Stream + Last-Event-ID resume -> Updated Workflow Webhook Replay
+    let p11_api_key = "n8n_api_p11_oracle_live_key";
+    let p11_old_enc = "p11-oracle-old-key-v1";
+    let p11_new_enc = "p11-oracle-new-key-v2";
+    let p11_bearer = "p11_oracle_bearer_tok_8822";
+    let p11_ext_sec = "p11_oracle_ext_env_secret_5511";
+    let p11_secrets = Arc::new(SecretsManager::new(SecretsConfig {
+        env: EnvSecretsConfig {
+            overrides: BTreeMap::from([("ORACLE_KEY".to_string(), p11_ext_sec.to_string())]),
+            allow_process_env: false,
+            prefix: None,
+        },
+        ..SecretsConfig::default()
+    }));
+    let p11_wf_v1: Workflow = serde_json::from_value(json!({
+        "id": "wf-p11-oracle-sse",
+        "name": "Pass 11 Oracle SSE Replay",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "p11-oracle-hook"}},
+            {"id": "2", "name": "Prepare", "type": "n8n-nodes-base.set", "parameters": {
+                "assignments": {"assignments": [
+                    {"id": "a1", "name": "sku", "value": "={{ $json.body.sku }}", "type": "string"},
+                    {"id": "a2", "name": "qty", "value": "={{ $json.body.qty }}", "type": "number"},
+                    {"id": "a3", "name": "rev", "value": "v1", "type": "string"},
+                    {"id": "a4", "name": "klen", "value": "={{ $secrets.env.ORACLE_KEY.length }}", "type": "number"}
+                ]}
+            }},
+            {"id": "3", "name": "PgUpsert", "type": "n8n-nodes-base.postgres", "credentials": {"postgres": {"id": "pg16-p11-o", "name": "PG16 P11 O"}}, "parameters": {
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS p11_oracle_stock",
+                    "CREATE TABLE p11_oracle_stock (sku TEXT PRIMARY KEY, qty INTEGER NOT NULL, rev TEXT NOT NULL, klen INTEGER NOT NULL)"
+                ],
+                "query": "INSERT INTO p11_oracle_stock (sku, qty, rev, klen) VALUES ($1, $2, $3, $4) ON CONFLICT (sku) DO UPDATE SET qty = EXCLUDED.qty, rev = EXCLUDED.rev, klen = EXCLUDED.klen RETURNING sku, qty, rev, klen",
+                "queryParams": ["={{ $json.sku }}", "={{ $json.qty }}", "={{ $json.rev }}", "={{ $json.klen }}"]
+            }},
+            {"id": "4", "name": "Reply", "type": "n8n-nodes-base.respondToWebhook", "parameters": {"respondWith": "json", "responseBody": "={{ $json }}"}}
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "Prepare", "type": "main", "index": 0}]]},
+            "Prepare": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]},
+            "PgUpsert": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    }))?;
+    let p11_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p11_wf_v1],
+        api_keys: vec![ApiKeySpec {
+            key: p11_api_key.to_string(),
+            tenant_id: "default".to_string(),
+            role: TenantRole::Admin,
+            subject: "p11-oracle".to_string(),
+            scopes: vec![],
+        }],
+        encryption_key: Some(p11_old_enc.to_string()),
+        secrets: Some(p11_secrets),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })?;
+    p11_srv.save_credential(
+        "pg16-p11-o",
+        "PG16 P11 O",
+        "postgres",
+        &json!({"connectionString": conn_url}),
+    )?;
+    let mut p11_hdrs = BTreeMap::new();
+    p11_hdrs.insert("X-N8N-API-KEY".to_string(), p11_api_key.to_string());
+    p11_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+
+    let rot_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/secrets/rotate", p11_srv.base_url()),
+        headers: p11_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!({"oldKey": p11_old_enc, "newKey": p11_new_enc}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let mut wh_hdrs = BTreeMap::new();
+    wh_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+    wh_hdrs.insert("Authorization".to_string(), format!("Bearer {p11_bearer}"));
+    let p11_wh = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p11-oracle-hook", p11_srv.base_url()),
+        headers: wh_hdrs,
+        query: BTreeMap::new(),
+        body: Some(json!({"sku": "SKU-P11", "qty": 15}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p11_eid = p11_wh
+        .headers
+        .get("x-execution-id")
+        .cloned()
+        .unwrap_or_default();
+    let p11_cid = p11_wh
+        .headers
+        .get("x-webhook-capture-id")
+        .cloned()
+        .unwrap_or_default();
+    let p11_sse = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/executions/{p11_eid}/stream", p11_srv.base_url()),
+        headers: p11_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p11_frames = parse_sse_frames(&p11_sse.body_text);
+    let mut res_hdrs = p11_hdrs.clone();
+    res_hdrs.insert(
+        "Last-Event-ID".to_string(),
+        p11_frames.len().saturating_sub(2).to_string(),
+    );
+    let p11_sse_res = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/executions/{p11_eid}/stream", p11_srv.base_url()),
+        headers: res_hdrs,
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p11_replay = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/webhooks/captures/{p11_cid}/replay",
+            p11_srv.base_url()
+        ),
+        headers: p11_hdrs,
+        query: BTreeMap::new(),
+        body: Some(json!({"dryRun": false}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    p11_srv.shutdown();
+
+    if rot_resp.status != 200
+        || p11_wh.status != 200
+        || p11_wh.body_json["sku"] != json!("SKU-P11")
+        || p11_sse.status != 200
+        || p11_sse.body_text.contains(pw)
+        || p11_sse.body_text.contains(p11_bearer)
+        || p11_sse.body_text.contains(p11_ext_sec)
+        || p11_frames.first().and_then(|f| f.event.as_deref()) != Some("execution.started")
+        || p11_frames.last().and_then(|f| f.event.as_deref()) != Some("execution.finished")
+        || parse_sse_frames(&p11_sse_res.body_text).len() != 2
+        || p11_replay.status != 200
+        || p11_replay.body_json["replay_count"] != json!(1)
+    {
+        return Err(
+            "Pass 11 live PG16 SSE/secrets-rotate/webhook-replay oracle check failed".into(),
+        );
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay verified, container cleaned up)");
     Ok(())
 }
 

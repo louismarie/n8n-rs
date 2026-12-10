@@ -1,0 +1,36 @@
+{
+  "schedule_engine_scenario": {
+    "cases": [
+      {
+        "cron": "30 1 * * *",
+        "timezone": "America/New_York",
+        "from": "2026-11-01T05:00:00Z",
+        "count": 2,
+        "expected_first_dst_adjusted": false,
+        "expected_utc": [
+          "2026-11-01T05:30:00Z",
+          "2026-11-02T06:30:00Z"
+        ],
+        "expected_local": [
+          "2026-11-01T01:30:00-04:00",
+          "2026-11-02T01:30:00-05:00"
+        ]
+      },
+      {
+        "cron": "30 2 * * *",
+        "timezone": "Europe/Paris",
+        "from": "2026-10-25T00:00:00Z",
+        "count": 2,
+        "expected_first_dst_adjusted": false,
+        "expected_utc": [
+          "2026-10-25T00:30:00Z",
+          "2026-10-26T01:30:00Z"
+        ],
+        "expected_local": [
+          "2026-10-25T02:30:00+02:00",
+          "2026-10-26T02:30:00+01:00"
+        ]
+      }
+    ]
+  }
+}

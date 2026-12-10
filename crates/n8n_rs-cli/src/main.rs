@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
     compute_workflow_diff, debug_workflow, execute_workflow_with_options, parse_workflow,
-    profile_workflow, validate_workflow, CredentialCipher, DebugOptions, ExecutionOptions,
-    ServerConfig, Storage, WebhookServer, DEFAULT_TENANT_ID,
+    profile_workflow, validate_workflow, CredentialCipher, CronSchedule, DebugOptions,
+    ExecutionOptions, MisfirePolicy, ScheduleTimezone, ServerConfig, Storage, WebhookServer,
+    DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,6 +182,162 @@ enum Command {
     Executions {
         #[command(subcommand)]
         action: ExecutionsAction,
+    },
+
+    /// Inspect and deterministically replay captured incoming webhooks (`list|inspect|replay`)
+    Webhooks {
+        #[command(subcommand)]
+        action: WebhooksAction,
+    },
+
+    /// Zero-downtime envelope key rotation and secrets administration (`rotate`)
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+
+    /// DST-aware 5/6-field cron schedule calculator and misfire policy inspector (`next`)
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebhooksAction {
+    /// List captured incoming webhook envelopes (strictly secret-redacted)
+    List {
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional workflow ID filter
+        #[arg(long)]
+        workflow_id: Option<String>,
+
+        /// Maximum records to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect a single captured webhook envelope (headers, query, redacted auth, raw body)
+    Inspect {
+        /// Captured webhook ID
+        id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Deterministically replay a historical captured webhook against the latest (or overridden) workflow
+    Replay {
+        /// Captured webhook ID to replay
+        #[arg(long)]
+        id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Preview replay outcome without persisting execution or mutating replay counters
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+
+        /// Execute replay live and persist the new execution + updated replay counter
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+
+        /// Optional workflow JSON file overriding the workflow stored in SQLite
+        #[arg(long)]
+        workflow: Option<PathBuf>,
+
+        /// Optional encryption key for loading credentials (defaults to N8N_ENCRYPTION_KEY)
+        #[arg(long)]
+        encryption_key: Option<String>,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretsAction {
+    /// Atomically re-encrypt all SQLite credentials inside a single transaction with crash-safe rollback
+    Rotate {
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Environment variable name holding the previous master encryption key
+        #[arg(long)]
+        old_key_env: String,
+
+        /// Environment variable name holding the new master encryption key
+        #[arg(long)]
+        new_key_env: String,
+
+        /// Emit structured secret-free JSON rotation report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// Compute next N DST-aware occurrences (and optional misfire recovery plan) for a 5/6-field cron expression
+    Next {
+        /// 5-field (`min hour dom month dow`), 6-field (`sec min hour dom month dow`), or macro (`@hourly`, `@daily`, `@weekly`, `@monthly`)
+        cron: String,
+
+        /// Number of upcoming occurrences to compute
+        #[arg(long, default_value_t = 5)]
+        count: usize,
+
+        /// Timezone (`UTC`, fixed offset `+02:00`/`-05:00`, or IANA zone like `America/New_York`, `Europe/Paris`)
+        #[arg(long = "tz", alias = "timezone", default_value = "UTC")]
+        timezone: String,
+
+        /// Optional reference RFC3339 timestamp (defaults to current UTC time)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// Optional misfire recovery policy (`skip`, `run-once`, `catch-up`) evaluated when `--last-run` is set
+        #[arg(long, default_value = "skip")]
+        misfire_policy: String,
+
+        /// Optional previous run RFC3339 timestamp to evaluate missed occurrences up to `--from`
+        #[arg(long)]
+        last_run: Option<String>,
+
+        /// Maximum missed occurrences to replay when `--misfire-policy catch-up` is active
+        #[arg(long)]
+        max_catch_up: Option<usize>,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -777,6 +935,27 @@ fn main() -> ExitCode {
             }
         },
         Some(Command::Executions { action }) => match run_executions_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Webhooks { action }) => match run_webhooks_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Secrets { action }) => match run_secrets_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Schedule { action }) => match run_schedule_cmd(action) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1481,6 +1660,287 @@ fn run_executions_cmd(action: ExecutionsAction) -> Result<(), String> {
                         r.workflow_name,
                         r.trigger_type,
                         r.duration_us
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_webhooks_cmd(action: WebhooksAction) -> Result<(), String> {
+    match action {
+        WebhooksAction::List {
+            db,
+            tenant,
+            workflow_id,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let rows = storage
+                .list_captured_webhooks_for_tenant(&tenant, workflow_id.as_deref(), limit)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&rows)
+                    .map_err(|e| format!("failed serializing captured webhooks: {e}"))?;
+                println!("{out}");
+            } else if rows.is_empty() {
+                println!("No captured webhooks found (tenant={tenant}).");
+            } else {
+                for r in &rows {
+                    println!(
+                        "{}  {} {}  status={}  workflow={}  replays={}  captured={}",
+                        r.id,
+                        r.method,
+                        r.path,
+                        r.status_code,
+                        r.workflow_id,
+                        r.replay_count,
+                        r.captured_at
+                    );
+                }
+            }
+            Ok(())
+        }
+        WebhooksAction::Inspect {
+            id,
+            db,
+            tenant,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let Some(rec) = storage
+                .get_captured_webhook_for_tenant(&tenant, &id)
+                .map_err(|e| e.to_string())?
+            else {
+                return Err(format!(
+                    "captured webhook '{id}' not found in tenant '{tenant}'"
+                ));
+            };
+            if json {
+                let out = serde_json::to_string_pretty(&rec)
+                    .map_err(|e| format!("failed serializing captured webhook: {e}"))?;
+                println!("{out}");
+            } else {
+                println!("Captured Webhook: {} (tenant={})", rec.id, rec.tenant_id);
+                println!("  Request:  {} {}", rec.method, rec.path);
+                println!(
+                    "  Workflow: {} ({}) [node={}]",
+                    rec.workflow_id, rec.workflow_name, rec.node_name
+                );
+                println!(
+                    "  Status:   {} | Auth: {} (verified={}) | Replays: {}",
+                    rec.status_code, rec.auth_mode, rec.auth_verified, rec.replay_count
+                );
+                println!(
+                    "  Headers:  {}",
+                    serde_json::to_string(&rec.headers).unwrap_or_default()
+                );
+                println!(
+                    "  Query:    {}",
+                    serde_json::to_string(&rec.query).unwrap_or_default()
+                );
+                println!(
+                    "  Body:     {}",
+                    serde_json::to_string(&rec.body).unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        WebhooksAction::Replay {
+            id,
+            db,
+            tenant,
+            dry_run,
+            apply,
+            workflow,
+            encryption_key,
+            json,
+        } => {
+            // Safe-by-default: require explicit `--apply` to persist side effects; otherwise dry-run
+            let is_dry_run = dry_run || !apply;
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let wf_override = match workflow {
+                Some(ref p) => {
+                    let raw = fs::read_to_string(p)
+                        .map_err(|e| format!("failed reading workflow '{}': {e}", p.display()))?;
+                    Some(parse_workflow(&raw).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let cipher_opt =
+                match encryption_key.or_else(|| std::env::var("N8N_ENCRYPTION_KEY").ok()) {
+                    Some(k) if !k.is_empty() => {
+                        Some(CredentialCipher::from_passphrase(&k).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+            let credentials = match cipher_opt {
+                Some(ref c) => storage
+                    .load_all_credentials_for_tenant(&tenant, c)
+                    .map_err(|e| e.to_string())?,
+                None => BTreeMap::new(),
+            };
+            let opts = ExecutionOptions {
+                credentials,
+                credential_store_path: Some(db.to_string_lossy().into_owned()),
+                credential_cipher: cipher_opt,
+                credential_tenant_id: tenant.clone(),
+                ..ExecutionOptions::default()
+            };
+            let outcome = storage
+                .replay_captured_webhook_for_tenant(
+                    &tenant,
+                    &id,
+                    wf_override.as_ref(),
+                    &opts,
+                    is_dry_run,
+                )
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&outcome)
+                    .map_err(|e| format!("failed serializing webhook replay outcome: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Webhook replay {} [mode={}] status={} execution_id={} replay_count={}",
+                    outcome.capture_id,
+                    if outcome.dry_run { "dry-run" } else { "apply" },
+                    outcome.status,
+                    outcome.execution_id.as_deref().unwrap_or("-"),
+                    outcome.replay_count
+                );
+                if let Some(ref err) = outcome.error_message {
+                    println!("  error: {err}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_secrets_cmd(action: SecretsAction) -> Result<(), String> {
+    match action {
+        SecretsAction::Rotate {
+            db,
+            old_key_env,
+            new_key_env,
+            json,
+        } => {
+            let old_key = std::env::var(&old_key_env).map_err(|_| {
+                format!("environment variable '{old_key_env}' for old encryption key is not set")
+            })?;
+            let new_key = std::env::var(&new_key_env).map_err(|_| {
+                format!("environment variable '{new_key_env}' for new encryption key is not set")
+            })?;
+            let old_cipher = CredentialCipher::from_passphrase(&old_key)
+                .map_err(|e| format!("invalid old encryption key from '{old_key_env}': {e}"))?;
+            let new_cipher = CredentialCipher::from_passphrase(&new_key)
+                .map_err(|e| format!("invalid new encryption key from '{new_key_env}': {e}"))?;
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let report = storage
+                .rotate_credentials_atomic(&old_cipher, &new_cipher)
+                .map_err(|e| format!("atomic key rotation failed (rolled back): {e}"))?;
+            if json {
+                let out = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("failed serializing rotation report: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Rotated {} credential(s) atomically across {} tenant(s) [{} -> {}] verified={}",
+                    report.rotated_count,
+                    report.tenants_rotated.len(),
+                    report.old_key_fingerprint,
+                    report.new_key_fingerprint,
+                    report.verified
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_schedule_cmd(action: ScheduleAction) -> Result<(), String> {
+    match action {
+        ScheduleAction::Next {
+            cron,
+            count,
+            timezone,
+            from,
+            misfire_policy,
+            last_run,
+            max_catch_up,
+            json,
+        } => {
+            let sched = CronSchedule::parse(&cron).map_err(|e| e.to_string())?;
+            let tz = ScheduleTimezone::parse(&timezone).map_err(|e| e.to_string())?;
+            let from_dt: DateTime<Utc> = match from.as_deref() {
+                Some(s) => DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|e| format!("invalid --from timestamp '{s}': {e}"))?,
+                None => Utc::now(),
+            };
+            let occurrences = sched
+                .next_n(from_dt, count, &tz)
+                .map_err(|e| e.to_string())?;
+            let misfire = if let Some(ref lr_str) = last_run {
+                let lr_dt = DateTime::parse_from_rfc3339(lr_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|e| format!("invalid --last-run timestamp '{lr_str}': {e}"))?;
+                let pol = MisfirePolicy::parse(&misfire_policy, max_catch_up)
+                    .map_err(|e| e.to_string())?;
+                Some(
+                    sched
+                        .evaluate_misfire_window(&tz, lr_dt, from_dt, pol)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+
+            if json {
+                let payload = serde_json::json!({
+                    "cron": sched.expression(),
+                    "has_seconds": sched.has_seconds_field(),
+                    "timezone": tz.name(),
+                    "from": from_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "occurrences": occurrences,
+                    "misfire": misfire,
+                });
+                let out = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("failed serializing schedule output: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "Schedule '{}' (tz={}, from={}):",
+                    sched.expression(),
+                    tz.name(),
+                    from_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                );
+                for (idx, occ) in occurrences.iter().enumerate() {
+                    let dst_tag = if occ.dst_adjusted {
+                        " [DST-ADJUSTED]"
+                    } else if occ.is_dst {
+                        " [DST]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  {:>2}. {} (utc={}){}",
+                        idx + 1,
+                        occ.local_rfc3339,
+                        occ.utc_rfc3339,
+                        dst_tag
+                    );
+                }
+                if let Some(ref m) = misfire {
+                    println!(
+                        "Misfire [policy={}]: missed={} to_fire={} skipped={}",
+                        m.policy,
+                        m.missed_total,
+                        m.to_fire.len(),
+                        m.skipped_count
                     );
                 }
             }

@@ -1,0 +1,117 @@
+{
+  "workflow": {
+    "id": "wf-p11-recover",
+    "name": "Broken Hook v1",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "recover-hook"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Step",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "v1 bug"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Step",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/recover-hook",
+      "body": {
+        "item": "widget-222"
+      },
+      "expected_status": 500,
+      "capture_header": {
+        "CID": "x-webhook-capture-id"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-p11-recover",
+      "body": {
+        "id": "wf-p11-recover",
+        "name": "Fixed Hook v2",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "recover-hook"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Step",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "recovered",
+                    "value": "={{ $json.body.item }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Step",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID}}/replay",
+      "body": {
+        "dryRun": false
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "status": "replayed",
+        "replay_count": 1,
+        "node_outputs.Step.0.0.recovered": "widget-222"
+      }
+    }
+  ],
+  "expected_persisted_executions": 2
+}

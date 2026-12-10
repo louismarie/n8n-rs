@@ -49,169 +49,15 @@ pub struct WaitResumeToken {
 }
 
 // ============================================================================
-// 1. ScheduleTrigger + 5-field Cron Expression Matcher
+// 1. ScheduleTrigger + 5/6-field Cron Expression Matcher
 // ============================================================================
 
-/// Parses and evaluates a standard 5-field cron expression (`min hour dom month dow`)
-/// against a UTC [`DateTime`].
-/// Supports `*`, `*/step`, `a-b`, `a-b/step`, comma lists, and `JAN-DEC` / `SUN-SAT` names.
+/// Parses and evaluates a 5-field (`min hour dom month dow`) or 6-field (`sec min hour dom month dow`)
+/// cron expression against a UTC [`DateTime`].
+/// Supports `*`, `*/step`, `a-b`, `a-b/step`, comma lists, macros (`@hourly`..`@yearly`), and `JAN-DEC` / `SUN-SAT` names.
 pub fn cron_matches(expr: &str, dt: DateTime<Utc>) -> Result<bool, EngineError> {
-    let trimmed = expr.trim();
-    let expanded = match trimmed {
-        "@yearly" | "@annually" => "0 0 1 1 *",
-        "@monthly" => "0 0 1 * *",
-        "@weekly" => "0 0 * * 0",
-        "@daily" | "@midnight" => "0 0 * * *",
-        "@hourly" => "0 * * * *",
-        other => other,
-    };
-
-    let fields: Vec<&str> = expanded.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(EngineError::InvalidWorkflow(format!(
-            "cron expression '{expr}' must have exactly 5 fields (min hour dom month dow)"
-        )));
-    }
-
-    let min_set = parse_cron_field(fields.first().copied().unwrap_or("*"), 0, 59, None)?;
-    let hour_set = parse_cron_field(fields.get(1).copied().unwrap_or("*"), 0, 23, None)?;
-    let dom_set = parse_cron_field(fields.get(2).copied().unwrap_or("*"), 1, 31, None)?;
-    let month_set = parse_cron_field(
-        fields.get(3).copied().unwrap_or("*"),
-        1,
-        12,
-        Some(month_name),
-    )?;
-    let dow_set = parse_cron_field(fields.get(4).copied().unwrap_or("*"), 0, 7, Some(dow_name))?;
-
-    let minute = dt.minute();
-    let hour = dt.hour();
-    let dom = dt.day();
-    let month = dt.month();
-    let dow = dt.weekday().num_days_from_sunday(); // 0=Sun..6=Sat
-
-    let dow_match = dow_set.contains(&dow) || (dow == 0 && dow_set.contains(&7));
-
-    // Standard Vixie cron semantics: if both DOM and DOW are restricted (not '*'),
-    // either matching satisfies; otherwise both must match.
-    let dom_star = fields.get(2).copied() == Some("*");
-    let dow_star = fields.get(4).copied() == Some("*");
-    let day_ok = if !dom_star && !dow_star {
-        dom_set.contains(&dom) || dow_match
-    } else {
-        dom_set.contains(&dom) && dow_match
-    };
-
-    Ok(min_set.contains(&minute)
-        && hour_set.contains(&hour)
-        && month_set.contains(&month)
-        && day_ok)
-}
-
-fn month_name(s: &str) -> Option<u32> {
-    match s.to_ascii_uppercase().as_str() {
-        "JAN" => Some(1),
-        "FEB" => Some(2),
-        "MAR" => Some(3),
-        "APR" => Some(4),
-        "MAY" => Some(5),
-        "JUN" => Some(6),
-        "JUL" => Some(7),
-        "AUG" => Some(8),
-        "SEP" => Some(9),
-        "OCT" => Some(10),
-        "NOV" => Some(11),
-        "DEC" => Some(12),
-        _ => None,
-    }
-}
-
-fn dow_name(s: &str) -> Option<u32> {
-    match s.to_ascii_uppercase().as_str() {
-        "SUN" => Some(0),
-        "MON" => Some(1),
-        "TUE" => Some(2),
-        "WED" => Some(3),
-        "THU" => Some(4),
-        "FRI" => Some(5),
-        "SAT" => Some(6),
-        _ => None,
-    }
-}
-
-fn parse_cron_atom(
-    s: &str,
-    min: u32,
-    max: u32,
-    namer: Option<fn(&str) -> Option<u32>>,
-) -> Result<u32, EngineError> {
-    let val = if let Some(n) = namer.and_then(|f| f(s)) {
-        n
-    } else {
-        s.parse::<u32>()
-            .map_err(|_| EngineError::InvalidWorkflow(format!("invalid cron value '{s}'")))?
-    };
-    if val < min || val > max {
-        return Err(EngineError::InvalidWorkflow(format!(
-            "cron value {val} out of range [{min}..={max}]"
-        )));
-    }
-    Ok(val)
-}
-
-fn parse_cron_field(
-    field: &str,
-    min: u32,
-    max: u32,
-    namer: Option<fn(&str) -> Option<u32>>,
-) -> Result<BTreeSet<u32>, EngineError> {
-    let mut set = BTreeSet::new();
-    for part in field.split(',') {
-        let (range_part, step) = match part.split_once('/') {
-            Some((lhs, step_str)) => {
-                let st = step_str.parse::<u32>().map_err(|_| {
-                    EngineError::InvalidWorkflow(format!("invalid cron step '{step_str}'"))
-                })?;
-                if st == 0 {
-                    return Err(EngineError::InvalidWorkflow(
-                        "cron step must be >= 1".into(),
-                    ));
-                }
-                (lhs, st)
-            }
-            None => (part, 1),
-        };
-
-        let (start, end) = if range_part == "*" {
-            (min, max)
-        } else if let Some((a, b)) = range_part.split_once('-') {
-            let s = parse_cron_atom(a, min, max, namer)?;
-            let e = parse_cron_atom(b, min, max, namer)?;
-            if s > e {
-                return Err(EngineError::InvalidWorkflow(format!(
-                    "invalid cron range '{range_part}'"
-                )));
-            }
-            (s, e)
-        } else {
-            let v = parse_cron_atom(range_part, min, max, namer)?;
-            if part.contains('/') {
-                (v, max)
-            } else {
-                (v, v)
-            }
-        };
-
-        let mut cur = start;
-        while cur <= end {
-            set.insert(cur);
-            match cur.checked_add(step) {
-                Some(next) => cur = next,
-                None => break,
-            }
-        }
-    }
-    Ok(set)
+    let sched = crate::schedule::CronSchedule::parse(expr)?;
+    Ok(sched.matches_utc(dt))
 }
 
 /// Extracts the cron expression from an `n8n-nodes-base.scheduleTrigger` node's parameters.
@@ -280,6 +126,33 @@ pub fn exec_schedule_trigger(
     items: &[Value],
 ) -> Result<NodeExecOutcome, EngineError> {
     let cron_expr = extract_schedule_cron(&node.parameters);
+    let tz_spec = node
+        .parameters
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tz = match tz_spec {
+        Some(spec) => crate::schedule::ScheduleTimezone::parse(spec)?,
+        None => crate::schedule::ScheduleTimezone::utc(),
+    };
+    let next_count = node
+        .parameters
+        .get("nextCount")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).min(100));
+    let misfire_policy_spec = node
+        .parameters
+        .get("misfirePolicy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let max_catch_up = node
+        .parameters
+        .get("maxCatchUp")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+
     let source_items = if items.is_empty() {
         vec![Value::Object(Map::new())]
     } else {
@@ -293,6 +166,16 @@ pub fn exec_schedule_trigger(
             .get("timestamp")
             .and_then(Value::as_str)
             .map(String::from);
+        let last_run_str = obj
+            .get("lastRun")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| {
+                node.parameters
+                    .get("lastRun")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
 
         if let Some(ref expr) = cron_expr {
             let dt = match ts_str.as_deref() {
@@ -304,19 +187,50 @@ pub fn exec_schedule_trigger(
                 }
                 None => Utc::now(),
             };
-            let matched = cron_matches(expr, dt)?;
+            let sched = crate::schedule::CronSchedule::parse(expr)?;
+            let matched = sched.matches_in_timezone(dt, &tz);
+            let (local_dt, _, _) = tz.utc_to_local(dt);
             obj.insert("cronExpression".into(), Value::String(expr.clone()));
             obj.insert("matched".into(), Value::Bool(matched));
             obj.insert(
                 "timestamp".into(),
                 Value::String(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             );
-            obj.insert("Year".into(), Value::String(format!("{:04}", dt.year())));
-            obj.insert("Month".into(), Value::String(format!("{:02}", dt.month())));
+            obj.insert(
+                "Year".into(),
+                Value::String(format!("{:04}", local_dt.year())),
+            );
+            obj.insert(
+                "Month".into(),
+                Value::String(format!("{:02}", local_dt.month())),
+            );
             obj.insert(
                 "Day of week".into(),
-                Value::String(dt.format("%A").to_string()),
+                Value::String(local_dt.format("%A").to_string()),
             );
+            if tz_spec.is_some() {
+                obj.insert("timezone".into(), Value::String(tz.name().to_string()));
+                obj.insert(
+                    "localTimestamp".into(),
+                    Value::String(tz.format_local_rfc3339(dt)),
+                );
+            }
+            if let Some(cnt) = next_count {
+                let occs = sched.next_n(dt, cnt, &tz)?;
+                let occs_json = serde_json::to_value(occs).unwrap_or(Value::Array(Vec::new()));
+                obj.insert("nextOccurrences".into(), occs_json);
+            }
+            if let (Some(pol_name), Some(lr_str)) = (misfire_policy_spec, last_run_str.as_deref()) {
+                let lr_dt =
+                    parse_datetime_utc(lr_str).ok_or_else(|| EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("invalid lastRun timestamp '{lr_str}'"),
+                    })?;
+                let pol = crate::schedule::MisfirePolicy::parse(pol_name, max_catch_up)?;
+                let decision = sched.evaluate_misfire_window(&tz, lr_dt, dt, pol)?;
+                let dec_json = serde_json::to_value(decision).unwrap_or(Value::Null);
+                obj.insert("misfire".into(), dec_json);
+            }
             if node
                 .parameters
                 .get("filterUnmatched")

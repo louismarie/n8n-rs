@@ -1,0 +1,221 @@
+{
+  "server_encryption_key": "flagship-old-key-244",
+  "api_keys": [
+    {
+      "key": "flagship_admin_244",
+      "tenant_id": "enterprise",
+      "role": "admin",
+      "subject": "sre",
+      "scopes": []
+    }
+  ],
+  "tenant_credentials": {
+    "enterprise": [
+      {
+        "id": "c-ent-244",
+        "name": "Enterprise Key",
+        "cred_type": "httpBearerAuth",
+        "data": {
+          "token": "ent_flagship_secret_244"
+        }
+      }
+    ]
+  },
+  "tenant_workflows": {
+    "enterprise": [
+      {
+        "id": "wf-flagship-244",
+        "name": "Enterprise Order Control Plane",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "ent-orders"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Score",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "orderId",
+                    "value": "={{ $json.body.orderId }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "score",
+                    "value": "={{ $json.body.amount >= 1000 ? 'priority' : 'standard' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseBody": "={{ $json }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Score",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Score": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/secrets/rotate",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_admin_244"
+      },
+      "body": {
+        "oldKey": "flagship-old-key-244",
+        "newKey": "flagship-new-key-244"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "rotated_count": 1,
+        "verified": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/schedules/next",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_admin_244"
+      },
+      "body": {
+        "cron": "30 1 * * *",
+        "timezone": "America/New_York",
+        "from": "2026-11-01T05:00:00Z",
+        "count": 2,
+        "lastRun": "2026-10-30T00:00:00Z",
+        "misfirePolicy": "catch-up",
+        "maxCatchUp": 1
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "occurrences.0.utc_rfc3339": "2026-11-01T05:30:00Z",
+        "occurrences.1.utc_rfc3339": "2026-11-02T06:30:00Z",
+        "misfire.missed_total": 2,
+        "misfire.skipped_count": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/enterprise/ent-orders",
+      "headers": {
+        "Authorization": "Bearer flagship_caller_tok_244"
+      },
+      "body": {
+        "orderId": "ENT-244",
+        "amount": 2500
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "orderId": "ENT-244",
+        "score": "priority"
+      },
+      "capture_header": {
+        "EID": "x-execution-id",
+        "CID": "x-webhook-capture-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_admin_244",
+        "Last-Event-ID": "6"
+      },
+      "expected_status": 200,
+      "expected_sse_events": [
+        "node.finished",
+        "execution.finished"
+      ],
+      "expected_sse_ids": [
+        7,
+        8
+      ],
+      "expected_body_not_contains": [
+        "ent_flagship_secret_244",
+        "flagship_caller_tok_244"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/webhooks/captures/{{CID}}/replay",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_admin_244"
+      },
+      "body": {
+        "dryRun": false
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "status": "replayed",
+        "replay_count": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audit",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_admin_244"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body_not_contains": [
+        "ent_flagship_secret_244",
+        "flagship-new-key-244"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "/api/v1/executions/:id/stream",
+        "/api/v1/webhooks/captures/:id/replay",
+        "/api/v1/secrets/rotate",
+        "/api/v1/schedules/next"
+      ]
+    }
+  ]
+}

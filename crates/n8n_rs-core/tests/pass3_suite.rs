@@ -328,6 +328,7 @@ fn expression_helpers_env_vars_luxon_and_data_transforms() {
         env,
         vars,
         now_override: Some(now),
+        secrets: None,
     };
     let item = json!({
         "raw": "{\"k\":42}",

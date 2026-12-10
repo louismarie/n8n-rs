@@ -1,6 +1,7 @@
 use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
 use crate::debugger::DebugCollector;
 use crate::error::EngineError;
+use crate::event_stream::ExecutionEventBus;
 use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta};
 use crate::http_client::{HttpSecurityPolicy, RecordedHttpRequest};
 use crate::nodes::execute_builtin_node_with_runtime;
@@ -9,6 +10,7 @@ use crate::nodes_ext::{WaitResumeToken, WebhookResponseSpec};
 use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
 use crate::oauth2::OAuth2RuntimeState;
 use crate::resilience::ResilienceController;
+use crate::secrets::{redact_string_with_list, redact_value_with_list, SecretsManager};
 use crate::storage::{
     redact_credential_secrets, CredentialCipher, CredentialRecord, DEFAULT_TENANT_ID,
 };
@@ -55,6 +57,10 @@ pub struct ExecutionOptions {
     pub credential_tenant_id: String,
     /// Optional shared Circuit Breaker & Bulkhead resilience controller.
     pub resilience: Option<Arc<ResilienceController>>,
+    /// Optional external secrets manager (`{{$secrets.vault.*}}`, `{{$secrets.aws.*}}`, `{{$secrets.env.*}}`).
+    pub secrets: Option<Arc<SecretsManager>>,
+    /// Optional live SSE execution event bus receiving strictly redacted lifecycle events.
+    pub event_bus: Option<Arc<ExecutionEventBus>>,
 }
 
 impl Default for ExecutionOptions {
@@ -86,6 +92,8 @@ impl Default for ExecutionOptions {
             credential_cipher: None,
             credential_tenant_id: DEFAULT_TENANT_ID.to_string(),
             resilience: None,
+            secrets: None,
+            event_bus: None,
         }
     }
 }
@@ -216,27 +224,88 @@ fn is_guard_error(err: &EngineError) -> bool {
 fn sanitize_engine_error(
     err: EngineError,
     credentials: &BTreeMap<String, CredentialRecord>,
+    secrets: Option<&SecretsManager>,
 ) -> EngineError {
-    if credentials.is_empty() {
+    let ext_list: Vec<String> = secrets
+        .map(SecretsManager::collect_redaction_values)
+        .unwrap_or_default();
+    if credentials.is_empty() && ext_list.is_empty() {
         return err;
     }
+    let scrub = |s: &str| -> String {
+        let c = redact_credential_secrets(s, credentials);
+        if ext_list.is_empty() {
+            c
+        } else {
+            redact_string_with_list(&c, &ext_list)
+        }
+    };
     match err {
         EngineError::NodeExecutionFailed { node, message } => EngineError::NodeExecutionFailed {
             node,
-            message: redact_credential_secrets(&message, credentials),
+            message: scrub(&message),
         },
-        EngineError::Http(msg) => EngineError::Http(redact_credential_secrets(&msg, credentials)),
+        EngineError::Http(msg) => EngineError::Http(scrub(&msg)),
         EngineError::SsrfBlocked { url, reason } => EngineError::SsrfBlocked {
-            url: redact_credential_secrets(&url, credentials),
-            reason: redact_credential_secrets(&reason, credentials),
+            url: scrub(&url),
+            reason: scrub(&reason),
         },
-        EngineError::Expression(msg) => {
-            EngineError::Expression(redact_credential_secrets(&msg, credentials))
-        }
-        EngineError::Storage(msg) => {
-            EngineError::Storage(redact_credential_secrets(&msg, credentials))
-        }
+        EngineError::Expression(msg) => EngineError::Expression(scrub(&msg)),
+        EngineError::Storage(msg) => EngineError::Storage(scrub(&msg)),
         other => other,
+    }
+}
+
+fn scrub_external_secrets_from_http(
+    http_requests: &mut [RecordedHttpRequest],
+    secrets: Option<&SecretsManager>,
+) {
+    let Some(mgr) = secrets else {
+        return;
+    };
+    let list = mgr.collect_redaction_values();
+    if list.is_empty() {
+        return;
+    }
+    for req in http_requests {
+        req.url = redact_string_with_list(&req.url, &list);
+        for v in req.headers.values_mut() {
+            *v = redact_string_with_list(v, &list);
+        }
+        for v in req.query.values_mut() {
+            *v = redact_string_with_list(v, &list);
+        }
+        if let Some(ref mut body) = req.body {
+            *body = redact_value_with_list(body, &list);
+        }
+        if let Some(ref mut resp_body) = req.response_body {
+            *resp_body = redact_value_with_list(resp_body, &list);
+        }
+        if let Some(ref mut err) = req.error {
+            *err = redact_string_with_list(err, &list);
+        }
+    }
+}
+
+fn scrub_external_secrets_from_trace_and_errors(
+    trace: &mut [NodeExecutionTrace],
+    errors: &mut [ExecutionErrorRecord],
+    secrets: Option<&SecretsManager>,
+) {
+    let Some(mgr) = secrets else {
+        return;
+    };
+    let list = mgr.collect_redaction_values();
+    if list.is_empty() {
+        return;
+    }
+    for t in trace {
+        if let Some(ref mut err) = t.error {
+            *err = redact_string_with_list(err, &list);
+        }
+    }
+    for e in errors {
+        e.message = redact_string_with_list(&e.message, &list);
     }
 }
 
@@ -404,21 +473,71 @@ fn execute_workflow_internal(
         options.credential_cipher.clone(),
         &options.credential_tenant_id,
     );
+    let exec_id_for_events = options
+        .execution_id
+        .clone()
+        .unwrap_or_else(|| "exec-local".to_string());
+    let wf_id_for_events = wf.id.clone().unwrap_or_default();
+    let wf_name_for_events = wf.name.clone();
+    let emit_event =
+        |event_type: &str, data: Value, live_creds: &BTreeMap<String, CredentialRecord>| {
+            if let Some(ref bus) = options.event_bus {
+                bus.publish(
+                    &options.credential_tenant_id,
+                    &exec_id_for_events,
+                    &wf_id_for_events,
+                    &wf_name_for_events,
+                    event_type,
+                    data,
+                    live_creds,
+                    options.secrets.as_deref(),
+                );
+            }
+        };
+
     let fail = |err: EngineError,
                 failed_node: Option<String>,
                 node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
-                trace: Vec<NodeExecutionTrace>,
-                errors: Vec<ExecutionErrorRecord>|
+                mut trace: Vec<NodeExecutionTrace>,
+                mut errors: Vec<ExecutionErrorRecord>|
      -> Box<FailedExecutionSnapshot> {
         let live_creds = oauth2_state.snapshot_credentials();
+        scrub_external_secrets_from_trace_and_errors(
+            &mut trace,
+            &mut errors,
+            options.secrets.as_deref(),
+        );
+        let safe_err = sanitize_engine_error(err, &live_creds, options.secrets.as_deref());
+        emit_event(
+            "execution.error",
+            json!({
+                "status": "error",
+                "durationUs": total_t0.elapsed().as_micros() as u64,
+                "failedNode": failed_node,
+                "errorMessage": safe_err.to_string(),
+            }),
+            &live_creds,
+        );
         Box::new(FailedExecutionSnapshot {
-            error: sanitize_engine_error(err, &live_creds),
+            error: safe_err,
             failed_node,
             partial_outputs: node_outputs,
             trace,
             errors,
         })
     };
+
+    {
+        let init_creds = oauth2_state.snapshot_credentials();
+        emit_event(
+            "execution.started",
+            json!({
+                "triggerType": options.execution_mode,
+                "status": "running",
+            }),
+            &init_creds,
+        );
+    }
 
     if wf.nodes.is_empty() {
         return Err(fail(
@@ -465,6 +584,7 @@ fn execute_workflow_internal(
         env: options.env.clone(),
         vars: options.vars.clone(),
         now_override: options.now_override,
+        secrets: options.secrets.clone(),
     };
     let sql_pool = SqlConnectionPool::new();
     let vector_store = InMemoryVectorStore::new();
@@ -664,6 +784,19 @@ fn execute_workflow_internal(
             ));
         }
         let node_t0 = Instant::now();
+        if options.event_bus.is_some() {
+            let start_creds = oauth2_state.snapshot_credentials();
+            emit_event(
+                "node.started",
+                json!({
+                    "nodeName": node.name,
+                    "nodeType": node.node_type,
+                    "runIndex": run_index,
+                    "inputCount": input_count,
+                }),
+                &start_creds,
+            );
+        }
 
         // 1. Check pinData override
         if let Some(pinned_raw) = wf.pin_data.get(&node.name) {
@@ -679,7 +812,24 @@ fn execute_workflow_internal(
             let pinned_items: Vec<Value> = pinned_raw.iter().map(unwrap_n8n_item).collect();
             let produced = vec![pinned_items];
             let duration_us = node_t0.elapsed().as_micros() as u64;
-            let output_counts = produced.iter().map(Vec::len).collect();
+            let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+            if options.event_bus.is_some() {
+                let lc = oauth2_state.snapshot_credentials();
+                emit_event(
+                    "node.finished",
+                    json!({
+                        "nodeName": node.name,
+                        "nodeType": node.node_type,
+                        "runIndex": run_index,
+                        "durationUs": duration_us,
+                        "outputCounts": output_counts,
+                        "pinned": true,
+                        "disabled": node.disabled,
+                        "error": Value::Null,
+                    }),
+                    &lc,
+                );
+            }
             trace.push(NodeExecutionTrace {
                 node_name: node.name.clone(),
                 node_type: node.node_type.clone(),
@@ -738,7 +888,24 @@ fn execute_workflow_internal(
             let primary = inputs.get(&0).cloned().unwrap_or_default();
             let produced = vec![primary];
             let duration_us = node_t0.elapsed().as_micros() as u64;
-            let output_counts = produced.iter().map(Vec::len).collect();
+            let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+            if options.event_bus.is_some() {
+                let lc = oauth2_state.snapshot_credentials();
+                emit_event(
+                    "node.finished",
+                    json!({
+                        "nodeName": node.name,
+                        "nodeType": node.node_type,
+                        "runIndex": run_index,
+                        "durationUs": duration_us,
+                        "outputCounts": output_counts,
+                        "disabled": true,
+                        "pinned": false,
+                        "error": Value::Null,
+                    }),
+                    &lc,
+                );
+            }
             trace.push(NodeExecutionTrace {
                 node_name: node.name.clone(),
                 node_type: node.node_type.clone(),
@@ -1204,7 +1371,21 @@ fn execute_workflow_internal(
                     webhook_response = outcome.webhook_response;
                 }
 
-                let output_counts = outcome.outputs.iter().map(Vec::len).collect();
+                let output_counts: Vec<usize> = outcome.outputs.iter().map(Vec::len).collect();
+                if options.event_bus.is_some() {
+                    emit_event(
+                        "node.finished",
+                        json!({
+                            "nodeName": node.name,
+                            "nodeType": node.node_type,
+                            "runIndex": run_index,
+                            "durationUs": duration_us,
+                            "outputCounts": output_counts,
+                            "error": first_err,
+                        }),
+                        &live_creds,
+                    );
+                }
                 trace.push(NodeExecutionTrace {
                     node_name: node.name.clone(),
                     node_type: node.node_type.clone(),
@@ -1344,8 +1525,22 @@ fn execute_workflow_internal(
                             output_counts: vec![0],
                             disabled: false,
                             pinned: false,
-                            error: Some(msg),
+                            error: Some(msg.clone()),
                         });
+                        if options.event_bus.is_some() {
+                            emit_event(
+                                "node.finished",
+                                json!({
+                                    "nodeName": node.name,
+                                    "nodeType": node.node_type,
+                                    "runIndex": run_index,
+                                    "durationUs": duration_us,
+                                    "outputCounts": [0],
+                                    "error": msg,
+                                }),
+                                &live_creds_err,
+                            );
+                        }
                         return Err(fail(
                             err,
                             Some(node.name.clone()),
@@ -1482,6 +1677,28 @@ fn execute_workflow_internal(
     }
 
     let live_creds = oauth2_state.snapshot_credentials();
+    scrub_external_secrets_from_http(&mut http_requests, options.secrets.as_deref());
+    scrub_external_secrets_from_trace_and_errors(
+        &mut trace,
+        &mut errors,
+        options.secrets.as_deref(),
+    );
+    let total_duration_us = total_t0.elapsed().as_micros() as u64;
+    let final_status = if pending_resume.is_some() {
+        "waiting"
+    } else {
+        "success"
+    };
+    emit_event(
+        "execution.finished",
+        json!({
+            "status": final_status,
+            "durationUs": total_duration_us,
+            "nodeCount": trace.len(),
+            "errorCount": errors.len(),
+        }),
+        &live_creds,
+    );
     Ok((
         ExecutionResult {
             node_outputs,
@@ -1492,7 +1709,7 @@ fn execute_workflow_internal(
             webhook_response,
             pending_resume,
             error_workflow_result: None,
-            total_duration_us: total_t0.elapsed().as_micros() as u64,
+            total_duration_us,
         },
         live_creds,
     ))
@@ -1546,6 +1763,7 @@ fn maybe_dispatch_error_workflow(
 
     let mut child_opts = options.clone();
     child_opts.current_subworkflow_depth = options.current_subworkflow_depth.saturating_add(1);
+    child_opts.event_bus = None;
     let mut safe_err_wf = err_wf;
     // Prevent self-looping error workflows unless explicitly chained to another workflow
     if safe_err_wf.settings.error_workflow.as_deref() == Some(err_wf_id.as_str()) {
@@ -1671,6 +1889,7 @@ fn exec_subworkflow_node(
     child_opts.subworkflow_call_stack = next_stack;
     child_opts.resume_webhook_token = None;
     child_opts.resume_webhook_payload = None;
+    child_opts.event_bus = None;
 
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("once");
     let mut all_out = Vec::new();

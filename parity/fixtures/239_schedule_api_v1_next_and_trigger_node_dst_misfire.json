@@ -1,0 +1,109 @@
+{
+  "workflow": {
+    "id": "wf-p11-sse-basic",
+    "name": "Pass 11 SSE Basic",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "sse-basic"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Enrich",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "orderId",
+                "value": "={{ $json.body.orderId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "doubled",
+                "value": "={{ $json.body.qty * 2 }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { ok: true, orderId: $json.orderId, doubled: $json.doubled } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Enrich",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Enrich": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/schedules/next",
+      "body": {
+        "cron": "30 2 * * *",
+        "timezone": "America/New_York",
+        "from": "2026-03-08T06:00:00Z",
+        "count": 2,
+        "lastRun": "2026-03-06T00:00:00Z",
+        "misfirePolicy": "run-once"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "timezone": "America/New_York",
+        "occurrences.0.utc_rfc3339": "2026-03-08T07:00:00Z",
+        "occurrences.0.dst_adjusted": true,
+        "occurrences.1.utc_rfc3339": "2026-03-09T06:30:00Z",
+        "misfire.policy": "run-once",
+        "misfire.missed_total": 2,
+        "misfire.skipped_count": 1
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/schedules/next",
+      "body": {
+        "cron": "invalid cron",
+        "timezone": "UTC"
+      },
+      "expected_status": 400
+    }
+  ],
+  "expected_persisted_executions": 0
+}

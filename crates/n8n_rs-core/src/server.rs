@@ -10,17 +10,23 @@ use crate::engine::{
     ExecutionOptions,
 };
 use crate::error::EngineError;
+use crate::event_stream::{
+    format_sse_frame, synthesize_events_from_execution, ExecutionEventBus, ExecutionStreamEvent,
+};
 use crate::http_client::HttpSecurityPolicy;
 use crate::metrics::MetricsRegistry;
 use crate::multipart::{
     extract_multipart_boundary, parse_multipart_form_data, DEFAULT_MAX_MULTIPART_PARTS,
 };
-use crate::nodes_ext::{cron_matches, extract_schedule_cron};
+use crate::nodes_ext::extract_schedule_cron;
 use crate::nodes_pass3::{constant_time_eq, make_binary_entry};
 use crate::resilience::ResilienceController;
+use crate::schedule::{CronSchedule, MisfirePolicy, ScheduleTimezone};
+use crate::secrets::{KeyRotationReport, SecretsManager};
 use crate::storage::{
-    redact_credential_secrets, CredentialCipher, CredentialRecord, DeadLetterRecord,
-    DlqReplayOutcome, Storage, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
+    redact_credential_secrets, CapturedWebhookRecord, CredentialCipher, CredentialRecord,
+    DeadLetterRecord, DlqReplayOutcome, Storage, WebhookIdempotencyRecord, WebhookReplayOutcome,
+    DEFAULT_TENANT_ID,
 };
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
@@ -35,7 +41,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -210,6 +216,10 @@ pub struct ServerConfig {
     pub api_keys: Vec<ApiKeySpec>,
     /// Optional shared Circuit Breaker & Concurrency Bulkhead resilience controller.
     pub resilience: Option<Arc<ResilienceController>>,
+    /// Optional external secrets manager (`{{$secrets.vault.*}}`, `{{$secrets.aws.*}}`, `{{$secrets.env.*}}`).
+    pub secrets: Option<Arc<SecretsManager>>,
+    /// Optional shared real-time SSE execution event bus.
+    pub event_bus: Option<Arc<ExecutionEventBus>>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
     pub enable_cron_runner: bool,
@@ -237,6 +247,8 @@ impl Default for ServerConfig {
             tenant_tokens: Vec::new(),
             api_keys: Vec::new(),
             resilience: None,
+            secrets: None,
+            event_bus: None,
             db_path: None,
             encryption_key: None,
             enable_cron_runner: true,
@@ -274,6 +286,14 @@ fn default_auth_mode() -> String {
     "none".to_string()
 }
 
+fn default_schedule_tz() -> String {
+    "UTC".to_string()
+}
+
+fn default_misfire_policy_str() -> String {
+    "skip".to_string()
+}
+
 /// Registered cron schedule metadata from `n8n-nodes-base.scheduleTrigger` workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RegisteredSchedule {
@@ -284,6 +304,12 @@ pub struct RegisteredSchedule {
     pub node_name: String,
     pub cron_expression: String,
     pub active: bool,
+    #[serde(default = "default_schedule_tz")]
+    pub timezone: String,
+    #[serde(default = "default_misfire_policy_str")]
+    pub misfire_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_catch_up: Option<usize>,
 }
 
 /// Result of a single deterministic or background cron scheduler tick.
@@ -322,9 +348,11 @@ struct ServerState {
     tenant_tokens: Vec<TenantApiToken>,
     api_keys: Vec<ApiKeySpec>,
     resilience: Arc<ResilienceController>,
+    secrets: Option<Arc<SecretsManager>>,
+    event_bus: Arc<ExecutionEventBus>,
     storage: Mutex<Storage>,
     db_path: Option<String>,
-    cipher: Option<CredentialCipher>,
+    cipher: RwLock<Option<CredentialCipher>>,
     listen_addr: SocketAddr,
     cron_fired_minutes: Mutex<BTreeSet<(String, String, String)>>,
     waiting_executions: Mutex<BTreeMap<String, PendingWaitRecord>>,
@@ -377,6 +405,49 @@ impl WebhookServerHandle {
         Arc::clone(&self.state.resilience)
     }
 
+    pub fn event_bus(&self) -> Arc<ExecutionEventBus> {
+        Arc::clone(&self.state.event_bus)
+    }
+
+    pub fn secrets(&self) -> Option<Arc<SecretsManager>> {
+        self.state.secrets.clone()
+    }
+
+    /// Atomically rotates all encrypted SQLite credentials from `old_passphrase` to `new_passphrase`
+    /// and hot-swaps the running server's in-memory cipher with zero downtime.
+    pub fn rotate_encryption_key(
+        &self,
+        old_passphrase: &str,
+        new_passphrase: &str,
+    ) -> Result<KeyRotationReport, EngineError> {
+        rotate_server_encryption_key(&self.state, old_passphrase, new_passphrase)
+    }
+
+    /// Lists captured webhook envelopes scoped to `tenant_id`.
+    pub fn list_captured_webhooks_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CapturedWebhookRecord>, EngineError> {
+        let guard = self
+            .state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        guard.list_captured_webhooks_for_tenant(tenant_id, workflow_id, limit)
+    }
+
+    /// Replays a captured webhook envelope scoped to `tenant_id` in `--dry-run` or `--apply` mode.
+    pub fn replay_captured_webhook_for_tenant(
+        &self,
+        tenant_id: &str,
+        capture_id: &str,
+        dry_run: bool,
+    ) -> Result<WebhookReplayOutcome, EngineError> {
+        replay_server_captured_webhook(&self.state, tenant_id, capture_id, dry_run)
+    }
+
     pub fn workflow_count(&self) -> usize {
         self.state.workflows.lock().map(|g| g.len()).unwrap_or(0)
     }
@@ -413,16 +484,14 @@ impl WebhookServerHandle {
         cred_type: &str,
         data: &Value,
     ) -> Result<(), EngineError> {
-        let cipher =
-            self.state.cipher.as_ref().ok_or_else(|| {
-                EngineError::Crypto("server has no encryption_key configured".into())
-            })?;
+        let cipher = current_cipher(&self.state)
+            .ok_or_else(|| EngineError::Crypto("server has no encryption_key configured".into()))?;
         let guard = self
             .state
             .storage
             .lock()
             .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
-        guard.save_credential_for_tenant(tenant_id, cipher, id, name, cred_type, data)
+        guard.save_credential_for_tenant(tenant_id, &cipher, id, name, cred_type, data)
     }
 
     /// Evaluates all registered `scheduleTrigger` workflows against an injected deterministic
@@ -433,7 +502,19 @@ impl WebhookServerHandle {
         now: DateTime<Utc>,
         dry_run: bool,
     ) -> Result<CronTickReport, EngineError> {
-        evaluate_cron_tick(&self.state, now, dry_run, false)
+        evaluate_cron_tick(&self.state, now, dry_run, false, None)
+    }
+
+    /// Evaluates registered `scheduleTrigger` workflows over a misfire recovery window
+    /// `(last_run, now]`, honoring each schedule's configured timezone and misfire policy
+    /// (`skip`, `run-once`, or bounded `catch-up`).
+    pub fn run_cron_tick_with_misfire(
+        &self,
+        last_run: DateTime<Utc>,
+        now: DateTime<Utc>,
+        dry_run: bool,
+    ) -> Result<CronTickReport, EngineError> {
+        evaluate_cron_tick(&self.state, now, dry_run, false, Some(last_run))
     }
 
     /// Lists persisted Dead-Letter Queue records from this server's SQLite store (default tenant).
@@ -727,6 +808,8 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                 });
             } else if node.node_type == "n8n-nodes-base.scheduleTrigger" && !node.disabled {
                 if let Some(cron_expr) = extract_schedule_cron(&node.parameters) {
+                    let (timezone, misfire_policy, max_catch_up) =
+                        extract_schedule_meta(&node.parameters);
                     schedules.push(RegisteredSchedule {
                         tenant_id: tid.clone(),
                         workflow_id: wf_id.clone(),
@@ -734,6 +817,9 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                         node_name: node.name.clone(),
                         cron_expression: cron_expr,
                         active: wf.active,
+                        timezone,
+                        misfire_policy,
+                        max_catch_up,
                     });
                 }
             }
@@ -778,9 +864,13 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         resilience: config
             .resilience
             .unwrap_or_else(|| Arc::new(ResilienceController::new())),
+        secrets: config.secrets,
+        event_bus: config
+            .event_bus
+            .unwrap_or_else(|| Arc::new(ExecutionEventBus::new())),
         storage: Mutex::new(storage),
         db_path: db_path_str,
-        cipher,
+        cipher: RwLock::new(cipher),
         listen_addr,
         cron_fired_minutes: Mutex::new(BTreeSet::new()),
         waiting_executions: Mutex::new(BTreeMap::new()),
@@ -810,7 +900,7 @@ fn cron_runner_loop(
         if elapsed >= step {
             elapsed = Duration::ZERO;
             let now = Utc::now();
-            let _ = evaluate_cron_tick(&state, now, dry_run, true);
+            let _ = evaluate_cron_tick(&state, now, dry_run, true, None);
         }
         let nap = Duration::from_millis(25);
         thread::sleep(nap);
@@ -818,11 +908,119 @@ fn cron_runner_loop(
     }
 }
 
+fn extract_schedule_meta(params: &Value) -> (String, String, Option<usize>) {
+    let timezone = params
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UTC")
+        .to_string();
+    let misfire_policy = params
+        .get("misfirePolicy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("skip")
+        .to_string();
+    let max_catch_up = params
+        .get("maxCatchUp")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    (timezone, misfire_policy, max_catch_up)
+}
+
+fn current_cipher(state: &ServerState) -> Option<CredentialCipher> {
+    state.cipher.read().ok().and_then(|g| g.clone())
+}
+
+fn rotate_server_encryption_key(
+    state: &ServerState,
+    old_passphrase: &str,
+    new_passphrase: &str,
+) -> Result<KeyRotationReport, EngineError> {
+    let old_cipher = CredentialCipher::from_passphrase(old_passphrase)?;
+    let new_cipher = CredentialCipher::from_passphrase(new_passphrase)?;
+    let mut cipher_guard = state
+        .cipher
+        .write()
+        .map_err(|_| EngineError::Crypto("cipher lock poisoned".into()))?;
+    let storage_guard = state
+        .storage
+        .lock()
+        .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+    let report = storage_guard.rotate_credentials_atomic(&old_cipher, &new_cipher)?;
+    *cipher_guard = Some(new_cipher);
+    Ok(report)
+}
+
+fn replay_server_captured_webhook(
+    state: &ServerState,
+    tenant_id: &str,
+    capture_id: &str,
+    dry_run: bool,
+) -> Result<WebhookReplayOutcome, EngineError> {
+    let cap = {
+        let guard = state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        guard
+            .get_captured_webhook_for_tenant(tenant_id, capture_id)?
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!("captured webhook '{capture_id}' not found"))
+            })?
+    };
+
+    let wf_override = state.workflows.lock().ok().and_then(|g| {
+        g.get(&(tenant_id.to_string(), cap.workflow_id.clone()))
+            .cloned()
+    });
+    let tenant_subs = state
+        .sub_workflows
+        .lock()
+        .ok()
+        .and_then(|g| g.get(tenant_id).cloned())
+        .unwrap_or_default();
+    let credentials = load_server_credentials_for_tenant(state, tenant_id);
+    let opts = ExecutionOptions {
+        sub_workflows: tenant_subs.clone(),
+        error_workflows: tenant_subs,
+        credentials,
+        http_security_policy: state.http_security_policy.clone(),
+        live_postgres: state.live_postgres,
+        credential_store_path: state.db_path.clone(),
+        credential_cipher: current_cipher(state),
+        credential_tenant_id: tenant_id.to_string(),
+        resilience: Some(Arc::clone(&state.resilience)),
+        secrets: state.secrets.clone(),
+        event_bus: if dry_run {
+            None
+        } else {
+            Some(Arc::clone(&state.event_bus))
+        },
+        ..ExecutionOptions::default()
+    };
+
+    let guard = state
+        .storage
+        .lock()
+        .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+    guard.replay_captured_webhook_for_tenant(
+        tenant_id,
+        capture_id,
+        wf_override.as_ref(),
+        &opts,
+        dry_run,
+    )
+}
+
 fn evaluate_cron_tick(
     state: &ServerState,
     now: DateTime<Utc>,
     dry_run: bool,
     dedup_per_minute: bool,
+    last_run_override: Option<DateTime<Utc>>,
 ) -> Result<CronTickReport, EngineError> {
     let tick_ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let minute_key = format!("{}-{:02}:{:02}", now.date_naive(), now.hour(), now.minute());
@@ -841,121 +1039,161 @@ fn evaluate_cron_tick(
             continue;
         }
         evaluated_count += 1;
-        let matched = cron_matches(&sched.cron_expression, now)?;
-        if !matched {
+        let parsed_sched = CronSchedule::parse(&sched.cron_expression)?;
+        let tz = ScheduleTimezone::parse(&sched.timezone)?;
+        let fire_times: Vec<DateTime<Utc>> = if let Some(last_run) = last_run_override {
+            let policy = MisfirePolicy::parse(&sched.misfire_policy, sched.max_catch_up)?;
+            let decision = parsed_sched.evaluate_misfire_window(&tz, last_run, now, policy)?;
+            decision.to_fire.into_iter().map(|o| o.utc).collect()
+        } else if parsed_sched.matches_in_timezone(now, &tz) {
+            vec![now]
+        } else {
+            Vec::new()
+        };
+
+        if fire_times.is_empty() {
             continue;
         }
-        if dedup_per_minute {
-            if let Ok(mut guard) = state.cron_fired_minutes.lock() {
-                let dedup_key = (
-                    sched.tenant_id.clone(),
-                    sched.workflow_id.clone(),
-                    minute_key.clone(),
-                );
-                if !guard.insert(dedup_key) {
-                    continue;
+
+        for fire_dt in fire_times {
+            let fire_ts = fire_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            if dedup_per_minute {
+                if let Ok(mut guard) = state.cron_fired_minutes.lock() {
+                    let dedup_key = (
+                        sched.tenant_id.clone(),
+                        sched.workflow_id.clone(),
+                        minute_key.clone(),
+                    );
+                    if !guard.insert(dedup_key) {
+                        continue;
+                    }
                 }
             }
-        }
-        triggered_workflows.push(sched.workflow_id.clone());
-        if dry_run {
-            continue;
-        }
+            triggered_workflows.push(sched.workflow_id.clone());
+            if dry_run {
+                continue;
+            }
 
-        let wf_opt = state.workflows.lock().ok().and_then(|g| {
-            g.get(&(sched.tenant_id.clone(), sched.workflow_id.clone()))
-                .cloned()
-        });
-        let Some(wf) = wf_opt else {
-            continue;
-        };
-        let tenant_subs = state
-            .sub_workflows
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&sched.tenant_id).cloned())
-            .unwrap_or_default();
-        let credentials = load_server_credentials_for_tenant(state, &sched.tenant_id);
-        let opts = ExecutionOptions {
-            sub_workflows: tenant_subs.clone(),
-            error_workflows: tenant_subs,
-            credentials,
-            execution_mode: "schedule".to_string(),
-            now_override: Some(now),
-            ..ExecutionOptions::default()
-        };
-        let trigger_item = json!({
-            "timestamp": tick_ts,
-            "cronExpression": sched.cron_expression,
-            "trigger": "schedule",
-        });
+            let wf_opt = state.workflows.lock().ok().and_then(|g| {
+                g.get(&(sched.tenant_id.clone(), sched.workflow_id.clone()))
+                    .cloned()
+            });
+            let Some(wf) = wf_opt else {
+                continue;
+            };
+            let tenant_subs = state
+                .sub_workflows
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&sched.tenant_id).cloned())
+                .unwrap_or_default();
+            let credentials = load_server_credentials_for_tenant(state, &sched.tenant_id);
+            let pre_exec_id = Storage::generate_execution_id();
+            let opts = ExecutionOptions {
+                sub_workflows: tenant_subs.clone(),
+                error_workflows: tenant_subs,
+                credentials: credentials.clone(),
+                execution_id: Some(pre_exec_id.clone()),
+                execution_mode: "schedule".to_string(),
+                now_override: Some(fire_dt),
+                http_security_policy: state.http_security_policy.clone(),
+                live_postgres: state.live_postgres,
+                credential_store_path: state.db_path.clone(),
+                credential_cipher: current_cipher(state),
+                credential_tenant_id: sched.tenant_id.clone(),
+                resilience: Some(Arc::clone(&state.resilience)),
+                secrets: state.secrets.clone(),
+                event_bus: Some(Arc::clone(&state.event_bus)),
+                ..ExecutionOptions::default()
+            };
+            let trigger_item = json!({
+                "timestamp": fire_ts,
+                "cronExpression": sched.cron_expression,
+                "timezone": sched.timezone,
+                "trigger": "schedule",
+            });
 
-        let started_at = tick_ts.clone();
-        let t0 = Instant::now();
-        state.metrics.inc_active_queue();
-        let exec_res = execute_workflow_capturing_failure(&wf, vec![trigger_item], &opts);
-        state.metrics.dec_active_queue();
-        let duration_us = t0.elapsed().as_micros() as u64;
-        let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let started_at = fire_ts.clone();
+            let t0 = Instant::now();
+            state.metrics.inc_active_queue();
+            let exec_res = execute_workflow_capturing_failure(&wf, vec![trigger_item], &opts);
+            state.metrics.dec_active_queue();
+            let duration_us = t0.elapsed().as_micros() as u64;
+            let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        let exec_id = match state.storage.lock() {
-            Ok(guard) => match &exec_res {
-                Ok(res) => {
-                    state
-                        .metrics
-                        .record_workflow_execution("success", &res.trace);
-                    guard
-                        .record_execution_for_tenant(
-                            &sched.tenant_id,
-                            &sched.workflow_id,
-                            &sched.workflow_name,
-                            "schedule",
-                            &started_at,
-                            &finished_at,
-                            duration_us,
-                            Ok(res),
-                        )
-                        .unwrap_or_else(|_| "unpersisted".to_string())
-                }
-                Err(snap) => {
-                    state
-                        .metrics
-                        .record_workflow_execution("error", &snap.trace);
-                    let es = snap.error.to_string();
-                    let eid = guard
-                        .record_execution_for_tenant(
-                            &sched.tenant_id,
-                            &sched.workflow_id,
-                            &sched.workflow_name,
-                            "schedule",
-                            &started_at,
-                            &finished_at,
-                            duration_us,
-                            Err(&es),
-                        )
-                        .unwrap_or_else(|_| "unpersisted".to_string());
-                    let _ = guard.record_dead_letter_for_tenant(
-                        &sched.tenant_id,
-                        &eid,
-                        &sched.workflow_id,
-                        &sched.workflow_name,
-                        "schedule",
-                        snap.failed_node.as_deref(),
-                        &es,
-                        std::slice::from_ref(&json!({
-                            "timestamp": tick_ts,
-                            "cronExpression": sched.cron_expression,
-                            "trigger": "schedule",
-                        })),
-                        &snap.partial_outputs,
-                        &opts.credentials,
-                    );
+            let exec_id = match state.storage.lock() {
+                Ok(guard) => {
+                    let eid = match &exec_res {
+                        Ok(res) => {
+                            state
+                                .metrics
+                                .record_workflow_execution("success", &res.trace);
+                            guard
+                                .record_execution_with_id_for_tenant(
+                                    &pre_exec_id,
+                                    &sched.tenant_id,
+                                    &sched.workflow_id,
+                                    &sched.workflow_name,
+                                    "schedule",
+                                    &started_at,
+                                    &finished_at,
+                                    duration_us,
+                                    Ok(res),
+                                    &credentials,
+                                    state.secrets.as_deref(),
+                                )
+                                .unwrap_or_else(|_| pre_exec_id.clone())
+                        }
+                        Err(snap) => {
+                            state
+                                .metrics
+                                .record_workflow_execution("error", &snap.trace);
+                            let es = snap.error.to_string();
+                            let eid = guard
+                                .record_execution_with_id_for_tenant(
+                                    &pre_exec_id,
+                                    &sched.tenant_id,
+                                    &sched.workflow_id,
+                                    &sched.workflow_name,
+                                    "schedule",
+                                    &started_at,
+                                    &finished_at,
+                                    duration_us,
+                                    Err(&es),
+                                    &credentials,
+                                    state.secrets.as_deref(),
+                                )
+                                .unwrap_or_else(|_| pre_exec_id.clone());
+                            let _ = guard.record_dead_letter_for_tenant(
+                                &sched.tenant_id,
+                                &eid,
+                                &sched.workflow_id,
+                                &sched.workflow_name,
+                                "schedule",
+                                snap.failed_node.as_deref(),
+                                &es,
+                                std::slice::from_ref(&json!({
+                                    "timestamp": fire_ts,
+                                    "cronExpression": sched.cron_expression,
+                                    "trigger": "schedule",
+                                })),
+                                &snap.partial_outputs,
+                                &opts.credentials,
+                            );
+                            eid
+                        }
+                    };
+                    if let Some((evs, _)) =
+                        state.event_bus.snapshot_events(&sched.tenant_id, &eid, 0)
+                    {
+                        let _ = guard.record_execution_events_for_tenant(&sched.tenant_id, &evs);
+                    }
                     eid
                 }
-            },
-            Err(_) => "unpersisted".to_string(),
-        };
-        execution_ids.push(exec_id);
+                Err(_) => "unpersisted".to_string(),
+            };
+            execution_ids.push(exec_id);
+        }
     }
 
     Ok(CronTickReport {
@@ -971,10 +1209,10 @@ fn load_server_credentials_for_tenant(
     state: &ServerState,
     tenant_id: &str,
 ) -> BTreeMap<String, CredentialRecord> {
-    if let Some(ref cipher) = state.cipher {
+    if let Some(cipher) = current_cipher(state) {
         match state.storage.lock() {
             Ok(guard) => guard
-                .load_all_credentials_for_tenant(tenant_id, cipher)
+                .load_all_credentials_for_tenant(tenant_id, &cipher)
                 .unwrap_or_default(),
             Err(_) => BTreeMap::new(),
         }
@@ -1126,6 +1364,8 @@ fn sync_workflow_into_memory_with_activation(
         for node in &wf.nodes {
             if node.node_type == "n8n-nodes-base.scheduleTrigger" && !node.disabled {
                 if let Some(cron_expr) = extract_schedule_cron(&node.parameters) {
+                    let (timezone, misfire_policy, max_catch_up) =
+                        extract_schedule_meta(&node.parameters);
                     scheds.push(RegisteredSchedule {
                         tenant_id: tenant_id.to_string(),
                         workflow_id: wf_id.to_string(),
@@ -1133,6 +1373,9 @@ fn sync_workflow_into_memory_with_activation(
                         node_name: node.name.clone(),
                         cron_expression: cron_expr,
                         active: wf.active,
+                        timezone,
+                        misfire_policy,
+                        max_catch_up,
                     });
                 }
             }
@@ -1728,7 +1971,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         &cred_summaries,
                         &execs,
                         &dlq,
-                        state.cipher.is_some(),
+                        current_cipher(state).is_some(),
                         &audit_req.additional_options,
                         now_utc,
                     );
@@ -1795,7 +2038,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     send_api_error(&mut stream, state, &req, st, &msg);
                     return;
                 }
-                let Some(ref cipher) = state.cipher else {
+                let Some(cipher) = current_cipher(state) else {
                     send_api_error(
                         &mut stream,
                         state,
@@ -1851,7 +2094,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let save_res = match state.storage.lock() {
                     Ok(guard) => guard.save_credential_for_tenant(
                         &caller.tenant_id,
-                        cipher,
+                        &cipher,
                         &id,
                         name,
                         cred_type,
@@ -1877,6 +2120,284 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     Err(e) => {
                         send_api_error(&mut stream, state, &req, 500, &e.to_string());
                     }
+                }
+                return;
+            }
+        }
+
+        // 1e. REST API: POST /api/v1/secrets/rotate (zero-downtime atomic SQLite envelope key rotation)
+        if req.method == "POST" && req.path == "/api/v1/secrets/rotate" {
+            if let Err((st, msg)) =
+                authorize_scope(caller.role, &caller.scopes, SCOPE_CREDENTIAL_WRITE)
+            {
+                send_api_error(&mut stream, state, &req, st, &msg);
+                return;
+            }
+            let body_text = String::from_utf8_lossy(&req.body_bytes);
+            let parsed: Value = match serde_json::from_str(&body_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &format!("invalid JSON: {e}"));
+                    return;
+                }
+            };
+            let old_key = parsed.get("oldKey").and_then(Value::as_str).unwrap_or("");
+            let new_key = parsed.get("newKey").and_then(Value::as_str).unwrap_or("");
+            if old_key.is_empty() || new_key.is_empty() {
+                send_api_error(
+                    &mut stream,
+                    state,
+                    &req,
+                    400,
+                    "both 'oldKey' and 'newKey' must be non-empty",
+                );
+                return;
+            }
+            match rotate_server_encryption_key(state, old_key, new_key) {
+                Ok(report) => {
+                    let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+                    send_api_json(&mut stream, state, &req, 200, &body);
+                }
+                Err(EngineError::Crypto(msg)) => {
+                    send_api_error(&mut stream, state, &req, 400, &msg);
+                }
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 500, &e.to_string());
+                }
+            }
+            return;
+        }
+
+        // 1f. REST API: POST /api/v1/schedules/next (DST-aware next-N + misfire calculator)
+        if req.method == "POST" && req.path == "/api/v1/schedules/next" {
+            if let Err((st, msg)) =
+                authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_READ)
+            {
+                send_api_error(&mut stream, state, &req, st, &msg);
+                return;
+            }
+            let body_text = String::from_utf8_lossy(&req.body_bytes);
+            let parsed: Value = match serde_json::from_str(&body_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &format!("invalid JSON: {e}"));
+                    return;
+                }
+            };
+            let cron_expr = parsed
+                .get("cron")
+                .or_else(|| parsed.get("cronExpression"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tz_spec = parsed
+                .get("timezone")
+                .and_then(Value::as_str)
+                .unwrap_or("UTC");
+            let count = parsed
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .min(100) as usize;
+            let from_dt = match parsed.get("from").and_then(Value::as_str) {
+                Some(s) => match chrono::DateTime::parse_from_rfc3339(s) {
+                    Ok(dt) => dt.with_timezone(&Utc),
+                    Err(e) => {
+                        send_api_error(
+                            &mut stream,
+                            state,
+                            &req,
+                            400,
+                            &format!("invalid 'from' timestamp: {e}"),
+                        );
+                        return;
+                    }
+                },
+                None => Utc::now(),
+            };
+            let sched = match CronSchedule::parse(cron_expr) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                    return;
+                }
+            };
+            let tz = match ScheduleTimezone::parse(tz_spec) {
+                Ok(t) => t,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                    return;
+                }
+            };
+            let occurrences = match sched.next_n(from_dt, count, &tz) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                    return;
+                }
+            };
+            let misfire = if let Some(lr_str) = parsed.get("lastRun").and_then(Value::as_str) {
+                let lr_dt = match chrono::DateTime::parse_from_rfc3339(lr_str) {
+                    Ok(dt) => dt.with_timezone(&Utc),
+                    Err(e) => {
+                        send_api_error(
+                            &mut stream,
+                            state,
+                            &req,
+                            400,
+                            &format!("invalid 'lastRun' timestamp: {e}"),
+                        );
+                        return;
+                    }
+                };
+                let pol_name = parsed
+                    .get("misfirePolicy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("skip");
+                let max_cu = parsed
+                    .get("maxCatchUp")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let pol = match MisfirePolicy::parse(pol_name, max_cu) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                        return;
+                    }
+                };
+                match sched.evaluate_misfire_window(&tz, lr_dt, from_dt, pol) {
+                    Ok(dec) => Some(dec),
+                    Err(e) => {
+                        send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let body = json!({
+                "cron": sched.expression(),
+                "timezone": tz.name(),
+                "from": from_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "occurrences": occurrences,
+                "misfire": misfire,
+            })
+            .to_string();
+            send_api_json(&mut stream, state, &req, 200, &body);
+            return;
+        }
+
+        // 1g. REST API: Captured Webhook Inspector & Replay (`/api/v1/webhooks/captures`)
+        if req.method == "GET" && req.path == "/api/v1/webhooks/captures" {
+            if let Err((st, msg)) =
+                authorize_scope(caller.role, &caller.scopes, SCOPE_EXECUTION_READ)
+            {
+                send_api_error(&mut stream, state, &req, st, &msg);
+                return;
+            }
+            let limit = match parse_limit_param(&req.query) {
+                Ok(l) => l,
+                Err(e) => {
+                    send_api_error(&mut stream, state, &req, 400, &e.to_string());
+                    return;
+                }
+            };
+            let cursor = req.query.get("cursor").map(String::as_str);
+            let wf_filter = req.query.get("workflowId").map(String::as_str);
+            let rows_res = match state.storage.lock() {
+                Ok(guard) => {
+                    guard.list_captured_webhooks_for_tenant(&caller.tenant_id, wf_filter, 1000)
+                }
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match rows_res {
+                Ok(rows) => match paginate_items(rows, limit, cursor) {
+                    Ok(page) => {
+                        let body = serde_json::to_string(&page).unwrap_or_else(|_| "{}".into());
+                        send_api_json(&mut stream, state, &req, 200, &body);
+                    }
+                    Err(e) => send_api_error(&mut stream, state, &req, 400, &e.to_string()),
+                },
+                Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
+            }
+            return;
+        }
+
+        if let Some(rest) = req.path.strip_prefix("/api/v1/webhooks/captures/") {
+            if req.method == "POST" {
+                if let Some(cap_id) = rest.strip_suffix("/replay") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_EXECUTION_WRITE)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let cap_id = cap_id.trim_matches('/');
+                    let body_text = String::from_utf8_lossy(&req.body_bytes);
+                    let parsed_req: Value = if body_text.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+                    };
+                    let dry_run = parsed_req
+                        .get("dryRun")
+                        .or_else(|| parsed_req.get("dry_run"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    match replay_server_captured_webhook(state, &caller.tenant_id, cap_id, dry_run)
+                    {
+                        Ok(outcome) => {
+                            let body =
+                                serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
+                            let mut hdrs = BTreeMap::new();
+                            if let Some(ref eid) = outcome.execution_id {
+                                hdrs.insert("X-Execution-Id".to_string(), eid.clone());
+                            }
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                200,
+                                "application/json",
+                                &hdrs,
+                                &body,
+                            );
+                        }
+                        Err(EngineError::InvalidInput(msg)) => {
+                            send_api_error(&mut stream, state, &req, 404, &msg);
+                        }
+                        Err(e) => {
+                            send_api_error(&mut stream, state, &req, 500, &e.to_string());
+                        }
+                    }
+                    return;
+                }
+            }
+            if req.method == "GET" && !rest.contains('/') {
+                if let Err((st, msg)) =
+                    authorize_scope(caller.role, &caller.scopes, SCOPE_EXECUTION_READ)
+                {
+                    send_api_error(&mut stream, state, &req, st, &msg);
+                    return;
+                }
+                let cap_id = rest.trim_matches('/');
+                let row_res = match state.storage.lock() {
+                    Ok(guard) => guard.get_captured_webhook_for_tenant(&caller.tenant_id, cap_id),
+                    Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                };
+                match row_res {
+                    Ok(Some(rec)) => {
+                        let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                        send_api_json(&mut stream, state, &req, 200, &body);
+                    }
+                    Ok(None) => send_api_error(
+                        &mut stream,
+                        state,
+                        &req,
+                        404,
+                        &format!("captured webhook '{cap_id}' not found"),
+                    ),
+                    Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
                 }
                 return;
             }
@@ -3086,8 +3607,34 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             return;
         }
 
-        // 5. REST API: GET/DELETE /api/v1/executions/:id & POST /api/v1/executions/:id/retry
+        // 5. REST API: GET /api/v1/executions/:id/stream (SSE), GET/DELETE /api/v1/executions/:id & POST /api/v1/executions/:id/retry
         if let Some(rest) = req.path.strip_prefix("/api/v1/executions/") {
+            if req.method == "GET" {
+                if let Some(exec_id) = rest.strip_suffix("/stream") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_EXECUTION_READ)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let exec_id = exec_id.trim_matches('/');
+                    let last_event_id = req
+                        .headers
+                        .get("last-event-id")
+                        .or_else(|| req.query.get("lastEventId"))
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    handle_execution_sse_stream(
+                        &mut stream,
+                        state,
+                        &req,
+                        &caller.tenant_id,
+                        exec_id,
+                        last_event_id,
+                    );
+                    return;
+                }
+            }
             if req.method == "POST" {
                 if let Some(exec_id) = rest.strip_suffix("/retry") {
                     if let Err((st, msg)) =
@@ -4026,17 +4573,21 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         .ok()
         .and_then(|g| g.get(&wh.tenant_id).cloned())
         .unwrap_or_default();
+    let pre_exec_id = Storage::generate_execution_id();
     let opts = ExecutionOptions {
         sub_workflows: tenant_subs.clone(),
         error_workflows: tenant_subs,
         credentials: credentials.clone(),
+        execution_id: Some(pre_exec_id.clone()),
         execution_mode: "webhook".to_string(),
         http_security_policy: state.http_security_policy.clone(),
         live_postgres: state.live_postgres,
         credential_store_path: state.db_path.clone(),
-        credential_cipher: state.cipher.clone(),
+        credential_cipher: current_cipher(state),
         credential_tenant_id: wh.tenant_id.clone(),
         resilience: Some(Arc::clone(&state.resilience)),
+        secrets: state.secrets.clone(),
+        event_bus: Some(Arc::clone(&state.event_bus)),
         ..ExecutionOptions::default()
     };
 
@@ -4059,18 +4610,28 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .metrics
                 .record_workflow_execution(status_label, &res.trace);
             let exec_id = match state.storage.lock() {
-                Ok(guard) => guard
-                    .record_execution_for_tenant(
-                        &wh.tenant_id,
-                        &wh.workflow_id,
-                        &wh.workflow_name,
-                        "webhook",
-                        &started_at,
-                        &finished_at,
-                        duration_us,
-                        Ok(&res),
-                    )
-                    .unwrap_or_else(|_| "unpersisted".to_string()),
+                Ok(guard) => {
+                    let eid = guard
+                        .record_execution_with_id_for_tenant(
+                            &pre_exec_id,
+                            &wh.tenant_id,
+                            &wh.workflow_id,
+                            &wh.workflow_name,
+                            "webhook",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Ok(&res),
+                            &credentials,
+                            state.secrets.as_deref(),
+                        )
+                        .unwrap_or_else(|_| pre_exec_id.clone());
+                    if let Some((evs, _)) = state.event_bus.snapshot_events(&wh.tenant_id, &eid, 0)
+                    {
+                        let _ = guard.record_execution_events_for_tenant(&wh.tenant_id, &evs);
+                    }
+                    eid
+                }
                 Err(_) => "unpersisted".to_string(),
             };
 
@@ -4144,6 +4705,35 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     )
                 };
 
+            // Persist strictly redacted incoming webhook envelope for inspection & deterministic replay
+            if let Ok(guard) = state.storage.lock() {
+                if let Ok(cap_id) = guard.record_captured_webhook_for_tenant(
+                    &wh.tenant_id,
+                    &wh.workflow_id,
+                    &wh.workflow_name,
+                    &wh.node_name,
+                    &req.method,
+                    &req.path,
+                    &wh.path,
+                    &req.headers,
+                    &req.query,
+                    webhook_item
+                        .get("rawBody")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    webhook_item.get("body").unwrap_or(&Value::Null),
+                    content_type_hdr,
+                    &wh.authentication,
+                    true,
+                    Some(&exec_id),
+                    resp_status,
+                    &credentials,
+                    state.secrets.as_deref(),
+                ) {
+                    resp_hdrs.insert("X-Webhook-Capture-Id".to_string(), cap_id);
+                }
+            }
+
             if let Some((route_key, idem_key, request_hash, now_unix, ttl_secs)) = idempotency_ctx {
                 if resp_status < 500 {
                     let mut cached_hdrs = BTreeMap::new();
@@ -4191,10 +4781,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .metrics
                 .record_workflow_execution("error", &snap.trace);
             let err_str = redact_credential_secrets(&snap.error.to_string(), &credentials);
-            let (exec_id, dlq_id) = match state.storage.lock() {
+            let (exec_id, dlq_id, cap_id) = match state.storage.lock() {
                 Ok(guard) => {
                     let eid = guard
-                        .record_execution_for_tenant(
+                        .record_execution_with_id_for_tenant(
+                            &pre_exec_id,
                             &wh.tenant_id,
                             &wh.workflow_id,
                             &wh.workflow_name,
@@ -4203,8 +4794,14 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                             &finished_at,
                             duration_us,
                             Err(&err_str),
+                            &credentials,
+                            state.secrets.as_deref(),
                         )
-                        .unwrap_or_else(|_| "unpersisted".to_string());
+                        .unwrap_or_else(|_| pre_exec_id.clone());
+                    if let Some((evs, _)) = state.event_bus.snapshot_events(&wh.tenant_id, &eid, 0)
+                    {
+                        let _ = guard.record_execution_events_for_tenant(&wh.tenant_id, &evs);
+                    }
                     let _ = guard.update_execution_failure_metadata(
                         &eid,
                         snap.failed_node.as_deref(),
@@ -4225,14 +4822,42 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                             &credentials,
                         )
                         .ok();
-                    (eid, did)
+                    let cid = guard
+                        .record_captured_webhook_for_tenant(
+                            &wh.tenant_id,
+                            &wh.workflow_id,
+                            &wh.workflow_name,
+                            &wh.node_name,
+                            &req.method,
+                            &req.path,
+                            &wh.path,
+                            &req.headers,
+                            &req.query,
+                            webhook_item
+                                .get("rawBody")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            webhook_item.get("body").unwrap_or(&Value::Null),
+                            content_type_hdr,
+                            &wh.authentication,
+                            true,
+                            Some(&eid),
+                            500,
+                            &credentials,
+                            state.secrets.as_deref(),
+                        )
+                        .ok();
+                    (eid, did, cid)
                 }
-                Err(_) => ("unpersisted".to_string(), None),
+                Err(_) => ("unpersisted".to_string(), None, None),
             };
             let mut hdrs = rate_limit_headers.clone();
             hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
             if let Some(ref did) = dlq_id {
                 hdrs.insert("X-DLQ-Id".to_string(), did.clone());
+            }
+            if let Some(ref cid) = cap_id {
+                hdrs.insert("X-Webhook-Capture-Id".to_string(), cid.clone());
             }
             let body = json!({
                 "error": err_str,
@@ -4377,6 +5002,105 @@ fn replay_server_dlq(
     res
 }
 
+fn handle_execution_sse_stream(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    req: &ParsedHttpRequest,
+    tenant_id: &str,
+    exec_id: &str,
+    last_event_id: u64,
+) {
+    // 1. Check live in-memory event bus first (supports streaming active in-flight executions)
+    if state.event_bus.has_stream(tenant_id, exec_id) {
+        state
+            .metrics
+            .record_http_request(&req.method, &req.path, 200);
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+        if stream.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.flush();
+
+        let mut cursor = last_event_id;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while let Some((events, completed)) =
+            state
+                .event_bus
+                .wait_for_events(tenant_id, exec_id, cursor, Duration::from_millis(250))
+        {
+            for ev in events {
+                if ev.seq > cursor {
+                    let frame = format_sse_frame(&ev);
+                    if stream.write_all(frame.as_bytes()).is_err() {
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                        return;
+                    }
+                    cursor = ev.seq;
+                }
+            }
+            let _ = stream.flush();
+            if completed || Instant::now() >= deadline {
+                break;
+            }
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        return;
+    }
+
+    // 2. Fallback to persisted SQLite `execution_events` or synthesize from persisted `executions`
+    let events_res: Result<Option<Vec<ExecutionStreamEvent>>, EngineError> = (|| {
+        let guard = state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        let persisted = guard.list_execution_events_for_tenant(tenant_id, exec_id, 0)?;
+        if !persisted.is_empty() {
+            Ok(Some(
+                persisted
+                    .into_iter()
+                    .filter(|e| e.seq > last_event_id)
+                    .collect(),
+            ))
+        } else if let Some(rec) = guard.get_execution_for_tenant(tenant_id, exec_id)? {
+            let synth = synthesize_events_from_execution(&rec, tenant_id);
+            Ok(Some(
+                synth
+                    .into_iter()
+                    .filter(|e| e.seq > last_event_id)
+                    .collect(),
+            ))
+        } else {
+            Ok(None)
+        }
+    })();
+
+    match events_res {
+        Ok(Some(events)) => {
+            state
+                .metrics
+                .record_http_request(&req.method, &req.path, 200);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            for ev in &events {
+                let frame = format_sse_frame(ev);
+                if stream.write_all(frame.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        Ok(None) => send_api_error(
+            stream,
+            state,
+            req,
+            404,
+            &format!("execution '{exec_id}' not found"),
+        ),
+        Err(e) => send_api_error(stream, state, req, 500, &e.to_string()),
+    }
+}
+
 fn send_api_json(
     stream: &mut TcpStream,
     state: &ServerState,
@@ -4502,9 +5226,11 @@ fn retry_server_execution(
         http_security_policy: state.http_security_policy.clone(),
         live_postgres: state.live_postgres,
         credential_store_path: state.db_path.clone(),
-        credential_cipher: state.cipher.clone(),
+        credential_cipher: current_cipher(state),
         credential_tenant_id: tenant_id.to_string(),
         resilience: Some(Arc::clone(&state.resilience)),
+        secrets: state.secrets.clone(),
+        event_bus: Some(Arc::clone(&state.event_bus)),
         ..ExecutionOptions::default()
     };
 

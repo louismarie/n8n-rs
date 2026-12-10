@@ -200,10 +200,22 @@ pub fn normalize_metric_route(path: &str) -> &'static str {
         "/api/v1/executions"
     } else if path == "/api/v1/executions/search" {
         "/api/v1/executions/search"
+    } else if path.starts_with("/api/v1/executions/") && path.ends_with("/stream") {
+        "/api/v1/executions/:id/stream"
     } else if path.starts_with("/api/v1/executions/") && path.ends_with("/retry") {
         "/api/v1/executions/:id/retry"
     } else if path.starts_with("/api/v1/executions/") {
         "/api/v1/executions/:id"
+    } else if path == "/api/v1/webhooks/captures" {
+        "/api/v1/webhooks/captures"
+    } else if path.starts_with("/api/v1/webhooks/captures/") && path.ends_with("/replay") {
+        "/api/v1/webhooks/captures/:id/replay"
+    } else if path.starts_with("/api/v1/webhooks/captures/") {
+        "/api/v1/webhooks/captures/:id"
+    } else if path == "/api/v1/secrets/rotate" {
+        "/api/v1/secrets/rotate"
+    } else if path == "/api/v1/schedules/next" {
+        "/api/v1/schedules/next"
     } else if path == "/api/v1/credentials" {
         "/api/v1/credentials"
     } else if path.starts_with("/api/v1/credentials/") {

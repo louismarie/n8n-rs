@@ -8,6 +8,7 @@ pub mod debugger;
 pub mod ed25519_pure;
 pub mod engine;
 pub mod error;
+pub mod event_stream;
 pub mod expr;
 pub mod http_client;
 pub mod jmespath;
@@ -26,6 +27,8 @@ pub mod postgres_wire;
 pub mod queue;
 pub mod redis_resp;
 pub mod resilience;
+pub mod schedule;
+pub mod secrets;
 pub mod server;
 pub mod storage;
 pub mod versioning;
@@ -65,6 +68,10 @@ pub use engine::{
     NodeExecutionTrace,
 };
 pub use error::EngineError;
+pub use event_stream::{
+    format_sse_frame, parse_sse_frames, redact_stream_event, synthesize_events_from_execution,
+    ExecutionEventBus, ExecutionStreamEvent, ParsedSseFrame,
+};
 pub use expr::{
     eval_raw_expression, evaluate_string, evaluate_value, ExprContext, ExprRuntimeMeta,
 };
@@ -134,6 +141,15 @@ pub use resilience::{
     CircuitBreakerRegistry, CircuitBreakerSnapshot, CircuitState, ResilienceController,
     ResilienceSnapshot,
 };
+pub use schedule::{
+    CronSchedule, LocalTimeResolution, MisfireDecision, MisfirePolicy, ScheduleTimezone,
+    ScheduledOccurrence, DEFAULT_MAX_CATCH_UP, MAX_CATCH_UP_HARD_CAP,
+};
+pub use secrets::{
+    key_fingerprint, redact_string_with_list, redact_value_with_list, AwsSecretsManagerConfig,
+    EnvSecretsConfig, KeyRotationReport, SecretsCacheStats, SecretsConfig, SecretsManager,
+    VaultKv2Config, DEFAULT_SECRETS_TTL_MS,
+};
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
     TenantApiToken, TenantRole, TokenBucket, WebhookRateLimitConfig, WebhookServer,
@@ -141,9 +157,10 @@ pub use server::{
 };
 pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,
-    redact_secrets_in_value, CredentialCipher, CredentialRecord, CredentialSummary,
-    DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, ExecutionSearchHit, Storage,
-    StoredWorkflowRecord, TagRecord, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
+    redact_secrets_in_value, CapturedWebhookRecord, CredentialCipher, CredentialRecord,
+    CredentialSummary, DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, ExecutionSearchHit,
+    Storage, StoredWorkflowRecord, TagRecord, WebhookIdempotencyRecord, WebhookReplayOutcome,
+    DEFAULT_TENANT_ID,
 };
 pub use versioning::{
     canonical_workflow_sha256, canonicalize_json, compute_workflow_diff, BreakingChange,

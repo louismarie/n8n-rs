@@ -1,0 +1,137 @@
+{
+  "workflow": {
+    "id": "wf-p11-sse-retry",
+    "name": "Pass 11 SSE Retry",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "sse-retry"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Gate",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "transient fault"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Gate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/sse-retry",
+      "body": {
+        "orderId": "ORD-218",
+        "qty": 5
+      },
+      "expected_status": 500,
+      "capture_header": {
+        "EID1": "x-execution-id"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-p11-sse-retry",
+      "body": {
+        "id": "wf-p11-sse-retry",
+        "name": "Pass 11 SSE Retry Fixed",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "sse-retry"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Gate",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "recovered",
+                    "value": true,
+                    "type": "boolean"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Gate",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/executions/{{EID1}}/retry",
+      "body": {
+        "fromFailedNode": false
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "EID2": "x-execution-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EID2}}/stream",
+      "expected_status": 200,
+      "expected_sse_events": [
+        "execution.started",
+        "node.started",
+        "node.finished",
+        "node.started",
+        "node.finished",
+        "execution.finished"
+      ],
+      "expected_sse_ids": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ]
+    }
+  ],
+  "expected_persisted_executions": 2
+}
