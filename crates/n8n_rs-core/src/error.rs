@@ -71,4 +71,7 @@ pub enum EngineError {
 
     #[error("server error: {0}")]
     Server(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }

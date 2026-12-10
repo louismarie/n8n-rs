@@ -1,0 +1,142 @@
+{
+  "workflow": {
+    "name": "YAML -> TOML -> XML Pipeline",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FromYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "raw"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "jsonToToml",
+          "dataPropertyName": "t"
+        }
+      },
+      {
+        "id": "4",
+        "name": "FromToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "t"
+        }
+      },
+      {
+        "id": "5",
+        "name": "ToXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "x",
+          "options": {
+            "rootName": "cfg",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "FromXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "x"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FromYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromYaml": {
+        "main": [
+          [
+            {
+              "node": "ToToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToToml": {
+        "main": [
+          [
+            {
+              "node": "FromToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromToml": {
+        "main": [
+          [
+            {
+              "node": "ToXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToXml": {
+        "main": [
+          [
+            {
+              "node": "FromXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "raw": "env: production\nregion: eu-west-1\nservice:\n  name: api\n  replicas: 3\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "FromXml": [
+        [
+          {
+            "cfg": {
+              "env": "production",
+              "region": "eu-west-1",
+              "service": {
+                "name": "api",
+                "replicas": "3"
+              }
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,175 @@
+{
+  "tenant_tokens": [
+    {
+      "token": "tok_fts_a",
+      "tenant_id": "tenant-a",
+      "role": "admin",
+      "subject": "a@example.com"
+    },
+    {
+      "token": "tok_fts_b",
+      "tenant_id": "tenant-b",
+      "role": "viewer",
+      "subject": "b@example.com"
+    }
+  ],
+  "tenant_workflows": {
+    "tenant-a": [
+      {
+        "id": "wf-ta-orders",
+        "name": "TenantA Checkout",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "H",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "checkout"
+            }
+          },
+          {
+            "id": "2",
+            "name": "S",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "tag",
+                    "value": "ALPHA-UNIQUE-TAG",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "R",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { ok: true } }}"
+            }
+          }
+        ],
+        "connections": {
+          "H": {
+            "main": [
+              [
+                {
+                  "node": "S",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "S": {
+            "main": [
+              [
+                {
+                  "node": "R",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ],
+    "tenant-b": [
+      {
+        "id": "wf-tb-orders",
+        "name": "TenantB Checkout",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "H",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "checkout"
+            }
+          },
+          {
+            "id": "2",
+            "name": "R",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { ok: true } }}"
+            }
+          }
+        ],
+        "connections": {
+          "H": {
+            "main": [
+              [
+                {
+                  "node": "R",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/checkout",
+      "headers": {
+        "Authorization": "Bearer tok_fts_a",
+        "Content-Type": "application/json"
+      },
+      "body": {
+        "item": "rocket"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/search",
+      "query": {
+        "q": "ALPHA-UNIQUE-TAG"
+      },
+      "headers": {
+        "Authorization": "Bearer tok_fts_a"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-ta-orders",
+        "tenant-a"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/search",
+      "query": {
+        "q": "ALPHA-UNIQUE-TAG"
+      },
+      "headers": {
+        "Authorization": "Bearer tok_fts_b"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "\"data\":[]"
+      ],
+      "expected_body_not_contains": [
+        "wf-ta-orders"
+      ]
+    }
+  ],
+  "skip_default_executions_check": true
+}

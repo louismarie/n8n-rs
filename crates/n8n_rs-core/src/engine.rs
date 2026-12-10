@@ -1,4 +1,5 @@
 use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
+use crate::debugger::DebugCollector;
 use crate::error::EngineError;
 use crate::expr::{evaluate_value, value_to_f64, value_to_string, ExprContext, ExprRuntimeMeta};
 use crate::http_client::{HttpSecurityPolicy, RecordedHttpRequest};
@@ -6,7 +7,10 @@ use crate::nodes::execute_builtin_node_with_runtime;
 use crate::nodes_ai::InMemoryVectorStore;
 use crate::nodes_ext::{WaitResumeToken, WebhookResponseSpec};
 use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
-use crate::storage::{redact_credential_secrets, CredentialRecord};
+use crate::oauth2::OAuth2RuntimeState;
+use crate::storage::{
+    redact_credential_secrets, CredentialCipher, CredentialRecord, DEFAULT_TENANT_ID,
+};
 use crate::workflow::{parse_workflow, unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -41,6 +45,12 @@ pub struct ExecutionOptions {
     pub http_security_policy: HttpSecurityPolicy,
     pub resume_webhook_token: Option<String>,
     pub resume_webhook_payload: Option<Value>,
+    /// Optional SQLite database path for persisting rotated OAuth2 credentials encrypted at rest.
+    pub credential_store_path: Option<String>,
+    /// Optional AES-256-GCM cipher paired with `credential_store_path` for OAuth2 refresh persistence.
+    pub credential_cipher: Option<CredentialCipher>,
+    /// Workspace tenant ID used when persisting rotated OAuth2 credentials.
+    pub credential_tenant_id: String,
 }
 
 impl Default for ExecutionOptions {
@@ -68,6 +78,9 @@ impl Default for ExecutionOptions {
             http_security_policy: HttpSecurityPolicy::default(),
             resume_webhook_token: None,
             resume_webhook_payload: None,
+            credential_store_path: None,
+            credential_cipher: None,
+            credential_tenant_id: DEFAULT_TENANT_ID.to_string(),
         }
     }
 }
@@ -297,8 +310,27 @@ pub fn execute_workflow_with_options(
     input_items: Vec<Value>,
     options: &ExecutionOptions,
 ) -> Result<ExecutionResult, EngineError> {
-    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new())
+    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new(), None)
+        .map(|(res, _)| res)
         .map_err(|snap| snap.error)
+}
+
+/// Internal helper invoked by `debugger::debug_workflow` to run with a [`DebugCollector`].
+pub(crate) fn execute_workflow_with_debug(
+    wf: &Workflow,
+    input_items: Vec<Value>,
+    options: &ExecutionOptions,
+    debug_collector: Option<&mut DebugCollector>,
+) -> Result<(ExecutionResult, BTreeMap<String, CredentialRecord>), EngineError> {
+    execute_workflow_internal(
+        wf,
+        input_items,
+        options,
+        None,
+        BTreeMap::new(),
+        debug_collector,
+    )
+    .map_err(|snap| snap.error)
 }
 
 /// Execute an n8n [`Workflow`] and return partial upstream outputs + failing node on fatal error
@@ -308,7 +340,8 @@ pub fn execute_workflow_capturing_failure(
     input_items: Vec<Value>,
     options: &ExecutionOptions,
 ) -> Result<ExecutionResult, Box<FailedExecutionSnapshot>> {
-    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new())
+    execute_workflow_internal(wf, input_items, options, None, BTreeMap::new(), None)
+        .map(|(res, _)| res)
 }
 
 /// Resume or retry a workflow starting directly at `start_node_name`, reusing `prior_node_outputs`
@@ -326,7 +359,9 @@ pub fn execute_workflow_from_node(
         options,
         Some(start_node_name),
         prior_node_outputs,
+        None,
     )
+    .map(|(res, _)| res)
     .map_err(|snap| snap.error)
 }
 
@@ -344,7 +379,9 @@ pub fn execute_workflow_from_node_capturing_failure(
         options,
         Some(start_node_name),
         prior_node_outputs,
+        None,
     )
+    .map(|(res, _)| res)
 }
 
 fn execute_workflow_internal(
@@ -353,16 +390,24 @@ fn execute_workflow_internal(
     options: &ExecutionOptions,
     resume_from_node: Option<&str>,
     prior_node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
-) -> Result<ExecutionResult, Box<FailedExecutionSnapshot>> {
+    mut debug_collector: Option<&mut DebugCollector>,
+) -> Result<(ExecutionResult, BTreeMap<String, CredentialRecord>), Box<FailedExecutionSnapshot>> {
     let total_t0 = Instant::now();
+    let oauth2_state = OAuth2RuntimeState::new(
+        &options.credentials,
+        options.credential_store_path.clone(),
+        options.credential_cipher.clone(),
+        &options.credential_tenant_id,
+    );
     let fail = |err: EngineError,
                 failed_node: Option<String>,
                 node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
                 trace: Vec<NodeExecutionTrace>,
                 errors: Vec<ExecutionErrorRecord>|
      -> Box<FailedExecutionSnapshot> {
+        let live_creds = oauth2_state.snapshot_credentials();
         Box::new(FailedExecutionSnapshot {
-            error: sanitize_engine_error(err, &options.credentials),
+            error: sanitize_engine_error(err, &live_creds),
             failed_node,
             partial_outputs: node_outputs,
             trace,
@@ -639,6 +684,25 @@ fn execute_workflow_internal(
                 error: None,
             });
             node_outputs.insert(node.name.clone(), produced.clone());
+            if let Some(dbg) = debug_collector.as_deref_mut() {
+                let live_creds = oauth2_state.snapshot_credentials();
+                if dbg.record_step(
+                    wf,
+                    node,
+                    run_index,
+                    duration_us,
+                    &inputs,
+                    &produced,
+                    &node_outputs,
+                    Some(&runtime_meta),
+                    &live_creds,
+                    node.disabled,
+                    true,
+                    None,
+                ) {
+                    break;
+                }
+            }
             if let Err(e) = enqueue_downstream(
                 wf,
                 &nodes_by_name,
@@ -679,6 +743,25 @@ fn execute_workflow_internal(
                 error: None,
             });
             node_outputs.insert(node.name.clone(), produced.clone());
+            if let Some(dbg) = debug_collector.as_deref_mut() {
+                let live_creds = oauth2_state.snapshot_credentials();
+                if dbg.record_step(
+                    wf,
+                    node,
+                    run_index,
+                    duration_us,
+                    &inputs,
+                    &produced,
+                    &node_outputs,
+                    Some(&runtime_meta),
+                    &live_creds,
+                    true,
+                    false,
+                    None,
+                ) {
+                    break;
+                }
+            }
             if let Err(e) = enqueue_downstream(
                 wf,
                 &nodes_by_name,
@@ -753,6 +836,26 @@ fn execute_workflow_internal(
                 pinned: false,
                 error: None,
             });
+            if let Some(dbg) = debug_collector.as_deref_mut() {
+                let live_creds = oauth2_state.snapshot_credentials();
+                if dbg.record_step(
+                    wf,
+                    node,
+                    run_index,
+                    duration_us,
+                    &inputs,
+                    &produced,
+                    &node_outputs,
+                    Some(&runtime_meta),
+                    &live_creds,
+                    false,
+                    false,
+                    None,
+                ) {
+                    node_outputs.insert(node.name.clone(), produced.clone());
+                    break;
+                }
+            }
             node_outputs.insert(node.name.clone(), produced.clone());
             if let Err(e) = enqueue_downstream(
                 wf,
@@ -965,6 +1068,7 @@ fn execute_workflow_internal(
             Some(&runtime_meta),
             &sql_pool,
             &vector_store,
+            Some(&oauth2_state),
         );
         for attempt in 1..max_node_tries {
             match &exec_res {
@@ -985,6 +1089,7 @@ fn execute_workflow_internal(
                         Some(&runtime_meta),
                         &sql_pool,
                         &vector_store,
+                        Some(&oauth2_state),
                     );
                 }
             }
@@ -1007,12 +1112,13 @@ fn execute_workflow_internal(
                     ));
                 }
 
+                let live_creds = oauth2_state.snapshot_credentials();
                 let first_err = outcome
                     .errors
                     .first()
-                    .map(|(_, msg)| redact_credential_secrets(msg, &options.credentials));
+                    .map(|(_, msg)| redact_credential_secrets(msg, &live_creds));
                 for (item_idx, msg) in outcome.errors {
-                    let safe_msg = redact_credential_secrets(&msg, &options.credentials);
+                    let safe_msg = redact_credential_secrets(&msg, &live_creds);
                     errors.push(ExecutionErrorRecord {
                         node_name: node.name.clone(),
                         item_index: item_idx,
@@ -1036,8 +1142,27 @@ fn execute_workflow_internal(
                     output_counts,
                     disabled: false,
                     pinned: false,
-                    error: first_err,
+                    error: first_err.clone(),
                 });
+                if let Some(dbg) = debug_collector.as_deref_mut() {
+                    if dbg.record_step(
+                        wf,
+                        node,
+                        run_index,
+                        duration_us,
+                        &inputs,
+                        &outcome.outputs,
+                        &node_outputs,
+                        Some(&runtime_meta),
+                        &live_creds,
+                        false,
+                        false,
+                        first_err,
+                    ) {
+                        node_outputs.insert(node.name.clone(), outcome.outputs.clone());
+                        break;
+                    }
+                }
                 node_outputs.insert(node.name.clone(), outcome.outputs.clone());
 
                 // If a Wait node paused in webhook mode, halt downstream propagation cleanly
@@ -1076,7 +1201,8 @@ fn execute_workflow_internal(
                 ));
             }
             Err(err) => {
-                let msg = redact_credential_secrets(&err.to_string(), &options.credentials);
+                let live_creds_err = oauth2_state.snapshot_credentials();
+                let msg = redact_credential_secrets(&err.to_string(), &live_creds_err);
                 match node.effective_on_error() {
                     OnErrorMode::StopWorkflow => {
                         let err_wf_opt = match maybe_dispatch_error_workflow(
@@ -1116,17 +1242,20 @@ fn execute_workflow_internal(
                                 error: Some(msg),
                             });
                             sent_emails.extend(err_wf_res.sent_emails.clone());
-                            return Ok(ExecutionResult {
-                                node_outputs,
-                                trace,
-                                errors,
-                                http_requests,
-                                sent_emails,
-                                webhook_response,
-                                pending_resume: None,
-                                error_workflow_result: Some(Box::new(err_wf_res)),
-                                total_duration_us: total_t0.elapsed().as_micros() as u64,
-                            });
+                            return Ok((
+                                ExecutionResult {
+                                    node_outputs,
+                                    trace,
+                                    errors,
+                                    http_requests,
+                                    sent_emails,
+                                    webhook_response,
+                                    pending_resume: None,
+                                    error_workflow_result: Some(Box::new(err_wf_res)),
+                                    total_duration_us: total_t0.elapsed().as_micros() as u64,
+                                },
+                                live_creds_err,
+                            ));
                         }
                         errors.push(ExecutionErrorRecord {
                             node_name: node.name.clone(),
@@ -1172,8 +1301,27 @@ fn execute_workflow_internal(
                             output_counts: vec![1],
                             disabled: false,
                             pinned: false,
-                            error: Some(msg),
+                            error: Some(msg.clone()),
                         });
+                        if let Some(dbg) = debug_collector.as_deref_mut() {
+                            if dbg.record_step(
+                                wf,
+                                node,
+                                run_index,
+                                duration_us,
+                                &inputs,
+                                &produced,
+                                &node_outputs,
+                                Some(&runtime_meta),
+                                &live_creds_err,
+                                false,
+                                false,
+                                Some(msg),
+                            ) {
+                                node_outputs.insert(node.name.clone(), produced.clone());
+                                break;
+                            }
+                        }
                         node_outputs.insert(node.name.clone(), produced.clone());
                         if let Err(e) = enqueue_downstream(
                             wf,
@@ -1214,8 +1362,27 @@ fn execute_workflow_internal(
                             output_counts: vec![0, 1],
                             disabled: false,
                             pinned: false,
-                            error: Some(msg),
+                            error: Some(msg.clone()),
                         });
+                        if let Some(dbg) = debug_collector.as_deref_mut() {
+                            if dbg.record_step(
+                                wf,
+                                node,
+                                run_index,
+                                duration_us,
+                                &inputs,
+                                &produced,
+                                &node_outputs,
+                                Some(&runtime_meta),
+                                &live_creds_err,
+                                false,
+                                false,
+                                Some(msg),
+                            ) {
+                                node_outputs.insert(node.name.clone(), produced.clone());
+                                break;
+                            }
+                        }
                         node_outputs.insert(node.name.clone(), produced.clone());
                         if let Err(e) = enqueue_downstream(
                             wf,
@@ -1242,17 +1409,21 @@ fn execute_workflow_internal(
         }
     }
 
-    Ok(ExecutionResult {
-        node_outputs,
-        trace,
-        errors,
-        http_requests,
-        sent_emails,
-        webhook_response,
-        pending_resume,
-        error_workflow_result: None,
-        total_duration_us: total_t0.elapsed().as_micros() as u64,
-    })
+    let live_creds = oauth2_state.snapshot_credentials();
+    Ok((
+        ExecutionResult {
+            node_outputs,
+            trace,
+            errors,
+            http_requests,
+            sent_emails,
+            webhook_response,
+            pending_resume,
+            error_workflow_result: None,
+            total_duration_us: total_t0.elapsed().as_micros() as u64,
+        },
+        live_creds,
+    ))
 }
 
 fn maybe_dispatch_error_workflow(

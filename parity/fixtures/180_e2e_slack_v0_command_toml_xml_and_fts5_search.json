@@ -1,0 +1,138 @@
+{
+  "workflow": {
+    "id": "wf-e2e-180",
+    "name": "Slack v0 TOML XML Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "SlackHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/slack",
+          "authentication": "slackV0",
+          "signingSecret": "slack_sec_e2e_180",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1700001015
+        }
+      },
+      {
+        "id": "2",
+        "name": "FromToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "body.toml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "xmlDoc",
+          "options": {
+            "rootName": "job",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "FromXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xmlDoc"
+        }
+      },
+      {
+        "id": "5",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { cmd: $json.job.cmd, env: $json.job.env } }}"
+        }
+      }
+    ],
+    "connections": {
+      "SlackHook": {
+        "main": [
+          [
+            {
+              "node": "FromToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromToml": {
+        "main": [
+          [
+            {
+              "node": "ToXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToXml": {
+        "main": [
+          [
+            {
+              "node": "FromXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromXml": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/slack",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Slack-Signature": "v0=c2f890cdd77581a1d2c43007ec962c22c90376e2e609fc3df4f1f5210a7bc83c",
+        "X-Slack-Request-Timestamp": "1700001000"
+      },
+      "raw_body": "{\"toml\":\"cmd = \\\"deploy\\\"\\nenv = \\\"staging\\\"\\n\"}",
+      "expected_status": 200,
+      "expected_body": {
+        "cmd": "deploy",
+        "env": "staging"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/search",
+      "query": {
+        "q": "staging"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-e2e-180"
+      ]
+    }
+  ],
+  "expected_sqlite_executions": 1
+}

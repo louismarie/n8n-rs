@@ -3,6 +3,7 @@
 pub mod aws_sigv4;
 pub mod code_node;
 pub mod conditions;
+pub mod debugger;
 pub mod ed25519_pure;
 pub mod engine;
 pub mod error;
@@ -14,16 +15,19 @@ pub mod multipart;
 pub mod nodes;
 pub mod nodes_ai;
 pub mod nodes_ext;
+pub mod nodes_formats;
 pub mod nodes_integrations;
 pub mod nodes_pass3;
 pub mod nodes_pass7;
 pub mod nodes_pass8;
+pub mod oauth2;
 pub mod postgres_wire;
 pub mod queue;
 pub mod redis_resp;
 pub mod server;
 pub mod storage;
 pub mod versioning;
+pub mod webhooks_verify;
 pub mod workflow;
 
 pub use aws_sigv4::{
@@ -34,6 +38,11 @@ pub use aws_sigv4::{
 pub use code_node::{
     execute_code_node, DEFAULT_CODE_MAX_ALLOC_BYTES, DEFAULT_CODE_MAX_INSTRUCTIONS,
     DEFAULT_CODE_MAX_STRING_BYTES,
+};
+pub use debugger::{
+    debug_workflow, percentile_u64, profile_workflow, BranchRoutingDecision, DebugOptions,
+    DebugSessionReport, DebugStepSnapshot, ExpressionTrace, FlamegraphFrame, NodeProfileStats,
+    ProfileReport,
 };
 pub use ed25519_pure::{
     decode_crypto_bytes, ed25519_generate_keypair, ed25519_public_key, ed25519_sign, ed25519_verify,
@@ -71,6 +80,12 @@ pub use nodes_ext::{
     round_datetime_period, shift_business_days, stringify_csv, WaitResumeToken,
     WebhookResponseSpec,
 };
+pub use nodes_formats::{
+    parse_toml_strict, parse_toml_with_limits, parse_xml_strict, parse_xml_with_limits,
+    parse_yaml_strict, parse_yaml_with_limits, serialize_toml_strict, serialize_toml_with_limits,
+    serialize_xml_strict, serialize_xml_with_limits, serialize_yaml_strict,
+    serialize_yaml_with_limits, MAX_FORMAT_BYTES, MAX_FORMAT_DEPTH, MAX_FORMAT_NODES,
+};
 pub use nodes_integrations::{
     build_slack_blocks, stripe_form_encode, verify_github_webhook_signature,
     verify_stripe_webhook_signature, StripeSignatureInfo, DEFAULT_STRIPE_TOLERANCE_SECONDS,
@@ -93,6 +108,9 @@ pub use nodes_pass8::{
     pbkdf2_hmac_sha512, render_handlebars_template, DurableQueueMessage, DurableQueueStats,
     MAX_PBKDF2_ITERATIONS, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_OUTPUT_BYTES,
 };
+pub use oauth2::{
+    is_oauth2_cred_type, OAuth2CredentialBinding, OAuth2RefreshResult, OAuth2RuntimeState,
+};
 pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
 pub use queue::{ExecutionQueue, QueueConfig};
 pub use redis_resp::{
@@ -107,13 +125,21 @@ pub use server::{
 pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,
     redact_secrets_in_value, CredentialCipher, CredentialRecord, CredentialSummary,
-    DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, Storage, StoredWorkflowRecord,
-    WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
+    DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, ExecutionSearchHit, Storage,
+    StoredWorkflowRecord, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
 };
 pub use versioning::{
     canonical_workflow_sha256, canonicalize_json, compute_workflow_diff, BreakingChange,
     BreakingChangeKind, CredentialChange, EdgeSpec, NodeDiff, NodeSummary, ParamChange,
     WorkflowAuditRecord, WorkflowDiff, WorkflowRevisionRecord, WorkflowRollbackOutcome,
+};
+pub use webhooks_verify::{
+    compute_linear_webhook_signature, compute_shopify_webhook_signature,
+    compute_slack_v0_signature, compute_twilio_webhook_signature, form_url_decode, hmac_sha1_bytes,
+    parse_form_urlencoded_params, sha1_bytes, verify_ed25519_webhook_signature,
+    verify_linear_webhook_signature, verify_shopify_webhook_signature,
+    verify_slack_v0_webhook_signature, verify_twilio_webhook_signature, LinearSignatureInfo,
+    SlackSignatureInfo, DEFAULT_LINEAR_TOLERANCE_MS, DEFAULT_SLACK_TOLERANCE_SECONDS,
 };
 pub use workflow::{
     parse_workflow, validate_workflow, ConnectionTarget, NodeConnections, OnErrorMode,

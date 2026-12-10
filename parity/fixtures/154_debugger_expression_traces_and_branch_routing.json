@@ -1,0 +1,121 @@
+{
+  "workflow": {
+    "name": "Branch Routing Trace",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RouteTier",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $json.amount }}",
+                "rightValue": 500,
+                "operator": {
+                  "type": "number",
+                  "operation": "gte"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "HighBranch",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "LowBranch",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "RouteTier",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RouteTier": {
+        "main": [
+          [
+            {
+              "node": "HighBranch",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "LowBranch",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1,
+      "amount": 900
+    },
+    {
+      "id": 2,
+      "amount": 150
+    },
+    {
+      "id": 3,
+      "amount": 600
+    }
+  ],
+  "debugger_scenario": {
+    "breakpoints": [],
+    "stop_on_breakpoint": false,
+    "dump_state": true,
+    "trace_expressions": true,
+    "expected_completed": true,
+    "expected_stopped_at": null,
+    "expected_step_count": 4,
+    "expected_expression_results": [
+      {
+        "node": "RouteTier",
+        "result": 900
+      },
+      {
+        "node": "RouteTier",
+        "result": 150
+      }
+    ],
+    "expected_branch_decisions": [
+      {
+        "node": "RouteTier",
+        "branch_label": "true",
+        "item_count": 2
+      },
+      {
+        "node": "RouteTier",
+        "branch_label": "false",
+        "item_count": 1
+      }
+    ]
+  }
+}

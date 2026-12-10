@@ -1,0 +1,105 @@
+{
+  "workflow": {
+    "name": "Loop And Error Debug",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Batches",
+        "type": "n8n-nodes-base.splitInBatches",
+        "parameters": {
+          "batchSize": 2
+        }
+      },
+      {
+        "id": "3",
+        "name": "Work",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "GuardError",
+        "type": "n8n-nodes-base.stopAndError",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "errorMessage": "expected debug fault"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Batches",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Batches": {
+        "main": [
+          [
+            {
+              "node": "GuardError",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Work",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Work": {
+        "main": [
+          [
+            {
+              "node": "Batches",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "v": 1
+    },
+    {
+      "v": 2
+    },
+    {
+      "v": 3
+    }
+  ],
+  "debugger_scenario": {
+    "breakpoints": [],
+    "stop_on_breakpoint": false,
+    "dump_state": true,
+    "trace_expressions": true,
+    "expected_completed": true,
+    "expected_stopped_at": null,
+    "expected_errors_count": 3,
+    "expected_branch_decisions": [
+      {
+        "node": "GuardError",
+        "branch_label": "error",
+        "item_count": 3
+      }
+    ]
+  }
+}

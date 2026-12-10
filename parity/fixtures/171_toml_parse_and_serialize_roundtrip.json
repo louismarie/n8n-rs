@@ -1,0 +1,109 @@
+{
+  "workflow": {
+    "name": "TOML Round-Trip",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "toml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "jsonToToml",
+          "dataPropertyName": "tomlOut"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ReParse",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "tomlOut"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseToml": {
+        "main": [
+          [
+            {
+              "node": "ToToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToToml": {
+        "main": [
+          [
+            {
+              "node": "ReParse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "toml": "name = \"n8n-rs\"\nworkers = 8\n\n[db]\nhost = \"127.0.0.1\"\nports = [5432, 5433]\n\n[[routes]]\npath = \"/hooks/a\"\nactive = true\n\n[[routes]]\npath = \"/hooks/b\"\nactive = false\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReParse": [
+        [
+          {
+            "db": {
+              "host": "127.0.0.1",
+              "ports": [
+                5432,
+                5433
+              ]
+            },
+            "name": "n8n-rs",
+            "routes": [
+              {
+                "active": true,
+                "path": "/hooks/a"
+              },
+              {
+                "active": false,
+                "path": "/hooks/b"
+              }
+            ],
+            "workers": 8
+          }
+        ]
+      ]
+    }
+  }
+}

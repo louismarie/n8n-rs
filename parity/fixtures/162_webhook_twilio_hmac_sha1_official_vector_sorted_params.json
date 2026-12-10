@@ -1,0 +1,80 @@
+{
+  "workflow": {
+    "name": "Twilio Webhook Verify",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyTwilio",
+        "type": "n8n-nodes-base.twilio",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "authToken": "12345",
+          "url": "https://mycompany.com/myapp.php?foo=1&bar=2",
+          "params": "={{ $json.form }}",
+          "signatureHeader": "={{ $json.sig }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyTwilio",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "form": {
+        "CallSid": "CA1234567890ABCDE",
+        "Caller": "+12349013030",
+        "Digits": "1234",
+        "From": "+12349013030",
+        "To": "+18005551212"
+      },
+      "sig": "0/KCTR6DLpKmkAf8muzZqo1nDgQ="
+    },
+    {
+      "form": {
+        "CallSid": "CA1234567890ABCDE",
+        "Caller": "+12349013030",
+        "Digits": "9999",
+        "From": "+12349013030",
+        "To": "+18005551212"
+      },
+      "sig": "0/KCTR6DLpKmkAf8muzZqo1nDgQ="
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "VerifyTwilio": [
+        [
+          {
+            "valid": true,
+            "provider": "twilio",
+            "paramCount": 5
+          }
+        ],
+        [
+          {
+            "valid": false,
+            "error": "credential crypto error: invalid X-Twilio-Signature HMAC-SHA1 signature"
+          }
+        ]
+      ]
+    },
+    "errors_count": 1
+  }
+}

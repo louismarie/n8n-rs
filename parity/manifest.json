@@ -914,6 +914,186 @@
       "category": "e2e-pass8",
       "description": "End-to-end ETL attestation: merge SQL JOIN -> Handlebars report -> zlib compress/decompress -> AES-256-GCM seal/open -> Ed25519 sign/verify",
       "fixture": "fixtures/152_e2e_sql_merge_aes_gcm_compress_and_ed25519_attestation.json"
+    },
+    {
+      "id": "153_debugger_breakpoint_item_snapshots_and_halt",
+      "category": "debugger",
+      "description": "Step-through debugger --break halts after breakpoint node, dumps exact item snapshots, and skips downstream nodes",
+      "fixture": "fixtures/153_debugger_breakpoint_item_snapshots_and_halt.json"
+    },
+    {
+      "id": "154_debugger_expression_traces_and_branch_routing",
+      "category": "debugger",
+      "description": "Debugger records expression evaluation traces and If/Switch branch routing decisions across multi-item DAG",
+      "fixture": "fixtures/154_debugger_expression_traces_and_branch_routing.json"
+    },
+    {
+      "id": "155_debugger_strict_secret_redaction_zero_leak",
+      "category": "security",
+      "description": "Step-through debugger scrubs encrypted credentials, Bearer tokens, API keys, and Postgres URLs from snapshots and traces",
+      "fixture": "fixtures/155_debugger_strict_secret_redaction_zero_leak.json"
+    },
+    {
+      "id": "156_debugger_multi_node_loop_and_error_capture",
+      "category": "debugger",
+      "description": "Debugger captures SplitInBatches loop iterations and continueErrorOutput branch decisions",
+      "fixture": "fixtures/156_debugger_multi_node_loop_and_error_capture.json"
+    },
+    {
+      "id": "157_profiler_per_node_percentiles_and_throughput",
+      "category": "profiler",
+      "description": "Profiler runs workflow N times and computes deterministic per-node p50/p95/max latency, throughput, and flamegraph",
+      "fixture": "fixtures/157_profiler_per_node_percentiles_and_throughput.json"
+    },
+    {
+      "id": "158_profiler_branching_etl_flamegraph_breakdown",
+      "category": "profiler",
+      "description": "Profiler tracks asymmetric branch execution counts and flamegraph folded stacks across conditional DAG",
+      "fixture": "fixtures/158_profiler_branching_etl_flamegraph_breakdown.json"
+    },
+    {
+      "id": "159_webhook_linear_hmac_sha256_verify_and_replay",
+      "category": "webhooks-verify",
+      "description": "Linear Linear-Signature constant-time HMAC-SHA256 verification accepts valid payload and rejects tampered + stale webhookTimestamp replay",
+      "fixture": "fixtures/159_webhook_linear_hmac_sha256_verify_and_replay.json"
+    },
+    {
+      "id": "160_webhook_shopify_hmac_sha256_base64_verify",
+      "category": "webhooks-verify",
+      "description": "Shopify X-Shopify-Hmac-Sha256 Base64 verification accepts valid payload and rejects tampered body and invalid base64",
+      "fixture": "fixtures/160_webhook_shopify_hmac_sha256_base64_verify.json"
+    },
+    {
+      "id": "161_webhook_slack_v0_official_vector_and_replay_guard",
+      "category": "webhooks-verify",
+      "description": "Slack v0 official vector passes within replay window while stale timestamp and tampered signature are rejected",
+      "fixture": "fixtures/161_webhook_slack_v0_official_vector_and_replay_guard.json"
+    },
+    {
+      "id": "162_webhook_twilio_hmac_sha1_official_vector_sorted_params",
+      "category": "webhooks-verify",
+      "description": "Twilio X-Twilio-Signature official URL+sorted-params HMAC-SHA1 Base64 vector passes and rejects modified parameter",
+      "fixture": "fixtures/162_webhook_twilio_hmac_sha1_official_vector_sorted_params.json"
+    },
+    {
+      "id": "163_webhook_ed25519_signature_live_server_verify",
+      "category": "server",
+      "description": "Live webhook server enforces RFC 8032 Ed25519 X-Signature-Ed25519 + X-Signature-Timestamp replay protection",
+      "fixture": "fixtures/163_webhook_ed25519_signature_live_server_verify.json"
+    },
+    {
+      "id": "164_webhook_multi_provider_live_server_routing",
+      "category": "server",
+      "description": "Single live WebhookServer simultaneously enforces Linear, Shopify, Slack v0, and Twilio signatures across 4 routes",
+      "fixture": "fixtures/164_webhook_multi_provider_live_server_routing.json"
+    },
+    {
+      "id": "165_oauth2_auto_refresh_on_401_and_sqlite_persist",
+      "category": "oauth2",
+      "description": "HTTP Request auto-refreshes expired OAuth2 token on 401, retries to 200, and persists rotated tokens encrypted in SQLite",
+      "fixture": "fixtures/165_oauth2_auto_refresh_on_401_and_sqlite_persist.json"
+    },
+    {
+      "id": "166_oauth2_refresh_token_rotation_chained_nodes",
+      "category": "oauth2",
+      "description": "Downstream HTTP node immediately reuses newly rotated OAuth2 access_token refreshed by upstream node without redundant 401",
+      "fixture": "fixtures/166_oauth2_refresh_token_rotation_chained_nodes.json"
+    },
+    {
+      "id": "167_oauth2_refresh_zero_secret_leak_in_history_and_debug",
+      "category": "security",
+      "description": "OAuth2 401 refresh scrubs both old and rotated tokens from step-through debugger dumps and SQLite file bytes",
+      "fixture": "fixtures/167_oauth2_refresh_zero_secret_leak_in_history_and_debug.json"
+    },
+    {
+      "id": "168_oauth2_refresh_failure_and_ssrf_token_url_guard",
+      "category": "security",
+      "description": "OAuth2 refresh enforces SSRF policy on tokenUrl, blocking cloud metadata endpoint 169.254.169.254 on 401 refresh",
+      "fixture": "fixtures/168_oauth2_refresh_failure_and_ssrf_token_url_guard.json"
+    },
+    {
+      "id": "169_yaml_parse_and_serialize_roundtrip",
+      "category": "formats",
+      "description": "Bidirectional YAML node parses nested maps, sequences, flow collections, block scalars and round-trips deterministically",
+      "fixture": "fixtures/169_yaml_parse_and_serialize_roundtrip.json"
+    },
+    {
+      "id": "170_yaml_malformed_and_depth_cap_rejection",
+      "category": "security",
+      "description": "YAML node rejects alias bombs, tab indentation, and nesting exceeding maxDepth via onError routing",
+      "fixture": "fixtures/170_yaml_malformed_and_depth_cap_rejection.json"
+    },
+    {
+      "id": "171_toml_parse_and_serialize_roundtrip",
+      "category": "formats",
+      "description": "Bidirectional TOML node parses tables, dotted keys, array-of-tables, inline tables and round-trips deterministically",
+      "fixture": "fixtures/171_toml_parse_and_serialize_roundtrip.json"
+    },
+    {
+      "id": "172_toml_malformed_duplicate_key_and_depth_cap",
+      "category": "security",
+      "description": "TOML node rejects duplicate keys, malformed syntax, and nesting exceeding maxDepth cleanly",
+      "fixture": "fixtures/172_toml_malformed_duplicate_key_and_depth_cap.json"
+    },
+    {
+      "id": "173_xml_hardened_roundtrip_attrs_cdata_entities",
+      "category": "formats",
+      "description": "Hardened XML node round-trips attributes, CDATA, numeric character references, and repeated elements deterministically",
+      "fixture": "fixtures/173_xml_hardened_roundtrip_attrs_cdata_entities.json"
+    },
+    {
+      "id": "174_xml_xxe_doctype_and_depth_cap_rejection",
+      "category": "security",
+      "description": "Hardened XML node blocks DOCTYPE/ENTITY XXE payloads, mismatched tags, and deep nesting exceeding maxDepth",
+      "fixture": "fixtures/174_xml_xxe_doctype_and_depth_cap_rejection.json"
+    },
+    {
+      "id": "175_format_pipeline_yaml_to_toml_to_xml_roundtrip",
+      "category": "formats",
+      "description": "Cross-format pipeline converts YAML -> JSON -> TOML -> JSON -> XML -> JSON with exact structural parity",
+      "fixture": "fixtures/175_format_pipeline_yaml_to_toml_to_xml_roundtrip.json"
+    },
+    {
+      "id": "176_fts5_execution_search_and_ranking",
+      "category": "fts5-search",
+      "description": "SQLite FTS5 indexes redacted execution metadata and supports term, prefix, status, and workflow-scoped search",
+      "fixture": "fixtures/176_fts5_execution_search_and_ranking.json"
+    },
+    {
+      "id": "177_fts5_execution_search_secret_redaction",
+      "category": "security",
+      "description": "SQLite FTS5 execution search index never indexes Bearer tokens, API keys, or sensitive field secrets",
+      "fixture": "fixtures/177_fts5_execution_search_secret_redaction.json"
+    },
+    {
+      "id": "178_fts5_execution_search_multitenant_rest_api",
+      "category": "server",
+      "description": "Live REST API GET /api/v1/executions/search enforces strict cross-tenant isolation via RBAC tokens",
+      "fixture": "fixtures/178_fts5_execution_search_multitenant_rest_api.json"
+    },
+    {
+      "id": "179_e2e_shopify_webhook_yaml_transform_oauth2_sync",
+      "category": "e2e-pass9",
+      "description": "End-to-end live Shopify HMAC webhook -> YAML parse -> OAuth2 401 token refresh sync -> FTS5 execution search",
+      "fixture": "fixtures/179_e2e_shopify_webhook_yaml_transform_oauth2_sync.json"
+    },
+    {
+      "id": "180_e2e_slack_v0_command_toml_xml_and_fts5_search",
+      "category": "e2e-pass9",
+      "description": "End-to-end live Slack v0 webhook -> TOML parse -> XML serialize/parse -> FTS5 search verification",
+      "fixture": "fixtures/180_e2e_slack_v0_command_toml_xml_and_fts5_search.json"
+    },
+    {
+      "id": "181_e2e_twilio_linear_webhooks_to_sql_and_redacted_debug",
+      "category": "e2e-pass9",
+      "description": "End-to-end Linear signature verify -> YAML transform -> SQLite ETL -> step-through debugger dump with zero secret leak",
+      "fixture": "fixtures/181_e2e_twilio_linear_webhooks_to_sql_and_redacted_debug.json"
+    },
+    {
+      "id": "182_e2e_full_pass9_governance_observability_pipeline",
+      "category": "e2e-pass9",
+      "description": "End-to-end Pass 9 profiler over YAML -> TOML -> XML -> SQLite normalization pipeline verifying p50/p95/max & flamegraph",
+      "fixture": "fixtures/182_e2e_full_pass9_governance_observability_pipeline.json"
     }
   ]
 }

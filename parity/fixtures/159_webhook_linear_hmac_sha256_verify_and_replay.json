@@ -1,0 +1,83 @@
+{
+  "workflow": {
+    "name": "Linear Webhook Verify",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyLinear",
+        "type": "n8n-nodes-base.linear",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "secret": "lin_wh_sec_pass9",
+          "payload": "={{ $json.rawBody }}",
+          "signatureHeader": "={{ $json.sig }}",
+          "toleranceMs": 60000,
+          "nowUnixMs": 1700000010000
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyLinear",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "rawBody": "{\"action\":\"create\",\"type\":\"Issue\",\"webhookTimestamp\":1700000000000}",
+      "sig": "07d664bc51141d899f960f2452f4ecd952c096e77304e53551479849796e731a"
+    },
+    {
+      "rawBody": "{\"action\":\"create\",\"type\":\"Issue\",\"webhookTimestamp\":1700000000000}",
+      "sig": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "rawBody": "{\"action\":\"create\",\"type\":\"Issue\",\"webhookTimestamp\":1699999000000}",
+      "sig": "01d9b206e89d9637194241ac225fd8e0d7255efac82e158673d04074a653442a"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "VerifyLinear": [
+        [
+          {
+            "valid": true,
+            "provider": "linear",
+            "webhookTimestamp": 1700000000000,
+            "ageMs": 10000,
+            "event": {
+              "action": "create",
+              "type": "Issue",
+              "webhookTimestamp": 1700000000000
+            }
+          }
+        ],
+        [
+          {
+            "valid": false,
+            "error": "credential crypto error: invalid Linear-Signature HMAC-SHA256 digest"
+          },
+          {
+            "valid": false,
+            "error": "credential crypto error: Linear webhookTimestamp outside replay tolerance window (age=1010000ms, tolerance=60000ms)"
+          }
+        ]
+      ]
+    },
+    "errors_count": 2
+  }
+}

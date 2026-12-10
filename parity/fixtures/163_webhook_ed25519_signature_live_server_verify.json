@@ -1,0 +1,85 @@
+{
+  "workflow": {
+    "id": "wf-ed25519-hook",
+    "name": "Ed25519 Live Webhook",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "ed25519/events",
+          "authentication": "ed25519Signature",
+          "publicKey": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1700000520
+        }
+      },
+      {
+        "id": "2",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { verified: true, eventId: $json.body.id } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/ed25519/events",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Signature-Ed25519": "7d7bc80cc9a3fd60ce8bf58fd3b7dcdda455cfb0b0529bad3d377ebbde08ef026b0d6a3451629379f35bf938f49d4add657a29f11e17cda56037058a8ce4fa09",
+        "X-Signature-Timestamp": "1700000500"
+      },
+      "raw_body": "{\"type\":1,\"id\":\"evt-ed-1\"}",
+      "expected_status": 200,
+      "expected_body": {
+        "verified": true,
+        "eventId": "evt-ed-1"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/ed25519/events",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Signature-Ed25519": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "X-Signature-Timestamp": "1700000500"
+      },
+      "raw_body": "{\"type\":1,\"id\":\"evt-ed-1\"}",
+      "expected_status": 401
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/ed25519/events",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Signature-Ed25519": "7d7bc80cc9a3fd60ce8bf58fd3b7dcdda455cfb0b0529bad3d377ebbde08ef026b0d6a3451629379f35bf938f49d4add657a29f11e17cda56037058a8ce4fa09",
+        "X-Signature-Timestamp": "1699990000"
+      },
+      "raw_body": "{\"type\":1,\"id\":\"evt-ed-1\"}",
+      "expected_status": 401
+    }
+  ],
+  "expected_sqlite_executions": 1
+}

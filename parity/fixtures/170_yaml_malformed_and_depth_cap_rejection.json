@@ -1,0 +1,76 @@
+{
+  "workflow": {
+    "name": "YAML Security Guards",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "yaml",
+          "options": {
+            "maxDepth": 8
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "yaml": "ok: true\n"
+    },
+    {
+      "yaml": "a: &bomb [1, 2]\nb: *bomb\n"
+    },
+    {
+      "yaml": "root:\n\tbad: 1\n"
+    },
+    {
+      "yaml": "[[[[[[[[[[[[]]]]]]]]]]]]"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ParseYaml": [
+        [
+          {
+            "ok": true
+          }
+        ],
+        [
+          {
+            "error": "invalid input: YAML line 1: anchors/aliases are disabled for alias-bomb protection"
+          },
+          {
+            "error": "invalid input: YAML line 2: tab characters are not allowed for indentation"
+          },
+          {
+            "error": "invalid input: YAML nesting depth exceeded maximum allowed (8)"
+          }
+        ]
+      ]
+    },
+    "errors_count": 3
+  }
+}

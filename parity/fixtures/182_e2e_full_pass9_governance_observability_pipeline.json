@@ -1,0 +1,148 @@
+{
+  "workflow": {
+    "name": "Pass9 Full Format ETL Profile",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FromYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "yaml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "jsonToToml",
+          "dataPropertyName": "toml"
+        }
+      },
+      {
+        "id": "4",
+        "name": "FromToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "toml"
+        }
+      },
+      {
+        "id": "5",
+        "name": "ToXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "xml",
+          "options": {
+            "rootName": "order",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "FromXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xml"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FromYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromYaml": {
+        "main": [
+          [
+            {
+              "node": "ToToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToToml": {
+        "main": [
+          [
+            {
+              "node": "FromToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromToml": {
+        "main": [
+          [
+            {
+              "node": "ToXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToXml": {
+        "main": [
+          [
+            {
+              "node": "FromXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "yaml": "id: ORD-1\nregion: eu\namount: 100\n"
+    },
+    {
+      "yaml": "id: ORD-2\nregion: eu\namount: 200\n"
+    },
+    {
+      "yaml": "id: ORD-3\nregion: eu\namount: 300\n"
+    },
+    {
+      "yaml": "id: ORD-4\nregion: eu\namount: 400\n"
+    },
+    {
+      "yaml": "id: ORD-5\nregion: eu\namount: 500\n"
+    }
+  ],
+  "profiler_scenario": {
+    "runs": 8,
+    "expected_total_items": 40,
+    "expected_node_executions": {
+      "Start": 8,
+      "FromYaml": 8,
+      "ToToml": 8,
+      "FromToml": 8,
+      "ToXml": 8,
+      "FromXml": 8
+    }
+  }
+}

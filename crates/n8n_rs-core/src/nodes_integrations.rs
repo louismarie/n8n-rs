@@ -1717,6 +1717,102 @@ pub(crate) fn exec_slack(
 
         let resource = eval_param_str(params, &["resource"], &ctx);
         let operation = eval_param_str(params, &["operation"], &ctx);
+
+        if resource.eq_ignore_ascii_case("webhook")
+            || operation.eq_ignore_ascii_case("verifySignature")
+        {
+            let secret = {
+                let p = eval_param_str(params, &["signingSecret", "webhookSecret", "secret"], &ctx);
+                if !p.is_empty() {
+                    p
+                } else {
+                    cred.and_then(|c| {
+                        c.data
+                            .get("signingSecret")
+                            .or_else(|| c.data.get("webhookSecret"))
+                            .or_else(|| c.data.get("secret"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("")
+                    .to_string()
+                }
+            };
+            let payload_str = {
+                let p = eval_param_str(params, &["payload", "rawBody", "body"], &ctx);
+                if !p.is_empty() {
+                    p
+                } else {
+                    item.get("rawBody")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                }
+            };
+            let sig_hdr = {
+                let p = eval_param_str(params, &["signatureHeader", "signature"], &ctx);
+                if !p.is_empty() {
+                    p
+                } else {
+                    item.get("headers")
+                        .and_then(|h| h.get("x-slack-signature"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                }
+            };
+            let ts_hdr = {
+                let p = eval_param_str(params, &["timestampHeader", "timestamp"], &ctx);
+                if !p.is_empty() {
+                    p
+                } else {
+                    item.get("headers")
+                        .and_then(|h| h.get("x-slack-request-timestamp"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                }
+            };
+            let tol = params
+                .get("toleranceSeconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::webhooks_verify::DEFAULT_SLACK_TOLERANCE_SECONDS);
+            let now_unix = params
+                .get("nowUnix")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| ctx.current_time().timestamp());
+
+            match crate::webhooks_verify::verify_slack_v0_webhook_signature(
+                secret.as_bytes(),
+                &ts_hdr,
+                payload_str.as_bytes(),
+                &sig_hdr,
+                now_unix,
+                tol,
+            ) {
+                Ok(info) => {
+                    regular_out.push(json!({
+                        "valid": true,
+                        "provider": "slack_v0",
+                        "timestamp": info.timestamp,
+                        "ageSeconds": info.age_seconds,
+                        "version": info.version
+                    }));
+                }
+                Err(e) => {
+                    handle_node_item_error(
+                        node,
+                        idx,
+                        e,
+                        credentials,
+                        &mut regular_out,
+                        &mut error_out,
+                        &mut captured_errors,
+                    )?;
+                }
+            }
+            continue;
+        }
+
         let base_url = {
             let p = eval_param_str(params, &["baseUrl", "endpoint"], &ctx);
             if !p.is_empty() {

@@ -17,8 +17,9 @@ use crate::nodes_ai::{
 };
 use crate::nodes_ext::{
     exec_compare_datasets, exec_crypto, exec_date_time, exec_html, exec_respond_to_webhook,
-    exec_schedule_trigger, exec_wait, exec_xml, WaitResumeToken, WebhookResponseSpec,
+    exec_schedule_trigger, exec_wait, WaitResumeToken, WebhookResponseSpec,
 };
+use crate::nodes_formats::{exec_toml_node, exec_xml_hardened, exec_yaml_node};
 use crate::nodes_integrations::{exec_aws_s3, exec_github, exec_redis, exec_slack, exec_stripe};
 use crate::nodes_pass3::{
     exec_compression, exec_convert_to_file, exec_email_send, exec_jwt, exec_markdown,
@@ -29,7 +30,9 @@ use crate::nodes_pass7::{exec_rss_feed_read, exec_spreadsheet_node};
 use crate::nodes_pass8::{
     exec_dedupe, exec_durable_queue_node, exec_filter_sql, exec_merge_sql, exec_template,
 };
+use crate::oauth2::{is_oauth2_cred_type, OAuth2RuntimeState};
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
+use crate::webhooks_verify::exec_webhook_verify_node;
 use crate::workflow::{OnErrorMode, WorkflowNode};
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -114,10 +117,12 @@ pub fn execute_builtin_node_with_options(
         None,
         &sql_pool,
         &vector_store,
+        None,
     )
 }
 
-/// Executes a built-in node with execution-scoped runtime metadata, SQL pool, and vector store.
+/// Executes a built-in node with execution-scoped runtime metadata, SQL pool, vector store, and OAuth2 state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_builtin_node_with_runtime(
     node: &WorkflowNode,
     inputs: &BTreeMap<usize, Vec<Value>>,
@@ -126,9 +131,13 @@ pub(crate) fn execute_builtin_node_with_runtime(
     meta: Option<&ExprRuntimeMeta>,
     sql_pool: &SqlConnectionPool,
     vector_store: &InMemoryVectorStore,
+    oauth2_state: Option<&OAuth2RuntimeState>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let primary_items = inputs.get(&0).cloned().unwrap_or_default();
     let max_items = options.max_items;
+    let live_creds_owned = oauth2_state.map(OAuth2RuntimeState::snapshot_credentials);
+    let active_creds: &BTreeMap<String, CredentialRecord> =
+        live_creds_owned.as_ref().unwrap_or(&options.credentials);
 
     match node.node_type.as_str() {
         "n8n-nodes-base.manualTrigger"
@@ -154,7 +163,15 @@ pub(crate) fn execute_builtin_node_with_runtime(
         "n8n-nodes-base.dateTime" => exec_date_time(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.crypto" => exec_crypto(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.html" => exec_html(node, &primary_items, node_outputs, meta),
-        "n8n-nodes-base.xml" => exec_xml(node, &primary_items),
+        "n8n-nodes-base.xml" => exec_xml_hardened(node, &primary_items),
+        "n8n-nodes-base.yaml" => exec_yaml_node(node, &primary_items),
+        "n8n-nodes-base.toml" => exec_toml_node(node, &primary_items),
+        "n8n-nodes-base.webhookVerify"
+        | "n8n-nodes-base.linear"
+        | "n8n-nodes-base.shopify"
+        | "n8n-nodes-base.twilio" => {
+            exec_webhook_verify_node(node, &primary_items, node_outputs, meta, active_creds)
+        }
         "n8n-nodes-base.spreadsheetFile" | "n8n-nodes-base.extractFromFile" => {
             exec_spreadsheet_node(node, &primary_items, max_items)
         }
@@ -259,8 +276,9 @@ pub(crate) fn execute_builtin_node_with_runtime(
             &primary_items,
             node_outputs,
             meta,
-            &options.credentials,
+            active_creds,
             &options.http_security_policy,
+            oauth2_state,
         ),
         "n8n-nodes-base.stopAndError" => {
             exec_stop_and_error(node, &primary_items, node_outputs, meta)
@@ -325,7 +343,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
             &primary_items,
             node_outputs,
             meta,
-            &options.credentials,
+            active_creds,
             &options.http_security_policy,
         ),
         "n8n-nodes-base.slack" => exec_slack(
@@ -333,7 +351,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
             &primary_items,
             node_outputs,
             meta,
-            &options.credentials,
+            active_creds,
             &options.http_security_policy,
         ),
         "n8n-nodes-base.redis" => exec_redis(
@@ -1445,6 +1463,7 @@ fn exec_http_request(
     meta: Option<&ExprRuntimeMeta>,
     credentials: &BTreeMap<String, CredentialRecord>,
     security_policy: &HttpSecurityPolicy,
+    oauth2_state: Option<&OAuth2RuntimeState>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
@@ -1460,11 +1479,12 @@ fn exec_http_request(
     let mut errors = Vec::new();
     let mut recorded = Vec::new();
 
-    // Resolve credential headers (decrypted in memory, redacted in recorded logs)
-    let injected_auth_headers = resolve_http_credential_headers(node, credentials);
-
     for (idx, item) in items.iter().enumerate() {
         let ctx = ExprContext::new(item, items, idx, node_outputs, meta);
+        let live_creds = oauth2_state
+            .map(OAuth2RuntimeState::snapshot_credentials)
+            .unwrap_or_else(|| credentials.clone());
+        let injected_auth_headers = resolve_http_credential_headers(node, &live_creds);
 
         let method = match params.get("method") {
             Some(v) => value_to_string(&evaluate_value(v, &ctx)?),
@@ -1578,7 +1598,7 @@ fn exec_http_request(
             logged_headers.insert(hk.clone(), "[REDACTED]".to_string());
         }
 
-        let spec = HttpRequestSpec {
+        let mut spec = HttpRequestSpec {
             method: method.to_ascii_uppercase(),
             url: url.clone(),
             headers: wire_headers,
@@ -1588,15 +1608,59 @@ fn exec_http_request(
             timeout_ms,
         };
 
-        let logged_url = redact_credential_secrets(&spec.url, credentials);
+        let logged_url = redact_credential_secrets(&spec.url, &live_creds);
+        let mut oauth2_refreshed_for_item = false;
 
         for attempt in 1..=max_tries {
             let raw_body_ref = body_bytes_opt
                 .as_deref()
                 .or_else(|| spec.body.as_deref().map(str::as_bytes));
-            match execute_http_request_bytes_with_policy(&spec, raw_body_ref, security_policy) {
+            let mut resp_res =
+                execute_http_request_bytes_with_policy(&spec, raw_body_ref, security_policy);
+
+            // Automatic OAuth2 refresh_token rotation on 401 Unauthorized (at most once per item)
+            if !oauth2_refreshed_for_item {
+                if let Ok(ref resp) = resp_res {
+                    if resp.status == 401 {
+                        if let Some(oauth_rt) = oauth2_state {
+                            if let Some(binding) = oauth_rt.find_oauth2_binding(node) {
+                                if binding.refresh_token.is_some() && binding.token_url.is_some() {
+                                    oauth2_refreshed_for_item = true;
+                                    match oauth_rt.refresh_token_on_401(&binding, security_policy) {
+                                        Ok((new_auth_header, _refresh_info)) => {
+                                            spec.headers.insert(
+                                                "Authorization".to_string(),
+                                                new_auth_header,
+                                            );
+                                            logged_headers.insert(
+                                                "Authorization".to_string(),
+                                                "[REDACTED]".to_string(),
+                                            );
+                                            resp_res = execute_http_request_bytes_with_policy(
+                                                &spec,
+                                                raw_body_ref,
+                                                security_policy,
+                                            );
+                                        }
+                                        Err(refresh_err) => {
+                                            resp_res = Err(refresh_err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let active_redact_creds = oauth2_state
+                .map(OAuth2RuntimeState::snapshot_credentials)
+                .unwrap_or_else(|| live_creds.clone());
+
+            match resp_res {
                 Ok(resp) if resp.status < 400 || never_error => {
-                    let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
+                    let safe_resp_body =
+                        redact_secrets_in_value(&resp.body_json, &active_redact_creds);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
@@ -1618,13 +1682,19 @@ fn exec_http_request(
                             h_obj.insert(hk, Value::String(hv));
                         }
                         m.insert("headers".to_string(), Value::Object(h_obj));
-                        m.insert("body".to_string(), resp.body_json);
+                        m.insert(
+                            "body".to_string(),
+                            redact_secrets_in_value(&resp.body_json, &active_redact_creds),
+                        );
                         Value::Object(m)
                     } else if resp.body_json.is_object() {
-                        resp.body_json
+                        redact_secrets_in_value(&resp.body_json, &active_redact_creds)
                     } else {
                         let mut m = Map::new();
-                        m.insert("data".to_string(), resp.body_json);
+                        m.insert(
+                            "data".to_string(),
+                            redact_secrets_in_value(&resp.body_json, &active_redact_creds),
+                        );
                         Value::Object(m)
                     };
                     regular_out.push(out_item);
@@ -1633,9 +1703,10 @@ fn exec_http_request(
                 Ok(resp) => {
                     let err_msg = redact_credential_secrets(
                         &format!("HTTP request failed with status {}", resp.status),
-                        credentials,
+                        &active_redact_creds,
                     );
-                    let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
+                    let safe_resp_body =
+                        redact_secrets_in_value(&resp.body_json, &active_redact_creds);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
@@ -1674,7 +1745,7 @@ fn exec_http_request(
                         EngineError::SsrfBlocked { .. }
                             | EngineError::HttpResponseLimitExceeded { .. }
                     );
-                    let err_msg = redact_credential_secrets(&e.to_string(), credentials);
+                    let err_msg = redact_credential_secrets(&e.to_string(), &active_redact_creds);
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
                         item_index: idx,
@@ -2116,6 +2187,30 @@ fn resolve_http_credential_headers(
                 let header_val = cred.data.get("value").and_then(Value::as_str).unwrap_or("");
                 if !header_name.is_empty() {
                     out.push((header_name.to_string(), header_val.to_string()));
+                }
+            }
+            other if is_oauth2_cred_type(other, &cred.data) => {
+                let tok = cred
+                    .data
+                    .get("access_token")
+                    .or_else(|| cred.data.get("accessToken"))
+                    .or_else(|| cred.data.get("token"))
+                    .or_else(|| {
+                        cred.data
+                            .get("oauthTokenData")
+                            .and_then(|o| o.get("access_token"))
+                    })
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let token_type = cred
+                    .data
+                    .get("token_type")
+                    .or_else(|| cred.data.get("tokenType"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Bearer");
+                if !tok.is_empty() {
+                    out.push(("Authorization".to_string(), format!("{token_type} {tok}")));
                 }
             }
             _ => {}

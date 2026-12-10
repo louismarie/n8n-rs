@@ -1,0 +1,94 @@
+{
+  "workflow": {
+    "name": "Branch Flamegraph",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CheckFlag",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $json.vip }}",
+                "rightValue": true,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "equals"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "VipPath",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "StdPath",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CheckFlag",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CheckFlag": {
+        "main": [
+          [
+            {
+              "node": "VipPath",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "StdPath",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "vip": true
+    },
+    {
+      "vip": false
+    }
+  ],
+  "profiler_scenario": {
+    "runs": 6,
+    "expected_total_items": 12,
+    "expected_node_executions": {
+      "Start": 6,
+      "CheckFlag": 6,
+      "VipPath": 6,
+      "StdPath": 6
+    }
+  }
+}

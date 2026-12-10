@@ -1,0 +1,105 @@
+{
+  "workflow": {
+    "name": "XML Hardened Round-Trip",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "xmlOut",
+          "options": {
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "ReParse",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xmlOut"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseXml": {
+        "main": [
+          [
+            {
+              "node": "ToXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToXml": {
+        "main": [
+          [
+            {
+              "node": "ReParse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><invoice id=\"INV-9\" currency=\"EUR\"><buyer>A &amp; B &#x2713;</buyer><note><![CDATA[<raw>]]></note><line>X</line><line>Y</line></invoice>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReParse": [
+        [
+          {
+            "invoice": {
+              "$": {
+                "currency": "EUR",
+                "id": "INV-9"
+              },
+              "buyer": "A & B ✓",
+              "line": [
+                "X",
+                "Y"
+              ],
+              "note": "<raw>"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

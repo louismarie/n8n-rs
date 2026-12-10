@@ -6,16 +6,17 @@ use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConfig, MockS3Config};
 use n8n_rs_core::{
-    build_multipart_form_data, compute_hmac_sha256_hex, execute_http_request,
-    execute_http_request_bytes_with_policy, execute_workflow_capturing_failure,
-    execute_workflow_with_options, validate_workflow, CredentialCipher, ExecutionOptions,
+    build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
+    debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
+    execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
+    validate_workflow, CredentialCipher, CredentialRecord, DebugOptions, ExecutionOptions,
     ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
     QueueConfig, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookRateLimitConfig,
     WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -1280,6 +1281,7 @@ fn eval_live_server_fixture(
                     !matches!(r.expected_status, 400 | 401 | 404 | 413 | 429)
                         && !matches!(r.path.as_str(), "/healthz" | "/readyz" | "/metrics")
                         && !r.path.starts_with("/api/v1/dlq")
+                        && !r.path.starts_with("/api/v1/executions")
                         && !r.use_prev_dlq_get_url
                 })
                 .count()
@@ -1860,7 +1862,678 @@ fn eval_multi_run_scenario_fixture(
     outcome
 }
 
+fn eval_debugger_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_reqs = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let server = spawn_mock_http_server(routes, expected_reqs)?;
+        for key in ["workflow", "encrypted_credentials", "input_items"] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
+        }
+        Some(server.handle)
+    } else {
+        None
+    };
+
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let items: Vec<Value> = serde_json::from_value(fixture["input_items"].clone())?;
+    let scenario = &fixture["debugger_scenario"];
+
+    let mut opts = ExecutionOptions::default();
+    let mut zero_leak_secrets: Vec<String> = Vec::new();
+    if let Some(cred_val) = fixture.get("encrypted_credentials") {
+        let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
+        let cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
+        let st = Storage::open_in_memory()?;
+        for item in &spec.items {
+            st.save_credential(&cipher, &item.id, &item.name, &item.cred_type, &item.data)?;
+        }
+        opts.credentials = st.load_all_credentials(&cipher)?;
+        zero_leak_secrets.extend(spec.assert_zero_leak_secrets);
+    }
+    if let Some(extra) = scenario
+        .get("assert_zero_leak_secrets")
+        .and_then(Value::as_array)
+    {
+        for s in extra.iter().filter_map(Value::as_str) {
+            zero_leak_secrets.push(s.to_string());
+        }
+    }
+
+    let breakpoints: BTreeSet<String> = scenario
+        .get("breakpoints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let stop_on_breakpoint = scenario
+        .get("stop_on_breakpoint")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let dump_state = scenario
+        .get("dump_state")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let trace_expressions = scenario
+        .get("trace_expressions")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let report = debug_workflow(
+        &wf,
+        items,
+        &opts,
+        &DebugOptions {
+            breakpoints,
+            stop_on_breakpoint,
+            dump_state,
+            trace_expressions,
+        },
+    )?;
+
+    if let Some(h) = mock_server {
+        let _ = h.join();
+    }
+
+    if let Some(exp_completed) = scenario.get("expected_completed").and_then(Value::as_bool) {
+        if report.completed != exp_completed {
+            return Ok((
+                false,
+                report.steps.len(),
+                format!(
+                    "debugger completed mismatch: expected {exp_completed}, got {}",
+                    report.completed
+                ),
+            ));
+        }
+    }
+    if let Some(exp_stop) = scenario.get("expected_stopped_at") {
+        let expected_opt = exp_stop.as_str();
+        if report.stopped_at_breakpoint.as_deref() != expected_opt {
+            return Ok((
+                false,
+                report.steps.len(),
+                format!(
+                    "debugger stopped_at mismatch: expected {expected_opt:?}, got {:?}",
+                    report.stopped_at_breakpoint
+                ),
+            ));
+        }
+    }
+    if let Some(exp_steps) = scenario
+        .get("expected_step_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+    {
+        if report.steps.len() != exp_steps {
+            return Ok((
+                false,
+                report.steps.len(),
+                format!(
+                    "debugger step count mismatch: expected {exp_steps}, got {}",
+                    report.steps.len()
+                ),
+            ));
+        }
+    }
+    if let Some(absent) = scenario
+        .get("expected_absent_nodes")
+        .and_then(Value::as_array)
+    {
+        for name in absent.iter().filter_map(Value::as_str) {
+            if report.node_outputs.contains_key(name)
+                || report.steps.iter().any(|s| s.node_name == name)
+            {
+                return Ok((
+                    false,
+                    report.steps.len(),
+                    format!("node '{name}' should not have executed after breakpoint stop"),
+                ));
+            }
+        }
+    }
+    if let Some(exp_exprs) = scenario
+        .get("expected_expression_results")
+        .and_then(Value::as_array)
+    {
+        for check in exp_exprs {
+            let node_name = check["node"].as_str().unwrap_or("");
+            let expected_val = &check["result"];
+            let matched = report.steps.iter().any(|s| {
+                s.node_name == node_name
+                    && s.expression_traces
+                        .iter()
+                        .any(|t| &t.result == expected_val)
+            });
+            if !matched {
+                return Ok((
+                    false,
+                    report.steps.len(),
+                    format!("missing expression trace result {expected_val} on node '{node_name}'"),
+                ));
+            }
+        }
+    }
+    if let Some(exp_branches) = scenario
+        .get("expected_branch_decisions")
+        .and_then(Value::as_array)
+    {
+        for check in exp_branches {
+            let node_name = check["node"].as_str().unwrap_or("");
+            let label = check["branch_label"].as_str().unwrap_or("");
+            let count = check["item_count"].as_u64().unwrap_or(0) as usize;
+            let matched = report.steps.iter().any(|s| {
+                s.node_name == node_name
+                    && s.branch_decisions
+                        .iter()
+                        .any(|d| d.branch_label == label && d.item_count == count)
+            });
+            if !matched {
+                return Ok((
+                    false,
+                    report.steps.len(),
+                    format!(
+                        "missing branch decision label='{label}' count={count} on node '{node_name}'"
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(exp_outputs) = scenario
+        .get("expected_node_outputs")
+        .and_then(Value::as_object)
+    {
+        for (node_name, exp_v) in exp_outputs {
+            let exp_branches: Vec<Vec<Value>> = serde_json::from_value(exp_v.clone())?;
+            let actual = report.node_outputs.get(node_name);
+            if actual != Some(&exp_branches) {
+                return Ok((
+                    false,
+                    report.steps.len(),
+                    format!(
+                        "debugger output mismatch on '{node_name}': expected {exp_branches:?}, got {actual:?}"
+                    ),
+                ));
+            }
+        }
+    }
+    if let Some(exp_errs) = scenario
+        .get("expected_errors_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+    {
+        if report.errors.len() != exp_errs {
+            return Ok((
+                false,
+                report.steps.len(),
+                format!(
+                    "debugger errors count mismatch: expected {exp_errs}, got {}",
+                    report.errors.len()
+                ),
+            ));
+        }
+    }
+
+    let serialized = serde_json::to_string(&report)?;
+    for sec in &zero_leak_secrets {
+        if serialized.contains(sec.as_str()) {
+            return Ok((
+                false,
+                report.steps.len(),
+                format!("debugger report leaked forbidden secret '{sec}'"),
+            ));
+        }
+    }
+
+    Ok((
+        true,
+        report.steps.len(),
+        format!(
+            "debugger verified {} step(s) (stopped_at={:?}, zero-leak={})",
+            report.steps.len(),
+            report.stopped_at_breakpoint,
+            zero_leak_secrets.len()
+        ),
+    ))
+}
+
+fn eval_profiler_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let items: Vec<Value> = serde_json::from_value(fixture["input_items"].clone())?;
+    let scenario = &fixture["profiler_scenario"];
+    let runs = scenario.get("runs").and_then(Value::as_u64).unwrap_or(5) as usize;
+
+    let report = profile_workflow(&wf, &items, &ExecutionOptions::default(), runs)?;
+    if report.runs != runs {
+        return Ok((
+            false,
+            report.nodes.len(),
+            format!(
+                "profiler runs mismatch: expected {runs}, got {}",
+                report.runs
+            ),
+        ));
+    }
+    if report.run_min_us > report.run_p50_us
+        || report.run_p50_us > report.run_p95_us
+        || report.run_p95_us > report.run_max_us
+    {
+        return Ok((
+            false,
+            report.nodes.len(),
+            "profiler run percentiles violated min <= p50 <= p95 <= max".into(),
+        ));
+    }
+    if report.flamegraph.len() != report.nodes.len() {
+        return Ok((
+            false,
+            report.nodes.len(),
+            "profiler flamegraph length did not match profiled node count".into(),
+        ));
+    }
+    if let Some(exp_nodes) = scenario
+        .get("expected_node_executions")
+        .and_then(Value::as_object)
+    {
+        for (node_name, exp_exec_v) in exp_nodes {
+            let exp_exec = exp_exec_v.as_u64().unwrap_or(0) as usize;
+            let found = report.nodes.iter().find(|n| &n.node_name == node_name);
+            let actual = found.map(|n| n.executions).unwrap_or(0);
+            if actual != exp_exec {
+                return Ok((
+                    false,
+                    report.nodes.len(),
+                    format!(
+                        "profiler node '{node_name}' executions mismatch: expected {exp_exec}, got {actual}"
+                    ),
+                ));
+            }
+            if let Some(n) = found {
+                if n.min_us > n.p50_us || n.p50_us > n.p95_us || n.p95_us > n.max_us {
+                    return Ok((
+                        false,
+                        report.nodes.len(),
+                        format!("profiler node '{node_name}' percentiles out of order"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(exp_items) = scenario
+        .get("expected_total_items")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+    {
+        if report.total_items_processed != exp_items {
+            return Ok((
+                false,
+                report.nodes.len(),
+                format!(
+                    "profiler total_items_processed mismatch: expected {exp_items}, got {}",
+                    report.total_items_processed
+                ),
+            ));
+        }
+    }
+    Ok((
+        true,
+        report.nodes.len(),
+        format!(
+            "profiler verified {} runs across {} node(s) (p50={}us p95={}us max={}us)",
+            report.runs,
+            report.nodes.len(),
+            report.run_p50_us,
+            report.run_p95_us,
+            report.run_max_us
+        ),
+    ))
+}
+
+fn eval_oauth2_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_reqs = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let server = spawn_mock_http_server(routes, expected_reqs)?;
+        for key in ["workflow", "oauth2_scenario", "input_items"] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
+        }
+        Some((server.captured, server.handle))
+    } else {
+        None
+    };
+
+    let scenario = fixture["oauth2_scenario"].clone();
+    let enc_key = scenario
+        .get("encryption_key")
+        .and_then(Value::as_str)
+        .unwrap_or("oauth2-fixture-key");
+    let cipher = CredentialCipher::from_passphrase(enc_key)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_db = std::env::temp_dir().join(format!(
+        "n8n-rs-oauth2-fix-{}-{}.db",
+        std::process::id(),
+        nanos
+    ));
+    let db_str = tmp_db.to_string_lossy().to_string();
+
+    let outcome = (|| -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+        let storage = Storage::open(&tmp_db)?;
+        let cred_items: Vec<FixtureCredentialSpec> =
+            serde_json::from_value(scenario["credentials"].clone())?;
+        for c in &cred_items {
+            storage.save_credential(&cipher, &c.id, &c.name, &c.cred_type, &c.data)?;
+        }
+        let loaded_creds = storage.load_all_credentials(&cipher)?;
+        drop(storage);
+
+        let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+        let items: Vec<Value> = serde_json::from_value(fixture["input_items"].clone())?;
+        let policy = if let Some(p_val) = scenario.get("http_security_policy") {
+            serde_json::from_value(p_val.clone())?
+        } else {
+            HttpSecurityPolicy::strict_with_localhost()
+        };
+
+        let opts = ExecutionOptions {
+            credentials: loaded_creds,
+            credential_store_path: Some(db_str.clone()),
+            credential_cipher: Some(cipher.clone()),
+            http_security_policy: policy,
+            ..ExecutionOptions::default()
+        };
+
+        let run_debug_too = scenario
+            .get("also_verify_debug_dump")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut captured_strings: Vec<String> = Vec::new();
+        let node_count;
+        if run_debug_too {
+            let dbg = debug_workflow(&wf, items, &opts, &DebugOptions::default())?;
+            node_count = dbg.steps.len();
+            if let Some(exp_out) = scenario
+                .get("expected_node_outputs")
+                .and_then(Value::as_object)
+            {
+                for (k, v) in exp_out {
+                    let exp_b: Vec<Vec<Value>> = serde_json::from_value(v.clone())?;
+                    if dbg.node_outputs.get(k) != Some(&exp_b) {
+                        return Ok((
+                            false,
+                            node_count,
+                            format!(
+                                "oauth2 debug output mismatch on '{k}': expected {exp_b:?}, got {:?}",
+                                dbg.node_outputs.get(k)
+                            ),
+                        ));
+                    }
+                }
+            }
+            captured_strings.push(serde_json::to_string(&dbg)?);
+        } else {
+            let expected: ExpectedAssertions = serde_json::from_value(fixture["expected"].clone())?;
+            match execute_workflow_with_options(&wf, items, &opts) {
+                Ok(res) => {
+                    node_count = res.trace.len();
+                    if let Err(msg) = verify_assertions(&res, &expected, None) {
+                        return Ok((false, node_count, msg));
+                    }
+                    // Also persist execution to SQLite and assert zero-leak in SQLite row + FTS5!
+                    let st = Storage::open(&tmp_db)?;
+                    let eid = st.record_execution(
+                        "wf-oauth2",
+                        &wf.name,
+                        "manual",
+                        "2026-12-10T00:00:00Z",
+                        "2026-12-10T00:00:01Z",
+                        res.total_duration_us,
+                        Ok(&res),
+                    )?;
+                    if let Some(rec) = st.get_execution(&eid)? {
+                        captured_strings.push(serde_json::to_string(&rec)?);
+                    }
+                    captured_strings.push(serde_json::to_string(&res)?);
+                }
+                Err(e) => {
+                    node_count = 0;
+                    let es = e.to_string();
+                    if let Some(ref needle) = expected.expect_error_contains {
+                        if !es.contains(needle) {
+                            return Ok((
+                                false,
+                                0,
+                                format!("expected error containing '{needle}', got '{es}'"),
+                            ));
+                        }
+                        captured_strings.push(es);
+                    } else {
+                        return Ok((false, 0, format!("unexpected oauth2 error: {es}")));
+                    }
+                }
+            }
+        }
+
+        // Verify persisted rotated tokens in encrypted SQLite
+        if let Some(exp_persisted) = scenario
+            .get("expected_persisted_credential")
+            .and_then(Value::as_object)
+        {
+            let st = Storage::open(&tmp_db)?;
+            let reloaded = st.load_all_credentials(&cipher)?;
+            let cid = exp_persisted
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rec = reloaded
+                .get(cid)
+                .ok_or_else(|| format!("persisted credential '{cid}' missing"))?;
+            if let Some(exp_at) = exp_persisted.get("access_token").and_then(Value::as_str) {
+                if rec.data.get("access_token").and_then(Value::as_str) != Some(exp_at) {
+                    return Ok((
+                        false,
+                        node_count,
+                        format!(
+                            "persisted access_token mismatch: expected '{exp_at}', got {:?}",
+                            rec.data.get("access_token")
+                        ),
+                    ));
+                }
+            }
+            if let Some(exp_rt) = exp_persisted.get("refresh_token").and_then(Value::as_str) {
+                if rec.data.get("refresh_token").and_then(Value::as_str) != Some(exp_rt) {
+                    return Ok((
+                        false,
+                        node_count,
+                        format!(
+                            "persisted refresh_token mismatch: expected '{exp_rt}', got {:?}",
+                            rec.data.get("refresh_token")
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Verify zero secret leakage across ExecutionResult, DebugReport, SQLite execution row, and raw DB file!
+        let raw_db = fs::read(&tmp_db).unwrap_or_default();
+        let raw_db_text = String::from_utf8_lossy(&raw_db).into_owned();
+        if let Some(secrets) = scenario
+            .get("assert_zero_leak_secrets")
+            .and_then(Value::as_array)
+        {
+            for sec in secrets.iter().filter_map(Value::as_str) {
+                for blob in &captured_strings {
+                    if blob.contains(sec) {
+                        return Ok((
+                            false,
+                            node_count,
+                            format!("OAuth2 secret '{sec}' leaked into execution/debug output"),
+                        ));
+                    }
+                }
+                if raw_db_text.contains(sec) {
+                    return Ok((
+                        false,
+                        node_count,
+                        format!("OAuth2 secret '{sec}' found plaintext in SQLite DB file"),
+                    ));
+                }
+            }
+        }
+
+        Ok((
+            true,
+            node_count,
+            format!("OAuth2 401 refresh + encrypted SQLite persistence + zero-leak verified ({node_count} node(s))"),
+        ))
+    })();
+
+    if let Some((_cap, handle)) = mock_server {
+        let _ = handle.join();
+    }
+    let _ = fs::remove_file(&tmp_db);
+    let _ = fs::remove_file(format!("{db_str}-wal"));
+    let _ = fs::remove_file(format!("{db_str}-shm"));
+    outcome
+}
+
+fn eval_fts5_search_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let scenario = &fixture["fts5_search_scenario"];
+    let storage = Storage::open_in_memory()?;
+
+    let records = scenario["records"]
+        .as_array()
+        .ok_or("fts5_search_scenario missing 'records'")?;
+    let mut executed = 0usize;
+    for rec in records {
+        let tenant = rec
+            .get("tenant")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let wf_id = rec["workflow_id"].as_str().unwrap_or("wf");
+        let wf_name = rec["workflow_name"].as_str().unwrap_or("Workflow");
+        let trigger = rec
+            .get("trigger_type")
+            .and_then(Value::as_str)
+            .unwrap_or("manual");
+        if let Some(err_str) = rec.get("error_message").and_then(Value::as_str) {
+            storage.record_execution_for_tenant(
+                tenant,
+                wf_id,
+                wf_name,
+                trigger,
+                "2026-12-10T01:00:00Z",
+                "2026-12-10T01:00:01Z",
+                400,
+                Err(err_str),
+            )?;
+            executed += 1;
+        } else {
+            let wf: Workflow = serde_json::from_value(rec["workflow"].clone())?;
+            let items: Vec<Value> = serde_json::from_value(rec["input_items"].clone())?;
+            let res = execute_workflow_with_options(&wf, items, &ExecutionOptions::default())?;
+            executed += res.trace.len();
+            storage.record_execution_for_tenant(
+                tenant,
+                wf_id,
+                wf_name,
+                trigger,
+                "2026-12-10T01:00:00Z",
+                "2026-12-10T01:00:01Z",
+                res.total_duration_us,
+                Ok(&res),
+            )?;
+        }
+    }
+
+    let queries = scenario["queries"]
+        .as_array()
+        .ok_or("fts5_search_scenario missing 'queries'")?;
+    for (qi, q) in queries.iter().enumerate() {
+        let tenant = q.get("tenant").and_then(Value::as_str).unwrap_or("default");
+        let query_str = q["query"].as_str().unwrap_or("");
+        let status = q.get("status").and_then(Value::as_str);
+        let wf_id = q.get("workflow_id").and_then(Value::as_str);
+        let limit = q.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+        let hits = storage.search_executions_for_tenant(tenant, query_str, status, wf_id, limit)?;
+        if let Some(exp_count) = q.get("expected_count").and_then(Value::as_u64) {
+            if hits.len() as u64 != exp_count {
+                return Ok((
+                    false,
+                    executed,
+                    format!(
+                        "fts5 query {qi} ('{query_str}') count mismatch: expected {exp_count}, got {}",
+                        hits.len()
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_wfs) = q.get("expected_workflow_ids").and_then(Value::as_array) {
+            let actual_wfs: Vec<&str> = hits.iter().map(|h| h.workflow_id.as_str()).collect();
+            let exp: Vec<&str> = exp_wfs.iter().filter_map(Value::as_str).collect();
+            if actual_wfs != exp {
+                return Ok((
+                    false,
+                    executed,
+                    format!(
+                        "fts5 query {qi} workflow_ids mismatch: expected {exp:?}, got {actual_wfs:?}"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        executed,
+        format!(
+            "FTS5 search verified {} query(ies) over {} persisted execution(s)",
+            queries.len(),
+            records.len()
+        ),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("debugger_scenario").is_some() {
+        return eval_debugger_scenario_fixture(fixture);
+    }
+    if fixture.get("profiler_scenario").is_some() {
+        return eval_profiler_scenario_fixture(fixture);
+    }
+    if fixture.get("oauth2_scenario").is_some() {
+        return eval_oauth2_scenario_fixture(fixture);
+    }
+    if fixture.get("fts5_search_scenario").is_some() {
+        return eval_fts5_search_scenario_fixture(fixture);
+    }
     if fixture.get("versioning_scenario").is_some() {
         return eval_versioning_scenario_fixture(fixture);
     }
@@ -3012,7 +3685,199 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         .into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency verified, container cleaned up)");
+    // Pass 9 Live PG16 Oracle Stage:
+    // Shopify X-Shopify-Hmac-Sha256 Webhook -> YAML parse -> TOML roundtrip -> PG16 UPSERT RETURNING *
+    // -> FTS5 execution search zero-leak -> Step-through Debugger breakpoint + Profiler on live PG16
+    let p9_setup: Workflow = serde_json::from_value(json!({
+        "id": "pg16-p9-setup",
+        "name": "PG16 P9 Setup",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {
+                "id": "2",
+                "name": "CreateTbl",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": conn_url,
+                    "operation": "executeQuery",
+                    "query": "CREATE TABLE p9_oracle_items (sku TEXT PRIMARY KEY, tier TEXT NOT NULL, price INT NOT NULL)"
+                }
+            }
+        ],
+        "connections": {"Start": {"main": [[{"node": "CreateTbl", "type": "main", "index": 0}]]}}
+    }))?;
+    let p9_setup_opts = ExecutionOptions {
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    execute_workflow_with_options(&p9_setup, vec![json!({})], &p9_setup_opts)?;
+
+    let shop_secret = "shpss_oracle_p9_secret";
+    let p9_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-p9-shopify-yaml",
+        "name": "Pass9 Oracle Shopify YAML PG16",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "ShopifyHook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": {
+                    "httpMethod": "POST",
+                    "path": "shopify/oracle",
+                    "authentication": "shopifySignature",
+                    "webhookSecret": shop_secret
+                }
+            },
+            {
+                "id": "2",
+                "name": "ParseYaml",
+                "type": "n8n-nodes-base.yaml",
+                "parameters": {"mode": "yamlToJson", "dataPropertyName": "body.yamlDoc"}
+            },
+            {
+                "id": "3",
+                "name": "ToToml",
+                "type": "n8n-nodes-base.toml",
+                "parameters": {"mode": "jsonToToml", "dataPropertyName": "tomlDoc"}
+            },
+            {
+                "id": "4",
+                "name": "FromToml",
+                "type": "n8n-nodes-base.toml",
+                "parameters": {"mode": "tomlToJson", "dataPropertyName": "tomlDoc"}
+            },
+            {
+                "id": "5",
+                "name": "UpsertPg16",
+                "type": "n8n-nodes-base.postgres",
+                "credentials": {"postgres": {"id": "pg-p9-o", "name": "PG P9 O"}},
+                "parameters": {
+                    "operation": "executeQuery",
+                    "query": "INSERT INTO p9_oracle_items (sku, tier, price) VALUES ($1, $2, $3) ON CONFLICT (sku) DO UPDATE SET tier = EXCLUDED.tier, price = EXCLUDED.price RETURNING sku, tier, price",
+                    "queryParams": ["={{ $json.sku }}", "={{ $json.tier }}", "={{ $json.price }}"]
+                }
+            },
+            {
+                "id": "6",
+                "name": "Reply",
+                "type": "n8n-nodes-base.respondToWebhook",
+                "parameters": {
+                    "respondWith": "json",
+                    "responseCode": 200,
+                    "responseBody": "={{ { ok: true, sku: $json.sku, price: $json.price } }}"
+                }
+            }
+        ],
+        "connections": {
+            "ShopifyHook": {"main": [[{"node": "ParseYaml", "type": "main", "index": 0}]]},
+            "ParseYaml": {"main": [[{"node": "ToToml", "type": "main", "index": 0}]]},
+            "ToToml": {"main": [[{"node": "FromToml", "type": "main", "index": 0}]]},
+            "FromToml": {"main": [[{"node": "UpsertPg16", "type": "main", "index": 0}]]},
+            "UpsertPg16": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    }))?;
+
+    let p9_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p9_wf.clone()],
+        encryption_key: Some("pg16-p9-oracle-key".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })?;
+    p9_srv.save_credential(
+        "pg-p9-o",
+        "PG P9 O",
+        "postgres",
+        &json!({"connectionString": conn_url}),
+    )?;
+
+    let p9_body = json!({"yamlDoc": "sku: ORACLE-P9\ntier: pro\nprice: 7200\n"}).to_string();
+    let p9_sig = compute_shopify_webhook_signature(shop_secret.as_bytes(), p9_body.as_bytes())?;
+    let mut p9_hdrs = BTreeMap::new();
+    p9_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+    p9_hdrs.insert("X-Shopify-Hmac-Sha256".to_string(), p9_sig);
+    let p9_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/shopify/oracle", p9_srv.base_url()),
+        headers: p9_hdrs,
+        query: BTreeMap::new(),
+        body: Some(p9_body),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p9_fts = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/executions/search?q=ORACLE-P9", p9_srv.base_url()),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    p9_srv.shutdown();
+
+    if p9_resp.status != 200
+        || p9_resp.body_json["sku"] != json!("ORACLE-P9")
+        || p9_fts.status != 200
+        || p9_fts.body_json["data"].as_array().map(Vec::len) != Some(1)
+        || p9_fts.body_text.contains(pw)
+    {
+        return Err(format!(
+            "Pass 9 live PG16 oracle webhook/FTS5 check failed: resp={} fts={}",
+            p9_resp.status, p9_fts.status
+        )
+        .into());
+    }
+
+    let mut p9_creds = BTreeMap::new();
+    p9_creds.insert(
+        "pg-p9-o".to_string(),
+        CredentialRecord {
+            id: "pg-p9-o".to_string(),
+            name: "PG P9 O".to_string(),
+            cred_type: "postgres".to_string(),
+            data: json!({"connectionString": conn_url}),
+        },
+    );
+    let p9_opts = ExecutionOptions {
+        credentials: p9_creds,
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    let mut bp = BTreeSet::new();
+    bp.insert("UpsertPg16".to_string());
+    let dbg_out = debug_workflow(
+        &p9_wf,
+        vec![json!({"body": {"yamlDoc": "sku: ORACLE-P9\ntier: enterprise\nprice: 7900\n"}})],
+        &p9_opts,
+        &DebugOptions {
+            breakpoints: bp,
+            stop_on_breakpoint: true,
+            dump_state: true,
+            trace_expressions: true,
+        },
+    )?;
+    let dbg_str = serde_json::to_string(&dbg_out)?;
+    if dbg_out.stopped_at_breakpoint.as_deref() != Some("UpsertPg16")
+        || dbg_out.node_outputs.contains_key("Reply")
+        || dbg_str.contains(pw)
+    {
+        return Err("Pass 9 live PG16 debugger breakpoint/redaction check failed".into());
+    }
+    let prof_out = profile_workflow(
+        &p9_wf,
+        &[json!({"body": {"yamlDoc": "sku: ORACLE-P9\ntier: enterprise\nprice: 7900\n"}})],
+        &p9_opts,
+        2,
+    )?;
+    if prof_out.runs != 2 || !prof_out.nodes.iter().any(|n| n.node_name == "UpsertPg16") {
+        return Err("Pass 9 live PG16 profiler check failed".into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler verified, container cleaned up)");
     Ok(())
 }
 

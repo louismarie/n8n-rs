@@ -138,6 +138,26 @@ pub struct DlqReplayOutcome {
     pub result: Option<ExecutionResult>,
 }
 
+/// Full-text search hit returned by SQLite FTS5 over strictly secret-redacted execution metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExecutionSearchHit {
+    pub execution_id: String,
+    pub tenant_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub trigger_type: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    pub duration_us: u64,
+    pub rank: f64,
+    pub snippet: String,
+}
+
 /// Collects all sensitive secret strings from decrypted credentials so they can be
 /// scrubbed from errors, traces, logs, and persisted execution records.
 pub fn collect_credential_secrets(credentials: &BTreeMap<String, CredentialRecord>) -> Vec<String> {
@@ -279,6 +299,11 @@ fn is_sensitive_dlq_key(key: &str) -> bool {
             | "cookie"
             | "set-cookie"
             | "stripe-signature"
+            | "linear-signature"
+            | "x-shopify-hmac-sha256"
+            | "x-slack-signature"
+            | "x-twilio-signature"
+            | "x-signature-ed25519"
             | "x-hub-signature-256"
             | "x-hub-signature"
             | "x-signature"
@@ -290,9 +315,16 @@ fn is_sensitive_dlq_key(key: &str) -> bool {
             | "apikey"
             | "api_key"
             | "access_token"
+            | "accesstoken"
             | "refresh_token"
+            | "refreshtoken"
+            | "auth_token"
+            | "authtoken"
             | "private_key"
             | "client_secret"
+            | "clientsecret"
+            | "signing_secret"
+            | "signingsecret"
             | "webhook_secret"
             | "hmac_secret"
             | "secretaccesskey"
@@ -426,6 +458,14 @@ fn redact_dlq_value_inner(val: &Value, secrets: &[String]) -> Value {
 #[derive(Clone)]
 pub struct CredentialCipher {
     key_bytes: [u8; 32],
+}
+
+impl std::fmt::Debug for CredentialCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialCipher")
+            .field("key_bytes", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl CredentialCipher {
@@ -674,6 +714,19 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_webhook_idemp_expires
                     ON webhook_idempotency (expires_at_unix);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS executions_fts USING fts5(
+                    execution_id UNINDEXED,
+                    tenant_id UNINDEXED,
+                    workflow_id,
+                    workflow_name,
+                    trigger_type,
+                    status,
+                    failed_node,
+                    error_message,
+                    node_names,
+                    redacted_summary
+                );
                 ",
             )
             .map_err(|e| EngineError::Storage(format!("schema init failed: {e}")))?;
@@ -1292,19 +1345,34 @@ impl Storage {
         let exec_id = generate_execution_id();
         let (status, outputs_json, trace_json, errors_json, error_msg) = match result {
             Ok(res) => {
-                let outputs =
-                    serde_json::to_string(&res.node_outputs).unwrap_or_else(|_| "{}".into());
-                let trace = serde_json::to_string(&res.trace).unwrap_or_else(|_| "[]".into());
-                let errs = serde_json::to_string(&res.errors).unwrap_or_else(|_| "[]".into());
+                let empty_creds = BTreeMap::new();
+                let safe_outputs = redact_dlq_payload(
+                    &serde_json::to_value(&res.node_outputs).unwrap_or(Value::Null),
+                    &empty_creds,
+                );
+                let safe_trace = redact_dlq_payload(
+                    &serde_json::to_value(&res.trace).unwrap_or(Value::Null),
+                    &empty_creds,
+                );
+                let safe_errs = redact_dlq_payload(
+                    &serde_json::to_value(&res.errors).unwrap_or(Value::Null),
+                    &empty_creds,
+                );
+                let outputs = serde_json::to_string(&safe_outputs).unwrap_or_else(|_| "{}".into());
+                let trace = serde_json::to_string(&safe_trace).unwrap_or_else(|_| "[]".into());
+                let errs = serde_json::to_string(&safe_errs).unwrap_or_else(|_| "[]".into());
                 ("success", outputs, trace, errs, None)
             }
-            Err(err) => (
-                "error",
-                "{}".to_string(),
-                "[]".to_string(),
-                "[]".to_string(),
-                Some(err.to_string()),
-            ),
+            Err(err) => {
+                let empty_creds = BTreeMap::new();
+                (
+                    "error",
+                    "{}".to_string(),
+                    "[]".to_string(),
+                    "[]".to_string(),
+                    Some(redact_dlq_string(err, &empty_creds)),
+                )
+            }
         };
 
         self.conn
@@ -1332,6 +1400,21 @@ impl Storage {
                 ],
             )
             .map_err(|e| EngineError::Storage(format!("record_execution failed: {e}")))?;
+
+        let empty_creds = BTreeMap::new();
+        self.upsert_execution_fts_row(
+            &exec_id,
+            tid,
+            workflow_id,
+            workflow_name,
+            trigger_type,
+            status,
+            None,
+            error_msg.as_deref(),
+            &trace_json,
+            &outputs_json,
+            &empty_creds,
+        )?;
 
         Ok(exec_id)
     }
@@ -1458,6 +1541,7 @@ impl Storage {
                 ],
             )
             .map_err(|e| EngineError::Storage(format!("complete_execution_success failed: {e}")))?;
+        self.reindex_execution_fts_by_id(exec_id, credentials)?;
         Ok(())
     }
 
@@ -1512,6 +1596,7 @@ impl Storage {
                 ],
             )
             .map_err(|e| EngineError::Storage(format!("complete_execution_error failed: {e}")))?;
+        self.reindex_execution_fts_by_id(exec_id, credentials)?;
         Ok(())
     }
 
@@ -2399,6 +2484,344 @@ impl Storage {
                 EngineError::Storage(format!("purge_expired_webhook_idempotency failed: {e}"))
             })?;
         Ok(deleted)
+    }
+
+    // ========================================================================
+    // SQLite FTS5 Full-Text Execution Search (Strictly Secret-Redacted)
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_execution_fts_row(
+        &self,
+        exec_id: &str,
+        tenant_id: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        trigger_type: &str,
+        status: &str,
+        failed_node: Option<&str>,
+        error_message: Option<&str>,
+        trace_json: &str,
+        outputs_json: &str,
+        credentials: &BTreeMap<String, CredentialRecord>,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let safe_wf_name = redact_dlq_string(workflow_name, credentials);
+        let safe_err = error_message
+            .map(|e| redact_dlq_string(e, credentials))
+            .unwrap_or_default();
+        let safe_failed = failed_node.unwrap_or_default();
+        let node_names = extract_fts_node_names(trace_json);
+        let redacted_summary = build_fts_redacted_summary(outputs_json, credentials);
+
+        let _ = self.conn.execute(
+            "DELETE FROM executions_fts WHERE execution_id = ?1",
+            params![exec_id],
+        );
+        self.conn
+            .execute(
+                "INSERT INTO executions_fts (
+                    execution_id, tenant_id, workflow_id, workflow_name, trigger_type,
+                    status, failed_node, error_message, node_names, redacted_summary
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    exec_id,
+                    tid,
+                    workflow_id,
+                    safe_wf_name,
+                    trigger_type,
+                    status,
+                    safe_failed,
+                    safe_err,
+                    node_names,
+                    redacted_summary
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("executions_fts insert failed: {e}")))?;
+        Ok(())
+    }
+
+    fn reindex_execution_fts_by_id(
+        &self,
+        exec_id: &str,
+        credentials: &BTreeMap<String, CredentialRecord>,
+    ) -> Result<(), EngineError> {
+        struct FtsRow {
+            tid: String,
+            wf_id: String,
+            wf_name: String,
+            trig: String,
+            status: String,
+            failed_node: Option<String>,
+            error_msg: Option<String>,
+            trace_json: String,
+            outputs_json: String,
+        }
+        let row_opt: Option<FtsRow> = self
+            .conn
+            .query_row(
+                "SELECT tenant_id, workflow_id, workflow_name, trigger_type, status,
+                        failed_node, error_message, trace_json, node_outputs_json
+                 FROM executions WHERE id = ?1",
+                params![exec_id],
+                |r| {
+                    Ok(FtsRow {
+                        tid: r.get(0)?,
+                        wf_id: r.get(1)?,
+                        wf_name: r.get(2)?,
+                        trig: r.get(3)?,
+                        status: r.get(4)?,
+                        failed_node: r.get(5)?,
+                        error_msg: r.get(6)?,
+                        trace_json: r.get(7)?,
+                        outputs_json: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| {
+                EngineError::Storage(format!("reindex_execution_fts lookup failed: {e}"))
+            })?;
+
+        if let Some(row) = row_opt {
+            self.upsert_execution_fts_row(
+                exec_id,
+                &row.tid,
+                &row.wf_id,
+                &row.wf_name,
+                &row.trig,
+                &row.status,
+                row.failed_node.as_deref(),
+                row.error_msg.as_deref(),
+                &row.trace_json,
+                &row.outputs_json,
+                credentials,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the SQLite FTS5 execution search index from all persisted executions (scrubbing
+    /// all secrets before indexing). Returns the number of indexed execution records.
+    pub fn rebuild_executions_fts_index(
+        &self,
+        credentials: &BTreeMap<String, CredentialRecord>,
+    ) -> Result<usize, EngineError> {
+        self.conn
+            .execute("DELETE FROM executions_fts", [])
+            .map_err(|e| EngineError::Storage(format!("clear executions_fts failed: {e}")))?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, tenant_id, workflow_id, workflow_name, trigger_type, status,
+                        failed_node, error_message, trace_json, node_outputs_json
+                 FROM executions",
+            )
+            .map_err(|e| EngineError::Storage(format!("rebuild fts prepare failed: {e}")))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(|e| EngineError::Storage(format!("rebuild fts query failed: {e}")))?;
+
+        let mut count = 0usize;
+        for row in rows {
+            let (id, tid, wf_id, wf_name, trig, status, failed, err_msg, trace_j, out_j) =
+                row.map_err(|e| EngineError::Storage(format!("rebuild fts row failed: {e}")))?;
+            self.upsert_execution_fts_row(
+                &id,
+                &tid,
+                &wf_id,
+                &wf_name,
+                &trig,
+                &status,
+                failed.as_deref(),
+                err_msg.as_deref(),
+                &trace_j,
+                &out_j,
+                credentials,
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Searches persisted execution metadata in the default tenant using SQLite FTS5.
+    pub fn search_executions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSearchHit>, EngineError> {
+        self.search_executions_for_tenant(DEFAULT_TENANT_ID, query, None, None, limit)
+    }
+
+    /// Searches persisted execution metadata strictly scoped to `tenant_id` using SQLite FTS5
+    /// BM25 ranking over redacted workflow names, node names, statuses, error messages, and output
+    /// summaries.
+    pub fn search_executions_for_tenant(
+        &self,
+        tenant_id: &str,
+        query: &str,
+        status_filter: Option<&str>,
+        workflow_id_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionSearchHit>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lim = limit.clamp(1, 500) as i64;
+        let sql = "SELECT e.id, e.tenant_id, e.workflow_id, e.workflow_name, e.trigger_type,
+                          e.status, e.failed_node, e.error_message, e.started_at, e.finished_at,
+                          e.duration_us, bm25(executions_fts) AS rank,
+                          snippet(executions_fts, -1, '[', ']', '...', 16) AS snip
+                   FROM executions_fts
+                   INNER JOIN executions e ON e.id = executions_fts.execution_id
+                   WHERE executions_fts MATCH ?1
+                     AND executions_fts.tenant_id = ?2
+                     AND (?3 IS NULL OR e.status = ?3)
+                     AND (?4 IS NULL OR e.workflow_id = ?4)
+                   ORDER BY rank ASC, e.started_at DESC, e.id DESC
+                   LIMIT ?5";
+
+        let run_query = |fts_expr: &str| -> Result<Vec<ExecutionSearchHit>, rusqlite::Error> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map(
+                params![fts_expr, tid, status_filter, workflow_id_filter, lim],
+                |r| {
+                    Ok(ExecutionSearchHit {
+                        execution_id: r.get(0)?,
+                        tenant_id: r.get(1)?,
+                        workflow_id: r.get(2)?,
+                        workflow_name: r.get(3)?,
+                        trigger_type: r.get(4)?,
+                        status: r.get(5)?,
+                        failed_node: r.get(6)?,
+                        error_message: r.get(7)?,
+                        started_at: r.get(8)?,
+                        finished_at: r.get(9)?,
+                        duration_us: r.get::<_, i64>(10)?.max(0) as u64,
+                        rank: r.get::<_, f64>(11).unwrap_or(0.0),
+                        snippet: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                    })
+                },
+            )?;
+            let mut hits = Vec::new();
+            for row in rows {
+                hits.push(row?);
+            }
+            Ok(hits)
+        };
+
+        match run_query(q) {
+            Ok(hits) => Ok(hits),
+            Err(_) => {
+                // Safely escape raw query as quoted phrase if user supplied punctuation like hyphens/colons
+                let escaped = format!("\"{}\"", q.replace('"', "\"\""));
+                run_query(&escaped)
+                    .map_err(|e| EngineError::Storage(format!("FTS5 execution search failed: {e}")))
+            }
+        }
+    }
+}
+
+fn extract_fts_node_names(trace_json: &str) -> String {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trace_json) else {
+        return String::new();
+    };
+    let mut names = BTreeSet::new();
+    for entry in arr {
+        if let Some(n) = entry.get("node_name").and_then(Value::as_str) {
+            if !n.is_empty() {
+                names.insert(n.to_string());
+            }
+        }
+    }
+    names.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+fn build_fts_redacted_summary(
+    outputs_json: &str,
+    credentials: &BTreeMap<String, CredentialRecord>,
+) -> String {
+    const MAX_FTS_SUMMARY_BYTES: usize = 16_384;
+    let parsed = serde_json::from_str::<Value>(outputs_json).unwrap_or(Value::Null);
+    let safe_val = redact_dlq_payload(&parsed, credentials);
+    let mut parts: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    collect_fts_tokens(
+        &safe_val,
+        &mut parts,
+        &mut total_bytes,
+        MAX_FTS_SUMMARY_BYTES,
+    );
+    redact_dlq_string(&parts.join(" "), credentials)
+}
+
+fn collect_fts_tokens(val: &Value, out: &mut Vec<String>, used: &mut usize, max_bytes: usize) {
+    if *used >= max_bytes {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if s != "[REDACTED]" && !s.is_empty() {
+                let take = s.len().min(max_bytes.saturating_sub(*used));
+                let mut end = take;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if let Some(slice) = s.get(..end) {
+                    out.push(slice.to_string());
+                    *used = used.saturating_add(slice.len() + 1);
+                }
+            }
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            *used = used.saturating_add(s.len() + 1);
+            out.push(s);
+        }
+        Value::Bool(b) => {
+            let s = if *b { "true" } else { "false" };
+            *used = used.saturating_add(s.len() + 1);
+            out.push(s.to_string());
+        }
+        Value::Array(arr) => {
+            for el in arr {
+                if *used >= max_bytes {
+                    break;
+                }
+                collect_fts_tokens(el, out, used, max_bytes);
+            }
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            for (k, v) in sorted {
+                if *used >= max_bytes {
+                    break;
+                }
+                if !is_sensitive_dlq_key(k) {
+                    *used = used.saturating_add(k.len() + 1);
+                    out.push(k.clone());
+                    collect_fts_tokens(v, out, used, max_bytes);
+                }
+            }
+        }
+        Value::Null => {}
     }
 }
 

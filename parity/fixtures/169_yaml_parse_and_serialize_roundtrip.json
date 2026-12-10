@@ -1,0 +1,104 @@
+{
+  "workflow": {
+    "name": "YAML Round-Trip",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "yaml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "jsonToYaml",
+          "dataPropertyName": "yamlOut"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ReParse",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "yamlOut"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseYaml": {
+        "main": [
+          [
+            {
+              "node": "ToYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToYaml": {
+        "main": [
+          [
+            {
+              "node": "ReParse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "yaml": "---\napp: billing\nport: 8080\nactive: true\nfeatures:\n  - invoices\n  - \"true\"\nlimits:\n  burst: 50\n  rates: [10, 20]\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReParse": [
+        [
+          {
+            "active": true,
+            "app": "billing",
+            "features": [
+              "invoices",
+              "true"
+            ],
+            "limits": {
+              "burst": 50,
+              "rates": [
+                10,
+                20
+              ]
+            },
+            "port": 8080
+          }
+        ]
+      ]
+    }
+  }
+}

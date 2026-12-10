@@ -1,0 +1,81 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/v1/protected",
+      "status": 401,
+      "status_text": "Unauthorized",
+      "body": {
+        "error": "expired"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "name": "OAuth2 SSRF Token URL Guard",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FetchProtected",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "oa-168",
+            "name": "Evil Token URL"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/v1/protected"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FetchProtected",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "oauth2_scenario": {
+    "encryption_key": "oa2-key-168",
+    "credentials": [
+      {
+        "id": "oa-168",
+        "name": "Evil Token URL",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_168",
+          "refresh_token": "oa2_rt_168",
+          "client_id": "cid-168",
+          "client_secret": "csec_168",
+          "token_url": "http://169.254.169.254/latest/meta-data/token"
+        }
+      }
+    ],
+    "assert_zero_leak_secrets": [
+      "oa2_old_168",
+      "oa2_rt_168",
+      "csec_168"
+    ]
+  },
+  "expected": {
+    "expect_error_contains": "SSRF blocked"
+  }
+}

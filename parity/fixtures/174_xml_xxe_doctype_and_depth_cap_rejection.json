@@ -1,0 +1,76 @@
+{
+  "workflow": {
+    "name": "XML XXE & Depth Guards",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseXml",
+        "type": "n8n-nodes-base.xml",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "xml",
+          "options": {
+            "maxDepth": 6
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseXml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "xml": "<ok>yes</ok>"
+    },
+    {
+      "xml": "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><r>&xxe;</r>"
+    },
+    {
+      "xml": "<a><b></a>"
+    },
+    {
+      "xml": "<a><a><a><a><a><a><a><a><a><a></a></a></a></a></a></a></a></a></a></a>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ParseXml": [
+        [
+          {
+            "ok": "yes"
+          }
+        ],
+        [
+          {
+            "error": "invalid input: XML DOCTYPE/ENTITY declarations are forbidden (XXE/billion-laughs protection)"
+          },
+          {
+            "error": "invalid input: XML: mismatched closing tag: expected </b>, got </a>"
+          },
+          {
+            "error": "invalid input: XML nesting depth exceeded maximum allowed (6)"
+          }
+        ]
+      ]
+    },
+    "errors_count": 3
+  }
+}

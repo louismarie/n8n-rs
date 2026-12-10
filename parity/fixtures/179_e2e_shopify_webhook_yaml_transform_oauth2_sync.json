@@ -1,0 +1,175 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/erp/sync",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "error": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "synced": true,
+            "erpId": "ERP-179"
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "oa2_fresh_179",
+        "refresh_token": "oa2_rt_fresh_179",
+        "token_type": "Bearer"
+      }
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "encrypted_credentials": {
+    "encryption_key": "e2e-179-master",
+    "items": [
+      {
+        "id": "erp-oa-179",
+        "name": "ERP OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_179",
+          "refresh_token": "oa2_rt_old_179",
+          "client_id": "erp-client",
+          "client_secret": "erp_secret_179",
+          "token_url": "{{MOCK_SERVER_URL}}/oauth/token"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "id": "wf-e2e-179",
+    "name": "Shopify YAML OAuth2 ERP Sync",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "ShopHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/shopify",
+          "authentication": "shopifySignature",
+          "webhookSecret": "shpss_e2e_179"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "body.yaml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SyncErp",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "erp-oa-179",
+            "name": "ERP OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/erp/sync",
+          "sendBody": true,
+          "jsonBody": "={{ { sku: $json.sku, qty: $json.qty } }}"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { synced: $json.synced, erpId: $json.erpId } }}"
+        }
+      }
+    ],
+    "connections": {
+      "ShopHook": {
+        "main": [
+          [
+            {
+              "node": "ParseYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseYaml": {
+        "main": [
+          [
+            {
+              "node": "SyncErp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SyncErp": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/shopify",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Shopify-Hmac-Sha256": "CvDFyVooSW7yEB1+Fws7VEZQ2NUfAcCFiP3pF1dx9rc="
+      },
+      "raw_body": "{\"yaml\":\"sku: SYNC-179\\nqty: 4\\n\"}",
+      "expected_status": 200,
+      "expected_body": {
+        "synced": true,
+        "erpId": "ERP-179"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/search",
+      "query": {
+        "q": "ERP-179"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-e2e-179"
+      ],
+      "expected_body_not_contains": [
+        "oa2_fresh_179",
+        "oa2_old_179",
+        "erp_secret_179"
+      ]
+    }
+  ],
+  "expected_sqlite_executions": 1
+}

@@ -2,10 +2,12 @@
 
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    compute_workflow_diff, execute_workflow_with_options, parse_workflow, validate_workflow,
-    CredentialCipher, ExecutionOptions, ServerConfig, Storage, WebhookServer, DEFAULT_TENANT_ID,
+    compute_workflow_diff, debug_workflow, execute_workflow_with_options, parse_workflow,
+    profile_workflow, validate_workflow, CredentialCipher, DebugOptions, ExecutionOptions,
+    ServerConfig, Storage, WebhookServer, DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -100,6 +102,140 @@ enum Command {
     Workflow {
         #[command(subcommand)]
         action: WorkflowAction,
+    },
+
+    /// Step-through workflow debugger with breakpoints, expression traces, branch decisions, and secret redaction
+    Debug {
+        /// Path to the n8n workflow JSON file
+        workflow: PathBuf,
+
+        /// Optional path to a JSON file containing input items (array or single object)
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Breakpoint node name(s) to pause/capture at (repeatable)
+        #[arg(long = "break")]
+        breakpoints: Vec<String>,
+
+        /// Dump full redacted per-node input/output item snapshots, expression traces, and branch routing
+        #[arg(long)]
+        dump_state: bool,
+
+        /// Continue executing past breakpoints while still tagging breakpoint hits
+        #[arg(long)]
+        continue_after_break: bool,
+
+        /// Emit structured JSON debug report
+        #[arg(long)]
+        json: bool,
+
+        /// Optional SQLite database path for loading encrypted credentials (always redacted in output)
+        #[arg(long)]
+        db: Option<PathBuf>,
+
+        /// Optional encryption key for loading credentials (defaults to N8N_ENCRYPTION_KEY)
+        #[arg(long)]
+        encryption_key: Option<String>,
+
+        /// Workspace tenant ID when loading credentials from SQLite
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Maximum execution steps (cycle guard)
+        #[arg(long, default_value_t = 10_000)]
+        max_steps: usize,
+
+        /// Maximum items processed/buffered across execution
+        #[arg(long, default_value_t = 100_000)]
+        max_items: usize,
+    },
+
+    /// Profile per-node p50/p95/max latency, item throughput, and flamegraph summary across N runs
+    Profile {
+        /// Path to the n8n workflow JSON file
+        workflow: PathBuf,
+
+        /// Number of profiling runs to execute
+        #[arg(long, default_value_t = 10)]
+        runs: usize,
+
+        /// Optional path to a JSON file containing input items (array or single object)
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Emit structured JSON profile report (incl. p50/p95/max latency & flamegraph frames)
+        #[arg(long)]
+        json: bool,
+
+        /// Maximum execution steps (cycle guard)
+        #[arg(long, default_value_t = 10_000)]
+        max_steps: usize,
+
+        /// Maximum items processed/buffered across execution
+        #[arg(long, default_value_t = 100_000)]
+        max_items: usize,
+    },
+
+    /// Search and inspect persisted workflow executions (SQLite FTS5 full-text search)
+    Executions {
+        #[command(subcommand)]
+        action: ExecutionsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ExecutionsAction {
+    /// Full-text search over secret-redacted execution metadata backed by SQLite FTS5
+    Search {
+        /// FTS5 search query string (terms, phrases, prefixes, boolean operators)
+        query: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional execution status filter (success | error | waiting | canceled)
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Optional workflow ID filter
+        #[arg(long)]
+        workflow_id: Option<String>,
+
+        /// Maximum search hits to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List recent persisted executions
+    List {
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional workflow ID filter
+        #[arg(long)]
+        workflow_id: Option<String>,
+
+        /// Maximum records to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -551,9 +687,61 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Debug {
+            workflow,
+            input,
+            breakpoints,
+            dump_state,
+            continue_after_break,
+            json,
+            db,
+            encryption_key,
+            tenant,
+            max_steps,
+            max_items,
+        }) => match run_debug(
+            &workflow,
+            input.as_ref(),
+            &breakpoints,
+            dump_state,
+            continue_after_break,
+            json,
+            db.as_ref(),
+            encryption_key,
+            &tenant,
+            max_steps,
+            max_items,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Profile {
+            workflow,
+            runs,
+            input,
+            json,
+            max_steps,
+            max_items,
+        }) => match run_profile(&workflow, runs, input.as_ref(), json, max_steps, max_items) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::Executions { action }) => match run_executions_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -934,6 +1122,272 @@ fn run_workflow_cmd(action: WorkflowAction) -> Result<(), String> {
                         a.actor,
                         a.breaking_changes.len(),
                         a.reason
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_debug(
+    workflow: &PathBuf,
+    input: Option<&PathBuf>,
+    breakpoints: &[String],
+    dump_state: bool,
+    continue_after_break: bool,
+    as_json: bool,
+    db: Option<&PathBuf>,
+    encryption_key: Option<String>,
+    tenant: &str,
+    max_steps: usize,
+    max_items: usize,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(workflow)
+        .map_err(|e| format!("failed to read workflow '{}': {e}", workflow.display()))?;
+    let wf = parse_workflow(&raw)
+        .map_err(|e| format!("failed to parse workflow '{}': {e}", workflow.display()))?;
+    let items = load_input_items(input)?;
+
+    let (credentials, cred_cipher, cred_db_path) = if let Some(db_path) = db {
+        let storage = Storage::open(db_path).map_err(|e| e.to_string())?;
+        let cipher_opt = match encryption_key.or_else(|| std::env::var("N8N_ENCRYPTION_KEY").ok()) {
+            Some(k) if !k.is_empty() => {
+                Some(CredentialCipher::from_passphrase(&k).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        let creds = match cipher_opt {
+            Some(ref c) => storage
+                .load_all_credentials_for_tenant(tenant, c)
+                .map_err(|e| e.to_string())?,
+            None => BTreeMap::new(),
+        };
+        (
+            creds,
+            cipher_opt,
+            Some(db_path.to_string_lossy().into_owned()),
+        )
+    } else {
+        (BTreeMap::new(), None, None)
+    };
+
+    let opts = ExecutionOptions {
+        max_steps,
+        max_items,
+        credentials,
+        credential_store_path: cred_db_path,
+        credential_cipher: cred_cipher,
+        credential_tenant_id: tenant.to_string(),
+        ..ExecutionOptions::default()
+    };
+
+    let dbg_opts = DebugOptions {
+        breakpoints: breakpoints.iter().cloned().collect::<BTreeSet<_>>(),
+        stop_on_breakpoint: !continue_after_break,
+        dump_state: dump_state || !breakpoints.is_empty(),
+        trace_expressions: true,
+    };
+
+    let report = debug_workflow(&wf, items, &opts, &dbg_opts)
+        .map_err(|e| format!("workflow debug failed: {e}"))?;
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing debug report: {e}"))?;
+        println!("{out}");
+    } else {
+        let wf_label = if report.workflow_name.is_empty() {
+            "(unnamed)"
+        } else {
+            report.workflow_name.as_str()
+        };
+        println!(
+            "Debug '{}' — steps={} completed={} stopped_at={} ({} us)",
+            wf_label,
+            report.steps.len(),
+            report.completed,
+            report.stopped_at_breakpoint.as_deref().unwrap_or("-"),
+            report.total_duration_us
+        );
+        for step in &report.steps {
+            let bp_tag = if step.breakpoint_hit {
+                " [BREAKPOINT]"
+            } else {
+                ""
+            };
+            println!(
+                "  [step {}] {} ({}) run={} in={} out={:?} ({} us){}",
+                step.step_index,
+                step.node_name,
+                step.node_type,
+                step.run_index,
+                step.input_count,
+                step.output_counts,
+                step.duration_us,
+                bp_tag
+            );
+            for dec in &step.branch_decisions {
+                println!(
+                    "    branch {} ({}): {} item(s) -> {:?}",
+                    dec.output_branch, dec.branch_label, dec.item_count, dec.targets
+                );
+            }
+            for expr in &step.expression_traces {
+                println!(
+                    "    expr [item {}] {}: {} => {}",
+                    expr.item_index, expr.param_path, expr.expression, expr.result
+                );
+            }
+            if dump_state || step.breakpoint_hit {
+                if !step.inputs.is_empty() {
+                    println!(
+                        "    inputs: {}",
+                        serde_json::to_string(&step.inputs).unwrap_or_default()
+                    );
+                }
+                if !step.outputs.is_empty() {
+                    println!(
+                        "    outputs: {}",
+                        serde_json::to_string(&step.outputs).unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_profile(
+    workflow: &PathBuf,
+    runs: usize,
+    input: Option<&PathBuf>,
+    as_json: bool,
+    max_steps: usize,
+    max_items: usize,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(workflow)
+        .map_err(|e| format!("failed to read workflow '{}': {e}", workflow.display()))?;
+    let wf = parse_workflow(&raw)
+        .map_err(|e| format!("failed to parse workflow '{}': {e}", workflow.display()))?;
+    let items = load_input_items(input)?;
+    let opts = ExecutionOptions {
+        max_steps,
+        max_items,
+        ..ExecutionOptions::default()
+    };
+
+    let report = profile_workflow(&wf, &items, &opts, runs)
+        .map_err(|e| format!("workflow profile failed: {e}"))?;
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing profile report: {e}"))?;
+        println!("{out}");
+    } else {
+        println!(
+            "Profile '{}' — runs={} items/run={} total_us={} run_p50={}us run_p95={}us run_max={}us ({:.0} items/sec)",
+            if report.workflow_name.is_empty() {
+                "(unnamed)"
+            } else {
+                report.workflow_name.as_str()
+            },
+            report.runs,
+            report.input_items_per_run,
+            report.total_duration_us,
+            report.run_p50_us,
+            report.run_p95_us,
+            report.run_max_us,
+            report.workflow_items_per_sec
+        );
+        println!("Per-node latency & flamegraph:");
+        for (node, frame) in report.nodes.iter().zip(report.flamegraph.iter()) {
+            println!(
+                "  {:<24} runs={:<4} p50={:>6}us p95={:>6}us max={:>6}us {:>5.1}% |{}",
+                node.node_name,
+                node.executions,
+                node.p50_us,
+                node.p95_us,
+                node.max_us,
+                node.pct_of_total_time,
+                frame.bar
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_executions_cmd(action: ExecutionsAction) -> Result<(), String> {
+    match action {
+        ExecutionsAction::Search {
+            query,
+            db,
+            tenant,
+            status,
+            workflow_id,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let hits = storage
+                .search_executions_for_tenant(
+                    &tenant,
+                    &query,
+                    status.as_deref(),
+                    workflow_id.as_deref(),
+                    limit,
+                )
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&hits)
+                    .map_err(|e| format!("failed serializing search hits: {e}"))?;
+                println!("{out}");
+            } else if hits.is_empty() {
+                println!("No executions matched query '{query}' (tenant={tenant}).");
+            } else {
+                for h in &hits {
+                    println!(
+                        "{}  status={}  workflow={} ({})  failed_node={}  rank={:.3}  snippet={}",
+                        h.execution_id,
+                        h.status,
+                        h.workflow_id,
+                        h.workflow_name,
+                        h.failed_node.as_deref().unwrap_or("-"),
+                        h.rank,
+                        h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
+        ExecutionsAction::List {
+            db,
+            tenant,
+            workflow_id,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let rows = storage
+                .list_executions_for_tenant(&tenant, workflow_id.as_deref(), limit)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&rows)
+                    .map_err(|e| format!("failed serializing executions: {e}"))?;
+                println!("{out}");
+            } else if rows.is_empty() {
+                println!("No executions found (tenant={tenant}).");
+            } else {
+                for r in &rows {
+                    println!(
+                        "{}  status={}  workflow={} ({})  trigger={}  duration={}us",
+                        r.id,
+                        r.status,
+                        r.workflow_id,
+                        r.workflow_name,
+                        r.trigger_type,
+                        r.duration_us
                     );
                 }
             }

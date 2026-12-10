@@ -1,10 +1,11 @@
 use n8n_rs_core::{
-    execute_http_request, execute_workflow_capturing_failure, execute_workflow_with_options,
-    CredentialCipher, ExecutionOptions, HttpRequestSpec, ServerConfig, Storage, TenantApiToken,
-    TenantRole, WebhookServer, Workflow,
+    compute_shopify_webhook_signature, debug_workflow, execute_http_request,
+    execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
+    CredentialCipher, DebugOptions, ExecutionOptions, HttpRequestSpec, ServerConfig, Storage,
+    TenantApiToken, TenantRole, WebhookServer, Workflow,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1069,4 +1070,224 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
         verify_mt.node_outputs["ReadLedger"][0],
         vec![json!({ "id": "LED-A-1", "sku": "PRO-PLAN", "amount": 9900 })]
     );
+
+    // 11. Pass 9 Live PG16 Multi-Stage Pipeline:
+    //     Shopify X-Shopify-Hmac-Sha256 Webhook -> YAML parse -> TOML roundtrip -> PG16 UPSERT RETURNING *
+    //     -> FTS5 Execution Search (zero secret leak) -> Debugger breakpoint + Profiler on live PG16!
+    let p9_setup = parse_wf(json!({
+        "id": "pg16-p9-setup",
+        "name": "PG16 P9 Setup",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "CreateTbl",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "executeQuery",
+                    "query": "CREATE TABLE p9_catalog (sku TEXT PRIMARY KEY, tier TEXT NOT NULL, price INT NOT NULL)"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "CreateTbl", "type": "main", "index": 0 }]] } }
+    }));
+    execute_workflow_with_options(&p9_setup, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("p9 setup failed: {e}"));
+
+    let shopify_secret = "shpss_pg16_live_secret_2026";
+    let p9_wf = parse_wf(json!({
+        "id": "p9-shopify-yaml-pg16",
+        "name": "Pass9 Shopify YAML PG16 Sync",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "ShopifyHook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": {
+                    "httpMethod": "POST",
+                    "path": "shopify/catalog",
+                    "authentication": "shopifySignature",
+                    "webhookSecret": shopify_secret
+                }
+            },
+            {
+                "id": "2",
+                "name": "ParseYaml",
+                "type": "n8n-nodes-base.yaml",
+                "parameters": { "mode": "yamlToJson", "dataPropertyName": "body.yamlConfig" }
+            },
+            {
+                "id": "3",
+                "name": "ToToml",
+                "type": "n8n-nodes-base.toml",
+                "parameters": { "mode": "jsonToToml", "dataPropertyName": "tomlDoc" }
+            },
+            {
+                "id": "4",
+                "name": "FromToml",
+                "type": "n8n-nodes-base.toml",
+                "parameters": { "mode": "tomlToJson", "dataPropertyName": "tomlDoc" }
+            },
+            {
+                "id": "5",
+                "name": "UpsertPg16",
+                "type": "n8n-nodes-base.postgres",
+                "credentials": { "postgres": { "id": "pg-p9", "name": "PG P9" } },
+                "parameters": {
+                    "operation": "executeQuery",
+                    "query": "INSERT INTO p9_catalog (sku, tier, price) VALUES ($1, $2, $3) ON CONFLICT (sku) DO UPDATE SET tier = EXCLUDED.tier, price = EXCLUDED.price RETURNING sku, tier, price",
+                    "queryParams": [
+                        "={{ $json.sku }}",
+                        "={{ $json.tier }}",
+                        "={{ $json.price }}"
+                    ]
+                }
+            },
+            {
+                "id": "6",
+                "name": "Respond",
+                "type": "n8n-nodes-base.respondToWebhook",
+                "parameters": {
+                    "respondWith": "json",
+                    "responseCode": 200,
+                    "responseBody": "={{ { synced: true, sku: $json.sku, price: $json.price } }}"
+                }
+            }
+        ],
+        "connections": {
+            "ShopifyHook": { "main": [[{ "node": "ParseYaml", "type": "main", "index": 0 }]] },
+            "ParseYaml": { "main": [[{ "node": "ToToml", "type": "main", "index": 0 }]] },
+            "ToToml": { "main": [[{ "node": "FromToml", "type": "main", "index": 0 }]] },
+            "FromToml": { "main": [[{ "node": "UpsertPg16", "type": "main", "index": 0 }]] },
+            "UpsertPg16": { "main": [[{ "node": "Respond", "type": "main", "index": 0 }]] }
+        }
+    }));
+
+    let p9_server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p9_wf.clone()],
+        encryption_key: Some("pg16-p9-enc-key".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })
+    .unwrap_or_else(|e| panic!("p9 server: {e}"));
+    p9_server
+        .save_credential(
+            "pg-p9",
+            "PG P9",
+            "postgres",
+            &json!({"connectionString": url}),
+        )
+        .unwrap_or_else(|e| panic!("save pg-p9 cred: {e}"));
+
+    let shop_payload =
+        json!({"yamlConfig": "sku: QUANTUM-9000\ntier: enterprise\nprice: 4900\n"}).to_string();
+    let valid_shop_sig =
+        compute_shopify_webhook_signature(shopify_secret.as_bytes(), shop_payload.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+
+    // Invalid Shopify signature rejected with 401
+    let mut bad_hdrs = BTreeMap::new();
+    bad_hdrs.insert("Content-Type".into(), "application/json".into());
+    bad_hdrs.insert("X-Shopify-Hmac-Sha256".into(), "invalid_sig_base64".into());
+    let bad_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/shopify/catalog", p9_server.base_url()),
+        headers: bad_hdrs,
+        query: BTreeMap::new(),
+        body: Some(shop_payload.clone()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("bad shopify: {e}"));
+    assert_eq!(bad_resp.status, 401);
+
+    // Valid Shopify signature commits through YAML -> TOML -> PG16 RETURNING *
+    let mut good_hdrs = BTreeMap::new();
+    good_hdrs.insert("Content-Type".into(), "application/json".into());
+    good_hdrs.insert("X-Shopify-Hmac-Sha256".into(), valid_shop_sig);
+    let good_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/shopify/catalog", p9_server.base_url()),
+        headers: good_hdrs,
+        query: BTreeMap::new(),
+        body: Some(shop_payload),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("good shopify: {e}"));
+    assert_eq!(good_resp.status, 200);
+    assert_eq!(good_resp.body_json["sku"], json!("QUANTUM-9000"));
+    assert_eq!(good_resp.body_json["price"], json!(4900));
+
+    // FTS5 execution search via live REST API finds QUANTUM-9000 and NEVER leaks PG password
+    let fts_resp = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!(
+            "{}/api/v1/executions/search?q=QUANTUM-9000",
+            p9_server.base_url()
+        ),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("fts search: {e}"));
+    assert_eq!(fts_resp.status, 200);
+    assert_eq!(fts_resp.body_json["data"].as_array().map(Vec::len), Some(1));
+    assert!(!fts_resp.body_text.contains(PG_PASS));
+    p9_server.shutdown();
+
+    // Debugger breakpoint + Profiler against live PG16 (confirming PG_PASS zero-leak in debug dump!)
+    let mut p9_creds = BTreeMap::new();
+    p9_creds.insert(
+        "pg-p9".to_string(),
+        n8n_rs_core::CredentialRecord {
+            id: "pg-p9".to_string(),
+            name: "PG P9".to_string(),
+            cred_type: "postgres".to_string(),
+            data: json!({"connectionString": url}),
+        },
+    );
+    let p9_exec_opts = ExecutionOptions {
+        credentials: p9_creds,
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    let mut bp = BTreeSet::new();
+    bp.insert("UpsertPg16".to_string());
+    let dbg_rep = debug_workflow(
+        &p9_wf,
+        vec![json!({"body": {"yamlConfig": "sku: QUANTUM-9000\ntier: vip\nprice: 5500\n"}})],
+        &p9_exec_opts,
+        &DebugOptions {
+            breakpoints: bp,
+            stop_on_breakpoint: true,
+            dump_state: true,
+            trace_expressions: true,
+        },
+    )
+    .unwrap_or_else(|e| panic!("p9 debug: {e}"));
+    assert_eq!(dbg_rep.stopped_at_breakpoint.as_deref(), Some("UpsertPg16"));
+    assert!(!dbg_rep.node_outputs.contains_key("Respond"));
+    let dbg_dump = serde_json::to_string(&dbg_rep).unwrap_or_default();
+    assert!(
+        !dbg_dump.contains(PG_PASS),
+        "PG password leaked into debug dump!"
+    );
+
+    let prof_rep = profile_workflow(
+        &p9_wf,
+        &[json!({"body": {"yamlConfig": "sku: QUANTUM-9000\ntier: vip\nprice: 5500\n"}})],
+        &p9_exec_opts,
+        3,
+    )
+    .unwrap_or_else(|e| panic!("p9 profile: {e}"));
+    assert_eq!(prof_rep.runs, 3);
+    assert!(prof_rep.nodes.iter().any(|n| n.node_name == "UpsertPg16"));
 }

@@ -1,0 +1,120 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/v1/orders",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "error": "expired_token"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "orders": 42,
+            "refreshed": true
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "oa2_new_access_165",
+        "refresh_token": "oa2_new_refresh_165",
+        "token_type": "Bearer",
+        "expires_in": 3600
+      }
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "name": "OAuth2 401 Auto Refresh",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FetchOrders",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "oa-165",
+            "name": "CRM OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/v1/orders"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FetchOrders",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "oauth2_scenario": {
+    "encryption_key": "oa2-key-165",
+    "credentials": [
+      {
+        "id": "oa-165",
+        "name": "CRM OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_access_165",
+          "refresh_token": "oa2_old_refresh_165",
+          "client_id": "cid-165",
+          "client_secret": "csec_secret_165",
+          "token_url": "{{MOCK_SERVER_URL}}/oauth/token"
+        }
+      }
+    ],
+    "expected_persisted_credential": {
+      "id": "oa-165",
+      "access_token": "oa2_new_access_165",
+      "refresh_token": "oa2_new_refresh_165"
+    },
+    "assert_zero_leak_secrets": [
+      "oa2_old_access_165",
+      "oa2_old_refresh_165",
+      "oa2_new_access_165",
+      "oa2_new_refresh_165",
+      "csec_secret_165"
+    ]
+  },
+  "expected": {
+    "node_outputs": {
+      "FetchOrders": [
+        [
+          {
+            "orders": 42,
+            "refreshed": true
+          }
+        ]
+      ]
+    }
+  }
+}

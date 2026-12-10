@@ -1,0 +1,90 @@
+{
+  "fts5_search_scenario": {
+    "records": [
+      {
+        "tenant": "default",
+        "workflow_id": "wf-billing",
+        "workflow_name": "Invoice Dispatch",
+        "workflow": {
+          "name": "Invoice Dispatch",
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Emit",
+              "type": "n8n-nodes-base.set",
+              "parameters": {
+                "assignments": {
+                  "assignments": [
+                    {
+                      "id": "a1",
+                      "name": "code",
+                      "value": "INV-9988-EURO",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Emit",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "input_items": [
+          {}
+        ]
+      },
+      {
+        "tenant": "default",
+        "workflow_id": "wf-shipping",
+        "workflow_name": "Warehouse Fulfillment",
+        "error_message": "carrier gateway timeout on parcel SHP-4455"
+      }
+    ],
+    "queries": [
+      {
+        "query": "INV-9988-EURO",
+        "expected_count": 1,
+        "expected_workflow_ids": [
+          "wf-billing"
+        ]
+      },
+      {
+        "query": "carrier timeout",
+        "status": "error",
+        "expected_count": 1,
+        "expected_workflow_ids": [
+          "wf-shipping"
+        ]
+      },
+      {
+        "query": "carrier",
+        "status": "success",
+        "expected_count": 0
+      },
+      {
+        "query": "Warehouse*",
+        "expected_count": 1,
+        "expected_workflow_ids": [
+          "wf-shipping"
+        ]
+      }
+    ]
+  }
+}

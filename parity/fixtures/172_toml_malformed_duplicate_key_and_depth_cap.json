@@ -1,0 +1,70 @@
+{
+  "workflow": {
+    "name": "TOML Security Guards",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseToml",
+        "type": "n8n-nodes-base.toml",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "toml",
+          "options": {
+            "maxDepth": 8
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "toml": "valid = true\n"
+    },
+    {
+      "toml": "x = 1\nx = 2\n"
+    },
+    {
+      "toml": "deep = [[[[[[[[[[[[]]]]]]]]]]]]\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ParseToml": [
+        [
+          {
+            "valid": true
+          }
+        ],
+        [
+          {
+            "error": "invalid input: TOML: duplicate key 'x'"
+          },
+          {
+            "error": "invalid input: TOML nesting depth exceeded maximum allowed (8)"
+          }
+        ]
+      ]
+    },
+    "errors_count": 2
+  }
+}

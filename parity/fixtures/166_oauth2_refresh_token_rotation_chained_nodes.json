@@ -1,0 +1,160 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/v1/step1",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "error": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "step1": "ok"
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "oa2_rotated_access_166",
+        "refresh_token": "oa2_rotated_refresh_166",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "method": "GET",
+      "path_prefix": "/v1/step2",
+      "status": 200,
+      "body": {
+        "step2": "ok",
+        "reusedRotated": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "workflow": {
+    "name": "OAuth2 Chained Nodes",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Step1",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "oa-166",
+            "name": "API OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/v1/step1"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Step2",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "oa-166",
+            "name": "API OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/v1/step2"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Step1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Step1": {
+        "main": [
+          [
+            {
+              "node": "Step2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "oauth2_scenario": {
+    "encryption_key": "oa2-key-166",
+    "credentials": [
+      {
+        "id": "oa-166",
+        "name": "API OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_166",
+          "refresh_token": "oa2_rt_old_166",
+          "client_id": "cid-166",
+          "client_secret": "csec_166",
+          "token_url": "{{MOCK_SERVER_URL}}/oauth/token"
+        }
+      }
+    ],
+    "expected_persisted_credential": {
+      "id": "oa-166",
+      "access_token": "oa2_rotated_access_166",
+      "refresh_token": "oa2_rotated_refresh_166"
+    },
+    "assert_zero_leak_secrets": [
+      "oa2_old_166",
+      "oa2_rt_old_166",
+      "oa2_rotated_access_166",
+      "oa2_rotated_refresh_166",
+      "csec_166"
+    ]
+  },
+  "expected": {
+    "node_outputs": {
+      "Step1": [
+        [
+          {
+            "step1": "ok"
+          }
+        ]
+      ],
+      "Step2": [
+        [
+          {
+            "step2": "ok",
+            "reusedRotated": true
+          }
+        ]
+      ]
+    }
+  }
+}

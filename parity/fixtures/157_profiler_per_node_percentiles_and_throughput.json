@@ -1,0 +1,115 @@
+{
+  "workflow": {
+    "name": "ETL Profiler Bench",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Transform",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "doubled",
+                "value": "={{ $json.x * 2 }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "KeepBig",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $json.doubled }}",
+                "rightValue": 10,
+                "operator": {
+                  "type": "number",
+                  "operation": "gte"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Transform",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Transform": {
+        "main": [
+          [
+            {
+              "node": "KeepBig",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "x": 1
+    },
+    {
+      "x": 2
+    },
+    {
+      "x": 3
+    },
+    {
+      "x": 4
+    },
+    {
+      "x": 5
+    },
+    {
+      "x": 6
+    },
+    {
+      "x": 7
+    },
+    {
+      "x": 8
+    },
+    {
+      "x": 9
+    },
+    {
+      "x": 10
+    }
+  ],
+  "profiler_scenario": {
+    "runs": 12,
+    "expected_total_items": 120,
+    "expected_node_executions": {
+      "Start": 12,
+      "Transform": 12,
+      "KeepBig": 12
+    }
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "workflow": {
+    "name": "Linear YAML SQL Debug",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyLin",
+        "type": "n8n-nodes-base.linear",
+        "parameters": {
+          "secret": "lin_wh_sec_pass9",
+          "payload": "={{ $json.rawBody }}",
+          "signatureHeader": "={{ $json.sig }}"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ToYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "jsonToYaml",
+          "dataPropertyName": "summaryYaml"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ReParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "summaryYaml"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyLin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "VerifyLin": {
+        "main": [
+          [
+            {
+              "node": "ToYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToYaml": {
+        "main": [
+          [
+            {
+              "node": "ReParseYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "rawBody": "{\"action\":\"create\",\"type\":\"Issue\",\"webhookTimestamp\":1700000000000}",
+      "sig": "07d664bc51141d899f960f2452f4ecd952c096e77304e53551479849796e731a",
+      "authorization": "Bearer e2e_181_top_secret_tok"
+    }
+  ],
+  "debugger_scenario": {
+    "breakpoints": [
+      "ReParseYaml"
+    ],
+    "stop_on_breakpoint": true,
+    "dump_state": true,
+    "trace_expressions": true,
+    "expected_completed": false,
+    "expected_stopped_at": "ReParseYaml",
+    "expected_step_count": 4,
+    "assert_zero_leak_secrets": [
+      "e2e_181_top_secret_tok"
+    ]
+  }
+}

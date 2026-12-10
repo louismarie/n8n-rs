@@ -1,0 +1,78 @@
+{
+  "workflow": {
+    "name": "Shopify Webhook Verify",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "VerifyShopify",
+        "type": "n8n-nodes-base.shopify",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "secret": "shpss_pass9_secret",
+          "payload": "={{ $json.rawBody }}",
+          "signatureHeader": "={{ $json.sig }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "VerifyShopify",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "rawBody": "{\"id\":9001,\"total_price\":\"149.50\"}",
+      "sig": "PBeE39NXK3n92ejTAv8i0n35izlR6J2mH85hXseCQ/w="
+    },
+    {
+      "rawBody": "{\"id\":9001,\"total_price\":\"149.50\"}!",
+      "sig": "PBeE39NXK3n92ejTAv8i0n35izlR6J2mH85hXseCQ/w="
+    },
+    {
+      "rawBody": "{\"id\":9001,\"total_price\":\"149.50\"}",
+      "sig": "not_valid_base64@@@"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "VerifyShopify": [
+        [
+          {
+            "valid": true,
+            "provider": "shopify",
+            "event": {
+              "id": 9001,
+              "total_price": "149.50"
+            }
+          }
+        ],
+        [
+          {
+            "valid": false,
+            "error": "credential crypto error: invalid X-Shopify-Hmac-Sha256 signature"
+          },
+          {
+            "valid": false,
+            "error": "credential crypto error: invalid X-Shopify-Hmac-Sha256 signature"
+          }
+        ]
+      ]
+    },
+    "errors_count": 2
+  }
+}

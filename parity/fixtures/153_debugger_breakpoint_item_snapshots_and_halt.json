@@ -1,0 +1,110 @@
+{
+  "workflow": {
+    "name": "Breakpoint Snapshot Pipeline",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "EnrichOrder",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "total",
+                "value": "={{ $json.price * $json.qty }}",
+                "type": "number"
+              },
+              {
+                "id": "a2",
+                "name": "label",
+                "value": "={{ $json.sku + '-' + $json.qty }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "DownstreamPublish",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "EnrichOrder",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EnrichOrder": {
+        "main": [
+          [
+            {
+              "node": "DownstreamPublish",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "sku": "WIDGET",
+      "price": 25,
+      "qty": 4
+    }
+  ],
+  "debugger_scenario": {
+    "breakpoints": [
+      "EnrichOrder"
+    ],
+    "stop_on_breakpoint": true,
+    "dump_state": true,
+    "trace_expressions": true,
+    "expected_completed": false,
+    "expected_stopped_at": "EnrichOrder",
+    "expected_step_count": 2,
+    "expected_absent_nodes": [
+      "DownstreamPublish"
+    ],
+    "expected_expression_results": [
+      {
+        "node": "EnrichOrder",
+        "result": 100
+      },
+      {
+        "node": "EnrichOrder",
+        "result": "WIDGET-4"
+      }
+    ],
+    "expected_node_outputs": {
+      "EnrichOrder": [
+        [
+          {
+            "sku": "WIDGET",
+            "price": 25,
+            "qty": 4,
+            "total": 100,
+            "label": "WIDGET-4"
+          }
+        ]
+      ]
+    }
+  }
+}

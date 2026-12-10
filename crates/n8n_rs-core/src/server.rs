@@ -306,6 +306,7 @@ struct ServerState {
     schedules: Vec<RegisteredSchedule>,
     tenant_tokens: Vec<TenantApiToken>,
     storage: Mutex<Storage>,
+    db_path: Option<String>,
     cipher: Option<CredentialCipher>,
     listen_addr: SocketAddr,
     cron_fired_minutes: Mutex<BTreeSet<(String, String, String)>>,
@@ -567,6 +568,10 @@ impl WebhookServer {
 }
 
 fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>), EngineError> {
+    let db_path_str = match &config.db_path {
+        Some(p) if p.to_string_lossy() != ":memory:" => Some(p.to_string_lossy().into_owned()),
+        _ => None,
+    };
     let storage = match &config.db_path {
         Some(p) if p.to_string_lossy() != ":memory:" => Storage::open(p)?,
         _ => Storage::open_in_memory()?,
@@ -735,6 +740,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         schedules,
         tenant_tokens: config.tenant_tokens,
         storage: Mutex::new(storage),
+        db_path: db_path_str,
         cipher,
         listen_addr,
         cron_fired_minutes: Mutex::new(BTreeSet::new()),
@@ -1059,6 +1065,7 @@ fn serve_loop(listener: TcpListener, state: Arc<ServerState>, shutdown_flag: Arc
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    raw_target: String,
     query: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
     body_bytes: Vec<u8>,
@@ -1187,6 +1194,7 @@ fn read_http_request(
     Ok(ParsedHttpRequest {
         method,
         path,
+        raw_target: raw_target.to_string(),
         query,
         headers,
         body_bytes,
@@ -2138,6 +2146,58 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             return;
         }
 
+        // 4b. REST API: GET /api/v1/executions/search?q=<query>&status=...&workflowId=...&limit=...
+        if req.method == "GET" && req.path == "/api/v1/executions/search" {
+            let q = req.query.get("q").map(String::as_str).unwrap_or("");
+            let status_filter = req.query.get("status").map(String::as_str);
+            let wf_filter = req.query.get("workflowId").map(String::as_str);
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(50);
+            let search_res = match state.storage.lock() {
+                Ok(guard) => guard.search_executions_for_tenant(
+                    &caller.tenant_id,
+                    q,
+                    status_filter,
+                    wf_filter,
+                    limit,
+                ),
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match search_res {
+                Ok(hits) => {
+                    let body =
+                        json!({"data": hits, "query": q, "tenant": caller.tenant_id}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        200,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({"error": e.to_string()}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        400,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+            }
+            return;
+        }
+
         // 5. REST API: GET /api/v1/executions/:id
         if req.method == "GET" {
             if let Some(exec_id) = req.path.strip_prefix("/api/v1/executions/") {
@@ -2752,10 +2812,18 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     // Load decrypted credentials strictly scoped to this webhook's tenant
     let credentials = load_server_credentials_for_tenant(state, &wh.tenant_id);
 
-    // Enforce webhook authentication (none | basicAuth | headerAuth | hmacAuth / Stripe-style HMAC-SHA256)
+    // Enforce webhook authentication (none | basicAuth | headerAuth | hmacAuth / Stripe / Linear / Shopify / Slack v0 / Twilio / Ed25519)
     let wh_node_opt = wf.nodes.iter().find(|n| n.name == wh.node_name);
     if let Some(wh_node) = wh_node_opt {
-        if let Err((reason, www_auth)) = verify_webhook_auth(wh_node, &req, &credentials) {
+        let server_now_unix = state
+            .now_override_unix
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_else(|| Utc::now().timestamp());
+        if let Err((reason, www_auth)) =
+            verify_webhook_auth(wh_node, &req, &credentials, Some(server_now_unix))
+        {
             let mut hdrs = BTreeMap::new();
             if let Some(challenge) = www_auth {
                 hdrs.insert("WWW-Authenticate".to_string(), challenge);
@@ -2986,6 +3054,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         execution_mode: "webhook".to_string(),
         http_security_policy: state.http_security_policy.clone(),
         live_postgres: state.live_postgres,
+        credential_store_path: state.db_path.clone(),
+        credential_cipher: state.cipher.clone(),
+        credential_tenant_id: wh.tenant_id.clone(),
         ..ExecutionOptions::default()
     };
 
@@ -3350,12 +3421,14 @@ fn find_node_credential<'a>(
 }
 
 /// Verifies webhook authentication modes (`none`, `basicAuth`, `headerAuth`,
-/// and `hmacAuth` / `hmacSha256` / `stripeSignature`).
+/// `hmacAuth` / `hmacSha256` / `stripeSignature` / `linearSignature` / `shopifySignature` /
+/// `slackSignature` / `slackV0` / `twilioSignature` / `ed25519Signature`).
 /// Returns `Ok(())` on success or `Err((reason, optional_www_authenticate))` for HTTP 401.
 fn verify_webhook_auth(
     node: &WorkflowNode,
     req: &ParsedHttpRequest,
     credentials: &BTreeMap<String, CredentialRecord>,
+    server_now_unix: Option<i64>,
 ) -> Result<(), (String, Option<String>)> {
     let params = &node.parameters;
     let auth_mode = params
@@ -3510,11 +3583,237 @@ fn verify_webhook_auth(
             }
             Ok(())
         }
+        "linearSignature" | "linear" => {
+            let secret = resolve_webhook_secret(node, credentials);
+            if secret.is_empty() {
+                return Err(("Linear webhook secret is not configured".into(), None));
+            }
+            let Some(sig) = req.headers.get("linear-signature") else {
+                return Err(("missing Linear-Signature header".into(), None));
+            };
+            let tol_ms = params
+                .get("toleranceMs")
+                .or_else(|| params.get("options").and_then(|o| o.get("toleranceMs")))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let now_ms = params
+                .get("nowOverrideUnixMs")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    params
+                        .get("nowOverrideUnix")
+                        .and_then(Value::as_i64)
+                        .map(|s| s.saturating_mul(1000))
+                })
+                .or_else(|| {
+                    (tol_ms > 0).then(|| {
+                        server_now_unix
+                            .unwrap_or_else(|| Utc::now().timestamp())
+                            .saturating_mul(1000)
+                    })
+                });
+            crate::webhooks_verify::verify_linear_webhook_signature(
+                secret.as_bytes(),
+                &req.body_bytes,
+                sig,
+                now_ms,
+                tol_ms,
+            )
+            .map(|_| ())
+            .map_err(|e| (e.to_string(), None))
+        }
+        "shopifySignature" | "shopify" => {
+            let secret = resolve_webhook_secret(node, credentials);
+            if secret.is_empty() {
+                return Err(("Shopify webhook secret is not configured".into(), None));
+            }
+            let Some(sig) = req.headers.get("x-shopify-hmac-sha256") else {
+                return Err(("missing X-Shopify-Hmac-Sha256 header".into(), None));
+            };
+            match crate::webhooks_verify::verify_shopify_webhook_signature(
+                secret.as_bytes(),
+                &req.body_bytes,
+                sig,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(("invalid X-Shopify-Hmac-Sha256 signature".into(), None)),
+                Err(e) => Err((e.to_string(), None)),
+            }
+        }
+        "slackSignature" | "slackV0" | "slack" => {
+            let secret = resolve_webhook_secret(node, credentials);
+            if secret.is_empty() {
+                return Err(("Slack signing secret is not configured".into(), None));
+            }
+            let Some(sig) = req.headers.get("x-slack-signature") else {
+                return Err(("missing X-Slack-Signature header".into(), None));
+            };
+            let Some(ts) = req.headers.get("x-slack-request-timestamp") else {
+                return Err(("missing X-Slack-Request-Timestamp header".into(), None));
+            };
+            let tol_secs = params
+                .get("toleranceSeconds")
+                .or_else(|| {
+                    params
+                        .get("options")
+                        .and_then(|o| o.get("toleranceSeconds"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(crate::webhooks_verify::DEFAULT_SLACK_TOLERANCE_SECONDS);
+            let now_unix = params
+                .get("nowOverrideUnix")
+                .and_then(Value::as_i64)
+                .or(server_now_unix)
+                .unwrap_or_else(|| Utc::now().timestamp());
+            crate::webhooks_verify::verify_slack_v0_webhook_signature(
+                secret.as_bytes(),
+                ts,
+                &req.body_bytes,
+                sig,
+                now_unix,
+                tol_secs,
+            )
+            .map(|_| ())
+            .map_err(|e| (e.to_string(), None))
+        }
+        "twilioSignature" | "twilio" => {
+            let secret = resolve_webhook_secret(node, credentials);
+            if secret.is_empty() {
+                return Err(("Twilio auth token is not configured".into(), None));
+            }
+            let Some(sig) = req.headers.get("x-twilio-signature") else {
+                return Err(("missing X-Twilio-Signature header".into(), None));
+            };
+            let full_url = params
+                .get("twilioUrl")
+                .or_else(|| params.get("webhookUrl"))
+                .or_else(|| params.get("options").and_then(|o| o.get("twilioUrl")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    let proto = req
+                        .headers
+                        .get("x-forwarded-proto")
+                        .map(String::as_str)
+                        .unwrap_or("http");
+                    let host = req
+                        .headers
+                        .get("host")
+                        .map(String::as_str)
+                        .unwrap_or("127.0.0.1");
+                    format!("{proto}://{host}{}", req.raw_target)
+                });
+            let form_params = if req.headers.get("content-type").is_some_and(|ct| {
+                ct.to_ascii_lowercase()
+                    .contains("application/x-www-form-urlencoded")
+            }) {
+                crate::webhooks_verify::parse_form_urlencoded_params(&req.body_bytes)
+            } else {
+                BTreeMap::new()
+            };
+            match crate::webhooks_verify::verify_twilio_webhook_signature(
+                secret.as_bytes(),
+                &full_url,
+                &form_params,
+                sig,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err((
+                    "invalid X-Twilio-Signature HMAC-SHA1 signature".into(),
+                    None,
+                )),
+                Err(e) => Err((e.to_string(), None)),
+            }
+        }
+        "ed25519Signature" | "ed25519" => {
+            let pubkey = resolve_webhook_secret(node, credentials);
+            if pubkey.is_empty() {
+                return Err(("Ed25519 webhook public key is not configured".into(), None));
+            }
+            let Some(sig) = req.headers.get("x-signature-ed25519") else {
+                return Err(("missing X-Signature-Ed25519 header".into(), None));
+            };
+            let ts = req
+                .headers
+                .get("x-signature-timestamp")
+                .map(String::as_str)
+                .unwrap_or("");
+            let tol_secs = params
+                .get("toleranceSeconds")
+                .or_else(|| {
+                    params
+                        .get("options")
+                        .and_then(|o| o.get("toleranceSeconds"))
+                })
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let now_unix = params
+                .get("nowOverrideUnix")
+                .and_then(Value::as_i64)
+                .or(server_now_unix);
+            match crate::webhooks_verify::verify_ed25519_webhook_signature(
+                &pubkey,
+                ts,
+                &req.body_bytes,
+                sig,
+                now_unix,
+                tol_secs,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(("invalid Ed25519 webhook signature".into(), None)),
+                Err(e) => Err((e.to_string(), None)),
+            }
+        }
         other => Err((
             format!("unsupported webhook authentication mode '{other}'"),
             None,
         )),
     }
+}
+
+fn resolve_webhook_secret(
+    node: &WorkflowNode,
+    credentials: &BTreeMap<String, CredentialRecord>,
+) -> String {
+    let params = &node.parameters;
+    let cred = find_node_credential(
+        node,
+        credentials,
+        &[
+            "hmacAuth",
+            "webhookHmacAuth",
+            "linearApi",
+            "shopifyApi",
+            "slackApi",
+            "twilioApi",
+            "httpHeaderAuth",
+        ],
+    );
+    cred.and_then(|c| {
+        c.data
+            .get("webhookSecret")
+            .or_else(|| c.data.get("signingSecret"))
+            .or_else(|| c.data.get("authToken"))
+            .or_else(|| c.data.get("publicKey"))
+            .or_else(|| c.data.get("secret"))
+            .or_else(|| c.data.get("value"))
+            .and_then(Value::as_str)
+    })
+    .or_else(|| params.get("webhookSecret").and_then(Value::as_str))
+    .or_else(|| params.get("signingSecret").and_then(Value::as_str))
+    .or_else(|| params.get("authToken").and_then(Value::as_str))
+    .or_else(|| params.get("publicKey").and_then(Value::as_str))
+    .or_else(|| params.get("hmacSecret").and_then(Value::as_str))
+    .or_else(|| params.get("secret").and_then(Value::as_str))
+    .or_else(|| {
+        params
+            .get("options")
+            .and_then(|o| o.get("hmacSecret").or_else(|| o.get("secret")))
+            .and_then(Value::as_str)
+    })
+    .unwrap_or("")
+    .to_string()
 }
 
 /// Verifies a lowercase/uppercase hex HMAC-SHA256 signature in constant time using `hmac::Mac::verify_slice`.
