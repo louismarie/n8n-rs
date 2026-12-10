@@ -1,0 +1,115 @@
+{
+  "workflow": {
+    "id": "wf-197",
+    "name": "Isolated Breakers",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Payments",
+        "type": "n8n-nodes-base.stopAndError",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "errorMessage": "payments 503",
+          "circuitBreaker": {
+            "key": "payments-svc",
+            "failureThreshold": 1,
+            "resetTimeoutMs": 30000
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Inventory",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "i1",
+                "name": "stock",
+                "value": 42,
+                "type": "number"
+              }
+            ]
+          },
+          "circuitBreaker": {
+            "key": "inventory-svc",
+            "failureThreshold": 1,
+            "resetTimeoutMs": 30000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Payments",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Inventory",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "initial_clock_ms": 500000,
+    "steps": [
+      {
+        "expect_error": false,
+        "expected_node_outputs": {
+          "Inventory": [
+            {
+              "stock": 42
+            }
+          ]
+        },
+        "expected_circuits": {
+          "payments-svc": {
+            "state": "open",
+            "short_circuited": 0
+          },
+          "inventory-svc": {
+            "state": "closed",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "expect_error": false,
+        "expected_node_outputs": {
+          "Inventory": [
+            {
+              "stock": 42
+            }
+          ]
+        },
+        "expected_circuits": {
+          "payments-svc": {
+            "state": "open",
+            "short_circuited": 1
+          },
+          "inventory-svc": {
+            "state": "closed",
+            "short_circuited": 0
+          }
+        }
+      }
+    ]
+  }
+}

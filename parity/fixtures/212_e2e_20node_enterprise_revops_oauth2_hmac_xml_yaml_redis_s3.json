@@ -1,0 +1,634 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000212",
+    "secret_access_key": "test-secret-access-key-000212",
+    "verify_sigv4": true,
+    "expected_requests": 1
+  },
+  "mock_redis": {
+    "expected_connections": 2
+  },
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/crm/deals",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "err": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "crmId": "CRM-212",
+            "synced": true
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "oa2_fresh_212",
+        "refresh_token": "oa2_rt_212",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-REVOPS",
+        "ts": "1775005010.0001"
+      }
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "encrypted_credentials": {
+    "encryption_key": "e2e-212-master",
+    "items": [
+      {
+        "id": "crm-oa-212",
+        "name": "CRM OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_212",
+          "refresh_token": "oa2_rt_old_212",
+          "client_id": "revops-app",
+          "client_secret": "revops_secret_212",
+          "token_url": "{{MOCK_SERVER_URL}}/oauth/token"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "id": "wf-212-revops",
+    "name": "20-Node Enterprise RevOps Suite",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "DealHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/revops212",
+          "authentication": "stripeSignature",
+          "hmacSecret": "whsec_revops_212",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1775005010
+        }
+      },
+      {
+        "id": "2",
+        "name": "ParseTerritory",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "body.territoryYaml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ParseQuote",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "body.quoteXml"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SplitQuote",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "quote.item"
+        }
+      },
+      {
+        "id": "5",
+        "name": "CalcArr",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "const m = Number($json.mrr); return { json: { dealId: $('DealHook').first().json.body.dealId, item: $json.name, mrr: m, arr: m * $('ParseTerritory').first().json.multiplier, region: $('ParseTerritory').first().json.region } };"
+        }
+      },
+      {
+        "id": "6",
+        "name": "SumDeal",
+        "type": "n8n-nodes-base.summarize",
+        "parameters": {
+          "fieldsToSummarize": {
+            "values": [
+              {
+                "aggregation": "sum",
+                "field": "arr"
+              }
+            ]
+          },
+          "fieldsToSplitBy": "dealId"
+        }
+      },
+      {
+        "id": "7",
+        "name": "ClassifyTier",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "dealId",
+                "value": "={{ $json.dealId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "totalArr",
+                "value": "={{ $json.sum_arr }}",
+                "type": "number"
+              },
+              {
+                "id": "a3",
+                "name": "tier",
+                "value": "={{ $json.sum_arr >= 25000 ? 'enterprise' : 'smb' }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "region",
+                "value": "={{ $('ParseTerritory').first().json.region }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8",
+        "name": "RouteTier",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.tier }}",
+                      "rightValue": "enterprise",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.tier }}",
+                      "rightValue": "smb",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9",
+        "name": "EntDiscount",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "approvedTier",
+                "value": "enterprise-gold",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "SmbStandard",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "approvedTier",
+                "value": "smb-standard",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "MergeTier",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "12",
+        "name": "SyncCrm",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "crm-oa-212",
+            "name": "CRM OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/crm/deals",
+          "sendBody": true,
+          "jsonBody": "={{ { dealId: $json.dealId, totalArr: $json.totalArr, tier: $json.approvedTier } }}",
+          "circuitBreaker": {
+            "key": "crm-212",
+            "failureThreshold": 3,
+            "resetTimeoutMs": 10000
+          },
+          "bulkhead": {
+            "key": "crm-bh-212",
+            "maxConcurrent": 2
+          }
+        }
+      },
+      {
+        "id": "13",
+        "name": "RedisSet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "set",
+          "key": "deal:DEAL-212",
+          "value": "={{ JSON.stringify($json) }}",
+          "ttl": 3600
+        }
+      },
+      {
+        "id": "14",
+        "name": "RedisGet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "get",
+          "key": "deal:DEAL-212",
+          "parseJson": true
+        }
+      },
+      {
+        "id": "15",
+        "name": "ArchiveS3",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "us-east-1",
+          "accessKeyId": "TESTACCESSKEY0000212",
+          "secretAccessKey": "test-secret-access-key-000212",
+          "operation": "putObject",
+          "bucketName": "revops-contracts",
+          "fileKey": "deals/DEAL-212.json",
+          "fileContent": "={{ JSON.stringify($json.value) }}",
+          "contentType": "application/json"
+        }
+      },
+      {
+        "id": "16",
+        "name": "WarehouseSql",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS revops212 (deal_id TEXT PRIMARY KEY, crm_id TEXT, total_arr INTEGER, tier TEXT)"
+          ],
+          "table": "revops212",
+          "columns": {
+            "value": {
+              "deal_id": "={{ $('MergeTier').first().json.dealId }}",
+              "crm_id": "={{ $('SyncCrm').first().json.crmId }}",
+              "total_arr": "={{ $('MergeTier').first().json.totalArr }}",
+              "tier": "={{ $('MergeTier').first().json.approvedTier }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "17",
+        "name": "ExecDigest",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "escapeHtml": false,
+          "template": "Closed {{deal_id}} ({{tier}}) ARR={{total_arr}} CRM={{crm_id}}",
+          "destinationKey": "digest"
+        }
+      },
+      {
+        "id": "18",
+        "name": "SealDigest",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hash",
+          "type": "SHA256",
+          "value": "={{ $json.digest }}",
+          "dataPropertyName": "digestSha"
+        }
+      },
+      {
+        "id": "19",
+        "name": "SlackRevops",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_tok_212",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-REVOPS",
+          "text": "={{ $json.digest }}"
+        }
+      },
+      {
+        "id": "20",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { dealId: $('WarehouseSql').first().json.deal_id, crmId: $('WarehouseSql').first().json.crm_id, totalArr: $('WarehouseSql').first().json.total_arr, tier: $('WarehouseSql').first().json.tier, slackOk: $json.ok } }}"
+        }
+      }
+    ],
+    "connections": {
+      "DealHook": {
+        "main": [
+          [
+            {
+              "node": "ParseTerritory",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "ParseQuote",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseQuote": {
+        "main": [
+          [
+            {
+              "node": "SplitQuote",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitQuote": {
+        "main": [
+          [
+            {
+              "node": "CalcArr",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CalcArr": {
+        "main": [
+          [
+            {
+              "node": "SumDeal",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SumDeal": {
+        "main": [
+          [
+            {
+              "node": "ClassifyTier",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ClassifyTier": {
+        "main": [
+          [
+            {
+              "node": "RouteTier",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RouteTier": {
+        "main": [
+          [
+            {
+              "node": "EntDiscount",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "SmbStandard",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EntDiscount": {
+        "main": [
+          [
+            {
+              "node": "MergeTier",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SmbStandard": {
+        "main": [
+          [
+            {
+              "node": "MergeTier",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeTier": {
+        "main": [
+          [
+            {
+              "node": "SyncCrm",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SyncCrm": {
+        "main": [
+          [
+            {
+              "node": "RedisSet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RedisSet": {
+        "main": [
+          [
+            {
+              "node": "RedisGet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RedisGet": {
+        "main": [
+          [
+            {
+              "node": "ArchiveS3",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ArchiveS3": {
+        "main": [
+          [
+            {
+              "node": "WarehouseSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "WarehouseSql": {
+        "main": [
+          [
+            {
+              "node": "ExecDigest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ExecDigest": {
+        "main": [
+          [
+            {
+              "node": "SealDigest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SealDigest": {
+        "main": [
+          [
+            {
+              "node": "SlackRevops",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlackRevops": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/revops212",
+      "headers": {
+        "Content-Type": "application/json",
+        "Stripe-Signature": "t=1775005000,v1=52349c4f229d90d01a38f5e798cdf6cf824b4af2544abbd0cff4e8d20b65c5a4"
+      },
+      "raw_body": "{\"dealId\":\"DEAL-212\",\"territoryYaml\":\"region: EMEA\\nmultiplier: 12\\n\",\"quoteXml\":\"<quote><item><name>Platform</name><mrr>2000</mrr></item><item><name>Support</name><mrr>500</mrr></item></quote>\"}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "dealId": "DEAL-212",
+        "crmId": "CRM-212",
+        "totalArr": 30000,
+        "tier": "enterprise-gold",
+        "slackOk": true
+      },
+      "expected_body_not_contains": [
+        "oa2_old_212",
+        "oa2_fresh_212",
+        "revops_secret_212"
+      ]
+    }
+  ]
+}

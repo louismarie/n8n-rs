@@ -1,0 +1,124 @@
+{
+  "server_encryption_key": "p10-190-enc",
+  "api_keys": [
+    {
+      "key": "n8n_k190_admin",
+      "tenant_id": "t190",
+      "role": "admin",
+      "subject": "sec",
+      "scopes": []
+    },
+    {
+      "key": "n8n_k190_viewer",
+      "tenant_id": "t190",
+      "role": "viewer",
+      "subject": "ro",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t190": [
+      {
+        "id": "wf-190-risk",
+        "name": "Risky Hook",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "r190"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.stopAndError",
+            "parameters": {
+              "errorMessage": "transient downstream error"
+            },
+            "credentials": {
+              "httpBearerAuth": {
+                "id": "cred-does-not-exist",
+                "name": "Ghost Cred"
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_credentials": {
+    "t190": [
+      {
+        "id": "cred-unused-190",
+        "name": "Orphan Secret",
+        "cred_type": "httpBearerAuth",
+        "data": {
+          "token": "never_emit_this_audit_secret_190"
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t190/r190",
+      "body": {
+        "order": "BOOM"
+      },
+      "expected_status": 500
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audit",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k190_viewer"
+      },
+      "body": {},
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audit",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k190_admin"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_json_eq": {
+        "summary.tenantId": "t190",
+        "summary.unauthenticatedWebhooks": 1,
+        "summary.unusedCredentials": 1,
+        "summary.missingCredentials": 1,
+        "summary.failedExecutions": 1,
+        "summary.pendingDlqEntries": 1,
+        "summary.encryptionConfigured": true
+      },
+      "expected_body_contains": [
+        "Credentials Risk Report",
+        "Nodes Risk Report",
+        "Instance Risk Report",
+        "Database Risk Report"
+      ],
+      "expected_body_not_contains": [
+        "never_emit_this_audit_secret_190"
+      ]
+    }
+  ]
+}

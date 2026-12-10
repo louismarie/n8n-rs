@@ -1,0 +1,149 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/recover194",
+      "sequence": [
+        {
+          "status": 503,
+          "status_text": "Service Unavailable",
+          "body": {
+            "err": "down1"
+          }
+        },
+        {
+          "status": 503,
+          "status_text": "Service Unavailable",
+          "body": {
+            "err": "down2"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "ok": true,
+            "phase": "probe"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "ok": true,
+            "phase": "closed"
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "workflow": {
+    "id": "wf-194",
+    "name": "CB Recover WF",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Upstream",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/recover194",
+          "circuitBreaker": {
+            "key": "cb-194",
+            "failureThreshold": 2,
+            "resetTimeoutMs": 5000,
+            "successThreshold": 1
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Upstream",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "initial_clock_ms": 200000,
+    "expected_mock_http_count": 4,
+    "steps": [
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-194": {
+            "state": "closed"
+          }
+        }
+      },
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-194": {
+            "state": "open"
+          }
+        }
+      },
+      {
+        "advance_ms": 2000,
+        "expect_error": true,
+        "expect_error_contains": "is open",
+        "expected_circuits": {
+          "cb-194": {
+            "state": "open",
+            "short_circuited": 1
+          }
+        }
+      },
+      {
+        "advance_ms": 3500,
+        "expect_error": false,
+        "expected_node_outputs": {
+          "Upstream": [
+            {
+              "ok": true,
+              "phase": "probe"
+            }
+          ]
+        },
+        "expected_circuits": {
+          "cb-194": {
+            "state": "closed",
+            "short_circuited": 1
+          }
+        }
+      },
+      {
+        "expect_error": false,
+        "expected_node_outputs": {
+          "Upstream": [
+            {
+              "ok": true,
+              "phase": "closed"
+            }
+          ]
+        },
+        "expected_circuits": {
+          "cb-194": {
+            "state": "closed"
+          }
+        }
+      }
+    ]
+  }
+}

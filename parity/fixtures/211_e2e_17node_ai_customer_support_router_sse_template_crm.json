@@ -1,0 +1,522 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "Content-Type": "text/event-stream"
+      },
+      "raw_body": "data: {\"choices\":[{\"delta\":{\"content\":\"Approved \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"full refund for TCK-211.\"}}]}\n\ndata: [DONE]\n\n"
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-211-support",
+    "name": "17-Node AI Customer Support Router",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "SupportHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/sup211",
+          "authentication": "shopifySignature",
+          "webhookSecret": "shpss_211"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ExtractTicket",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "ticketId",
+                "value": "={{ $json.body.ticketId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "customer",
+                "value": "={{ $json.body.customer }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "email",
+                "value": "={{ $json.body.email }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "intent",
+                "value": "={{ $json.body.intent }}",
+                "type": "string"
+              },
+              {
+                "id": "a5",
+                "name": "message",
+                "value": "={{ $json.body.message }}",
+                "type": "string"
+              },
+              {
+                "id": "a6",
+                "name": "kb",
+                "value": "={{ $json.body.kb }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "DedupeTck",
+        "type": "n8n-nodes-base.dedupe",
+        "parameters": {
+          "namespace": "sup211",
+          "key": "={{ $json.ticketId }}",
+          "ttlSeconds": 3600,
+          "nowOverrideUnix": 1700004000
+        }
+      },
+      {
+        "id": "4",
+        "name": "SplitKb",
+        "type": "n8n-nodes-base.textSplitterRecursiveCharacterTextSplitter",
+        "parameters": {
+          "textField": "kb",
+          "chunkSize": 120,
+          "chunkOverlap": 10
+        }
+      },
+      {
+        "id": "5",
+        "name": "EmbedKb",
+        "type": "n8n-nodes-base.embeddingsOpenAi",
+        "parameters": {
+          "provider": "local",
+          "textField": "text"
+        }
+      },
+      {
+        "id": "6",
+        "name": "InsertKb",
+        "type": "n8n-nodes-base.vectorStoreInMemory",
+        "parameters": {
+          "operation": "insert",
+          "storeKey": "kb211",
+          "textField": "text",
+          "embeddingField": "embedding"
+        }
+      },
+      {
+        "id": "7",
+        "name": "SearchKb",
+        "type": "n8n-nodes-base.vectorStoreInMemory",
+        "parameters": {
+          "operation": "query",
+          "storeKey": "kb211",
+          "query": "damaged refund",
+          "topK": 1
+        }
+      },
+      {
+        "id": "8",
+        "name": "AiAgentSse",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "prompt": "={{ $('ExtractTicket').first().json.message }}"
+        }
+      },
+      {
+        "id": "9",
+        "name": "AttachAi",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "ticketId",
+                "value": "={{ $('ExtractTicket').first().json.ticketId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "customer",
+                "value": "={{ $('ExtractTicket').first().json.customer }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "email",
+                "value": "={{ $('ExtractTicket').first().json.email }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "intent",
+                "value": "={{ $('ExtractTicket').first().json.intent }}",
+                "type": "string"
+              },
+              {
+                "id": "a5",
+                "name": "replyText",
+                "value": "={{ $json.output }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "SwitchIntent",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.intent }}",
+                      "rightValue": "refund",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.intent }}",
+                      "rightValue": "shipping",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "TagRefund",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "queue",
+                "value": "billing-refunds",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "12",
+        "name": "TagShipping",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "queue",
+                "value": "logistics",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "13",
+        "name": "MergeRoute",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "14",
+        "name": "RenderReply",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "escapeHtml": false,
+          "template": "Hi {{customer}},\n\n{{replyText}}\n\nQueue: **{{queue}}**",
+          "destinationKey": "mdReply"
+        }
+      },
+      {
+        "id": "15",
+        "name": "ToHtml",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "mdReply",
+          "destinationKey": "htmlReply"
+        }
+      },
+      {
+        "id": "16",
+        "name": "SaveTicket",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS sup211 (ticket_id TEXT PRIMARY KEY, queue TEXT, reply TEXT)"
+          ],
+          "table": "sup211",
+          "columns": {
+            "value": {
+              "ticket_id": "={{ $json.ticketId }}",
+              "queue": "={{ $json.queue }}",
+              "reply": "={{ $json.replyText }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "17",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { ticketId: $json.ticket_id, queue: $json.queue, reply: $json.reply } }}"
+        }
+      }
+    ],
+    "connections": {
+      "SupportHook": {
+        "main": [
+          [
+            {
+              "node": "ExtractTicket",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ExtractTicket": {
+        "main": [
+          [
+            {
+              "node": "DedupeTck",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DedupeTck": {
+        "main": [
+          [
+            {
+              "node": "SplitKb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitKb": {
+        "main": [
+          [
+            {
+              "node": "EmbedKb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EmbedKb": {
+        "main": [
+          [
+            {
+              "node": "InsertKb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "InsertKb": {
+        "main": [
+          [
+            {
+              "node": "SearchKb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SearchKb": {
+        "main": [
+          [
+            {
+              "node": "AiAgentSse",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AiAgentSse": {
+        "main": [
+          [
+            {
+              "node": "AttachAi",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AttachAi": {
+        "main": [
+          [
+            {
+              "node": "SwitchIntent",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SwitchIntent": {
+        "main": [
+          [
+            {
+              "node": "TagRefund",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "TagShipping",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagRefund": {
+        "main": [
+          [
+            {
+              "node": "MergeRoute",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagShipping": {
+        "main": [
+          [
+            {
+              "node": "MergeRoute",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeRoute": {
+        "main": [
+          [
+            {
+              "node": "RenderReply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RenderReply": {
+        "main": [
+          [
+            {
+              "node": "ToHtml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToHtml": {
+        "main": [
+          [
+            {
+              "node": "SaveTicket",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SaveTicket": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/sup211",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Shopify-Hmac-Sha256": "o5xKNG8d/+q1ZQAVxUNGd9H7y4t6JdDDhP8wtRrFMcc="
+      },
+      "raw_body": "{\"ticketId\":\"TCK-211\",\"customer\":\"Claire\",\"email\":\"claire@example.test\",\"intent\":\"refund\",\"message\":\"My package arrived damaged, please refund.\",\"kb\":\"Damaged items qualify for an automatic full refund within 30 days.\"}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "ticketId": "TCK-211",
+        "queue": "billing-refunds",
+        "reply": "Approved full refund for TCK-211."
+      }
+    }
+  ]
+}

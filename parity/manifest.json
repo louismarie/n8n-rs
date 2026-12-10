@@ -1094,6 +1094,186 @@
       "category": "e2e-pass9",
       "description": "End-to-end Pass 9 profiler over YAML -> TOML -> XML -> SQLite normalization pipeline verifying p50/p95/max & flamegraph",
       "fixture": "fixtures/182_e2e_full_pass9_governance_observability_pipeline.json"
+    },
+    {
+      "id": "183_api_v1_x_n8n_api_key_auth_and_scopes",
+      "category": "api-v1",
+      "description": "Public REST API v1 enforces constant-time X-N8N-API-KEY auth, 401 on missing/wrong key, and 403 on missing scope",
+      "fixture": "fixtures/183_api_v1_x_n8n_api_key_auth_and_scopes.json"
+    },
+    {
+      "id": "184_api_v1_workflows_crud_and_activate_deactivate",
+      "category": "api-v1",
+      "description": "Public REST API v1 POST/GET/PUT/DELETE /api/v1/workflows/{id} plus activate/deactivate live webhook toggling",
+      "fixture": "fixtures/184_api_v1_workflows_crud_and_activate_deactivate.json"
+    },
+    {
+      "id": "185_api_v1_workflows_cursor_pagination_and_filters",
+      "category": "api-v1",
+      "description": "Public REST API v1 cursor pagination (limit, cursor, nextCursor), active/tag filters, and malformed cursor 400",
+      "fixture": "fixtures/185_api_v1_workflows_cursor_pagination_and_filters.json"
+    },
+    {
+      "id": "186_api_v1_tags_crud_and_workflow_tags_assignment",
+      "category": "api-v1",
+      "description": "Public REST API v1 GET/POST/PUT/DELETE /api/v1/tags, duplicate 409 guard, and PUT /api/v1/workflows/{id}/tags",
+      "fixture": "fixtures/186_api_v1_tags_crud_and_workflow_tags_assignment.json"
+    },
+    {
+      "id": "187_api_v1_executions_list_paginate_get_and_delete",
+      "category": "api-v1",
+      "description": "Public REST API v1 GET /api/v1/executions cursor pagination, GET/DELETE /api/v1/executions/{id}",
+      "fixture": "fixtures/187_api_v1_executions_list_paginate_get_and_delete.json"
+    },
+    {
+      "id": "188_api_v1_executions_retry_failed_and_reject_success",
+      "category": "api-v1",
+      "description": "Public REST API v1 POST /api/v1/executions/{id}/retry rejects succeeded exec with 400 and retries failed exec after workflow fix",
+      "fixture": "fixtures/188_api_v1_executions_retry_failed_and_reject_success.json"
+    },
+    {
+      "id": "189_api_v1_credentials_crud_pagination_and_zero_secret_leak",
+      "category": "api-v1",
+      "description": "Public REST API v1 GET/POST/DELETE /api/v1/credentials with AES-256-GCM encryption, pagination, and zero secret echo",
+      "fixture": "fixtures/189_api_v1_credentials_crud_pagination_and_zero_secret_leak.json"
+    },
+    {
+      "id": "190_api_v1_audit_risk_report_live_findings",
+      "category": "security",
+      "description": "Public REST API v1 POST /api/v1/audit detects unauthenticated webhooks, unused/missing credentials, failed executions, and pending DLQ with zero secret leak",
+      "fixture": "fixtures/190_api_v1_audit_risk_report_live_findings.json"
+    },
+    {
+      "id": "191_api_v1_multitenant_control_plane_isolation",
+      "category": "security",
+      "description": "Public REST API v1 enforces strict cross-tenant isolation across workflows, tags, credentials, executions, and audit",
+      "fixture": "fixtures/191_api_v1_multitenant_control_plane_isolation.json"
+    },
+    {
+      "id": "192_api_v1_dlq_idempotent_replay_and_purge_http",
+      "category": "resilience",
+      "description": "Live HTTP POST /api/v1/dlq/{id}/replay delivers once, second replay is strictly idempotent (zero double delivery), and DELETE purges",
+      "fixture": "fixtures/192_api_v1_dlq_idempotent_replay_and_purge_http.json"
+    },
+    {
+      "id": "193_circuit_breaker_closed_to_open_trip_and_short_circuit",
+      "category": "resilience",
+      "description": "Circuit Breaker trips Closed -> Open after failureThreshold=3 and short-circuits 4th call without calling HTTP",
+      "fixture": "fixtures/193_circuit_breaker_closed_to_open_trip_and_short_circuit.json"
+    },
+    {
+      "id": "194_circuit_breaker_open_to_half_open_probe_to_closed",
+      "category": "resilience",
+      "description": "Circuit Breaker transitions Open -> HalfOpen after resetTimeoutMs and closes on probe success",
+      "fixture": "fixtures/194_circuit_breaker_open_to_half_open_probe_to_closed.json"
+    },
+    {
+      "id": "195_circuit_breaker_half_open_probe_failure_reopens",
+      "category": "resilience",
+      "description": "Circuit Breaker HalfOpen probe failure immediately re-opens circuit and restarts resetTimeoutMs window",
+      "fixture": "fixtures/195_circuit_breaker_half_open_probe_failure_reopens.json"
+    },
+    {
+      "id": "196_circuit_breaker_on_error_continue_error_output_fallback",
+      "category": "resilience",
+      "description": "Circuit Breaker Open error respects onError=continueErrorOutput to route items cleanly to fallback branch",
+      "fixture": "fixtures/196_circuit_breaker_on_error_continue_error_output_fallback.json"
+    },
+    {
+      "id": "197_circuit_breaker_isolated_keys_across_nodes",
+      "category": "resilience",
+      "description": "Distinct circuit breaker keys isolate failing payments node from healthy inventory node",
+      "fixture": "fixtures/197_circuit_breaker_isolated_keys_across_nodes.json"
+    },
+    {
+      "id": "198_bulkhead_bounded_concurrency_cap_and_rejection",
+      "category": "resilience",
+      "description": "Per-node concurrency bulkhead caps concurrent executions at maxConcurrent=2, rejects excess, and releases all permits",
+      "fixture": "fixtures/198_bulkhead_bounded_concurrency_cap_and_rejection.json"
+    },
+    {
+      "id": "199_bulkhead_raii_permit_release_on_node_error",
+      "category": "resilience",
+      "description": "Concurrency bulkhead releases permits via RAII guard even when node fails, allowing subsequent runs",
+      "fixture": "fixtures/199_bulkhead_raii_permit_release_on_node_error.json"
+    },
+    {
+      "id": "200_bulkhead_acquire_timeout_queueing_and_success",
+      "category": "resilience",
+      "description": "Per-node bulkhead with maxConcurrent=1 and acquireTimeoutMs=500 serializes concurrent runs with peak=1 and zero rejections",
+      "fixture": "fixtures/200_bulkhead_acquire_timeout_queueing_and_success.json"
+    },
+    {
+      "id": "201_dlq_idempotent_replay_zero_double_delivery",
+      "category": "resilience",
+      "description": "Persistent SQLite DLQ replays once to HTTP sink, rejects second delivery idempotently, and purges replayed entries",
+      "fixture": "fixtures/201_dlq_idempotent_replay_zero_double_delivery.json"
+    },
+    {
+      "id": "202_dlq_circuit_open_capture_recovery_and_purge",
+      "category": "resilience",
+      "description": "Circuit breaker trips Open, failed item persists to DLQ, circuit cools down to HalfOpen/Closed, and DLQ replay resumes cleanly",
+      "fixture": "fixtures/202_dlq_circuit_open_capture_recovery_and_purge.json"
+    },
+    {
+      "id": "203_e2e_16node_ecommerce_order_fulfillment_saga",
+      "category": "e2e-pass10",
+      "description": "16-node e-commerce saga: Shopify HMAC webhook -> YAML policy -> SplitOut -> Filter -> Switch(digital/physical) -> DateTime/Crypto -> Merge -> SQLite -> XML manifest -> Aggregate -> Handlebars receipt -> Respond",
+      "fixture": "fixtures/203_e2e_16node_ecommerce_order_fulfillment_saga.json"
+    },
+    {
+      "id": "204_e2e_18node_saas_billing_dunning_and_error_workflow",
+      "category": "e2e-pass10",
+      "description": "18-node SaaS billing/dunning suite: TOML pricing -> SplitOut -> Switch(paid/past_due/trial) -> Code proration -> HTTP CRM fallback -> SQLite ledger -> Template+Markdown -> EmailSend -> Merge -> Aggregate",
+      "fixture": "fixtures/204_e2e_18node_saas_billing_dunning_and_error_workflow.json"
+    },
+    {
+      "id": "205_e2e_17node_incident_response_slack_linear_oauth2_rag",
+      "category": "e2e-pass10",
+      "description": "17-node SRE incident response: Slack v0 webhook -> YAML runbook -> RAG VectorStore -> AI Agent triage -> Switch -> OAuth2 401 refresh -> SQLite -> GFM Markdown -> Slack Block Kit -> Respond",
+      "fixture": "fixtures/205_e2e_17node_incident_response_slack_linear_oauth2_rag.json"
+    },
+    {
+      "id": "206_e2e_16node_gdpr_data_export_csv_xlsx_zip_s3_archive",
+      "category": "e2e-pass10",
+      "description": "16-node GDPR compliance export: SQLite -> RenameKeys -> Code PII masking -> XLSX + CSV + XML manifest -> GZIP + SHA256 -> S3 SigV4 -> Redis RESP3 -> Merge -> EmailSend",
+      "fixture": "fixtures/206_e2e_16node_gdpr_data_export_csv_xlsx_zip_s3_archive.json"
+    },
+    {
+      "id": "207_e2e_15node_multi_channel_webhook_dedupe_queue_etl",
+      "category": "e2e-pass10",
+      "description": "15-node event ingestion: Linear HMAC webhook -> SplitOut -> persistent SQLite dedupe -> durable queue publish/consume/ack -> Filter -> Sort -> Limit -> SQL Merge -> Summarize -> YAML -> Respond",
+      "fixture": "fixtures/207_e2e_15node_multi_channel_webhook_dedupe_queue_etl.json"
+    },
+    {
+      "id": "208_e2e_19node_resilient_circuit_breaker_bulkhead_dlq_suite",
+      "category": "e2e-pass10",
+      "description": "19-node fault-isolated microservices suite combining bulkhead enrichment, circuit-breaker payment fallback, YAML/TOML/XML transforms, SQLite persistence, Merge, and Aggregate",
+      "fixture": "fixtures/208_e2e_19node_resilient_circuit_breaker_bulkhead_dlq_suite.json"
+    },
+    {
+      "id": "209_e2e_16node_api_v1_controlled_canary_deploy_and_audit",
+      "category": "e2e-pass10",
+      "description": "16-node workflow deployed, tagged, promoted via PUT, deactivated/reactivated, and security-audited over live Public REST API v1",
+      "fixture": "fixtures/209_e2e_16node_api_v1_controlled_canary_deploy_and_audit.json"
+    },
+    {
+      "id": "210_e2e_18node_supply_chain_xml_edi_toml_yaml_sql_pipeline",
+      "category": "e2e-pass10",
+      "description": "18-node B2B supply chain EDI automation: XML PO parse -> SplitOut -> TOML tariffs -> SQL Merge -> Filter -> Switch(EU/US/APAC) -> DateTime SLA -> Code customs -> SQLite ERP -> Aggregate -> YAML + XML ACK -> HMAC seal",
+      "fixture": "fixtures/210_e2e_18node_supply_chain_xml_edi_toml_yaml_sql_pipeline.json"
+    },
+    {
+      "id": "211_e2e_17node_ai_customer_support_router_sse_template_crm",
+      "category": "e2e-pass10",
+      "description": "17-node AI support router: Shopify HMAC -> Dedupe -> RAG KB -> SSE Streaming AI Agent -> Switch(refund/shipping) -> Handlebars -> GFM Markdown -> EmailSend -> SQLite -> Merge -> Respond",
+      "fixture": "fixtures/211_e2e_17node_ai_customer_support_router_sse_template_crm.json"
+    },
+    {
+      "id": "212_e2e_20node_enterprise_revops_oauth2_hmac_xml_yaml_redis_s3",
+      "category": "e2e-pass10",
+      "description": "20-node flagship Enterprise RevOps suite: Stripe HMAC -> YAML -> XML -> SplitOut -> Code ARR -> Switch -> OAuth2 401 refresh CRM + Redis RESP3 + AWS S3 SigV4 -> Merge -> SQLite -> Summarize -> Handlebars -> Slack -> Respond",
+      "fixture": "fixtures/212_e2e_20node_enterprise_revops_oauth2_hmac_xml_yaml_redis_s3.json"
     }
   ]
 }

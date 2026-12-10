@@ -63,6 +63,24 @@ pub enum EngineError {
     #[error("AI agent node '{node}' exceeded maxIterations limit ({max_iterations})")]
     AgentMaxIterationsExceeded { node: String, max_iterations: usize },
 
+    #[error(
+        "circuit breaker '{key}' for node '{node}' is {state} (retry after {retry_after_ms}ms)"
+    )]
+    CircuitOpen {
+        node: String,
+        key: String,
+        state: String,
+        retry_after_ms: u64,
+    },
+
+    #[error("concurrency bulkhead '{key}' for node '{node}' rejected request (active={active}, max={max_concurrent})")]
+    BulkheadRejected {
+        node: String,
+        key: String,
+        active: usize,
+        max_concurrent: usize,
+    },
+
     #[error("storage error: {0}")]
     Storage(String),
 

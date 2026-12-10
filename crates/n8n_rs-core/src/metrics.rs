@@ -188,12 +188,34 @@ pub fn normalize_metric_route(path: &str) -> &'static str {
         "/metrics"
     } else if path == "/api/v1/workflows" {
         "/api/v1/workflows"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/activate") {
+        "/api/v1/workflows/:id/activate"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/deactivate") {
+        "/api/v1/workflows/:id/deactivate"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/tags") {
+        "/api/v1/workflows/:id/tags"
     } else if path.starts_with("/api/v1/workflows/") {
         "/api/v1/workflows/:id"
     } else if path == "/api/v1/executions" {
         "/api/v1/executions"
+    } else if path == "/api/v1/executions/search" {
+        "/api/v1/executions/search"
+    } else if path.starts_with("/api/v1/executions/") && path.ends_with("/retry") {
+        "/api/v1/executions/:id/retry"
     } else if path.starts_with("/api/v1/executions/") {
         "/api/v1/executions/:id"
+    } else if path == "/api/v1/credentials" {
+        "/api/v1/credentials"
+    } else if path.starts_with("/api/v1/credentials/") {
+        "/api/v1/credentials/:id"
+    } else if path == "/api/v1/tags" {
+        "/api/v1/tags"
+    } else if path.starts_with("/api/v1/tags/") {
+        "/api/v1/tags/:id"
+    } else if path == "/api/v1/audit" {
+        "/api/v1/audit"
+    } else if path == "/api/v1/resilience" {
+        "/api/v1/resilience"
     } else if path == "/api/v1/schedules" {
         "/api/v1/schedules"
     } else if path == "/api/v1/dlq" {

@@ -1,0 +1,92 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/deliver201",
+      "status": 200,
+      "body": {
+        "ack": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "resilience_scenario": {
+    "kind": "dlq_idempotent",
+    "expected_mock_http_count": 1,
+    "input_items": [
+      {
+        "orderId": "ORD-201",
+        "token": "secret_should_redact_201"
+      }
+    ],
+    "failing_workflow": {
+      "id": "wf-201",
+      "name": "DLQ Idempotent WF",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Start",
+          "type": "n8n-nodes-base.manualTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "Deliver",
+          "type": "n8n-nodes-base.stopAndError",
+          "parameters": {
+            "errorMessage": "downstream 503"
+          }
+        }
+      ],
+      "connections": {
+        "Start": {
+          "main": [
+            [
+              {
+                "node": "Deliver",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "fixed_workflow": {
+      "id": "wf-201",
+      "name": "DLQ Idempotent WF",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Start",
+          "type": "n8n-nodes-base.manualTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "Deliver",
+          "type": "n8n-nodes-base.httpRequest",
+          "parameters": {
+            "method": "POST",
+            "url": "{{MOCK_SERVER_URL}}/deliver201",
+            "sendBody": true,
+            "jsonBody": "={{ { orderId: $json.orderId } }}"
+          }
+        }
+      ],
+      "connections": {
+        "Start": {
+          "main": [
+            [
+              {
+                "node": "Deliver",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    }
+  }
+}

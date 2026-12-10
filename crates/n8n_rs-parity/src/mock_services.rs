@@ -68,10 +68,24 @@ pub fn spawn_mock_s3_server(cfg: MockS3Config) -> Result<MockS3Handle, Box<dyn s
     let verified_bg = Arc::clone(&verified_count);
 
     let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let mut store: BTreeMap<String, StoredS3Object> = BTreeMap::new();
         for _ in 0..cfg.expected_requests {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        break s;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut raw = Vec::new();
@@ -323,10 +337,24 @@ pub fn spawn_mock_redis_server(
     let port = listener.local_addr()?.port();
 
     let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let mut state = MockRedisState::default();
         for _ in 0..cfg.expected_connections {
-            let Ok((stream, _)) = listener.accept() else {
-                break;
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        break s;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let mut reader = BufReader::new(stream);

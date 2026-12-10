@@ -1,0 +1,226 @@
+{
+  "api_keys": [
+    {
+      "key": "n8n_k188",
+      "tenant_id": "t188",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t188": [
+      {
+        "id": "wf-188-ok",
+        "name": "OK WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "ok188"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-188-ok",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      {
+        "id": "wf-188-fail",
+        "name": "Fail WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "fail188"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.stopAndError",
+            "parameters": {
+              "errorMessage": "transient downstream error"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t188/ok188",
+      "body": {
+        "order": "OK-1"
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "OK_EID": "x-execution-id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/executions/{{OK_EID}}/retry",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k188"
+      },
+      "body": {},
+      "expected_status": 400
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t188/fail188",
+      "body": {
+        "order": "RETRY-ME-42"
+      },
+      "expected_status": 500,
+      "capture_header": {
+        "FAIL_EID": "x-execution-id"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-188-fail",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k188"
+      },
+      "body": {
+        "id": "wf-188-fail",
+        "name": "Fail WF Fixed",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "fail188"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-188-fail",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "fixed",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/executions/{{FAIL_EID}}/retry",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k188"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_json_eq": {
+        "status": "success",
+        "retryOf": "{{FAIL_EID}}",
+        "node_outputs.Process.0.0.order": "RETRY-ME-42",
+        "node_outputs.Process.0.0.rev": "fixed"
+      }
+    }
+  ]
+}

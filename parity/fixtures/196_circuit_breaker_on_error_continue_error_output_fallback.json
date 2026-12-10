@@ -1,0 +1,95 @@
+{
+  "workflow": {
+    "id": "wf-196",
+    "name": "CB Fallback WF",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Gateway",
+        "type": "n8n-nodes-base.stopAndError",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "errorMessage": "payment gateway down",
+          "circuitBreaker": {
+            "key": "cb-196",
+            "failureThreshold": 1,
+            "resetTimeoutMs": 60000
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Fallback",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "servedBy",
+                "value": "stale-cache",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Gateway",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Gateway": {
+        "main": [
+          [],
+          [
+            {
+              "node": "Fallback",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "initial_clock_ms": 400000,
+    "steps": [
+      {
+        "expect_error": false,
+        "expected_circuits": {
+          "cb-196": {
+            "state": "open",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "expect_error": false,
+        "expected_circuits": {
+          "cb-196": {
+            "state": "open",
+            "short_circuited": 1
+          }
+        }
+      }
+    ]
+  }
+}

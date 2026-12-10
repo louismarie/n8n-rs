@@ -1,0 +1,213 @@
+{
+  "api_keys": [
+    {
+      "key": "n8n_k186",
+      "tenant_id": "t186",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t186": [
+      {
+        "id": "wf-186",
+        "name": "Tagged WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "h186"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-186",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "body": {
+        "id": "tg-1",
+        "name": "tier-1"
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "body": {
+        "id": "tg-2",
+        "name": "finance"
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "body": {
+        "name": "tier-1"
+      },
+      "expected_status": 409
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/tags/tg-2",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "body": {
+        "name": "revops"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "id": "tg-2",
+        "name": "revops"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "query": {
+        "limit": "1"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "data.0.id": "tg-1"
+      },
+      "capture_json": {
+        "TCUR": "nextCursor"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "query": {
+        "limit": "1",
+        "cursor": "{{TCUR}}"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "data.0.id": "tg-2",
+        "data.0.name": "revops",
+        "nextCursor": null
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-186/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "body": [
+        {
+          "id": "tg-1"
+        },
+        {
+          "id": "tg-2"
+        }
+      ],
+      "expected_status": 200,
+      "expected_json_eq": {
+        "0.id": "tg-1",
+        "1.name": "revops"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "query": {
+        "tags": "revops"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "data.0.id": "wf-186"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/tags/tg-1",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-186/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k186"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "0.id": "tg-2"
+      }
+    }
+  ]
+}

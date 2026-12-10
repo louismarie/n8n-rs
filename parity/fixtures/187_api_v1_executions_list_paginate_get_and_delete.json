@@ -1,0 +1,167 @@
+{
+  "api_keys": [
+    {
+      "key": "n8n_k187",
+      "tenant_id": "t187",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t187": [
+      {
+        "id": "wf-187",
+        "name": "Exec List WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "h187"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-187",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t187/h187",
+      "body": {
+        "order": "E-1"
+      },
+      "expected_status": 200,
+      "capture_header": {
+        "E1": "x-execution-id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t187/h187",
+      "body": {
+        "order": "E-2"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t187/h187",
+      "body": {
+        "order": "E-3"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k187"
+      },
+      "query": {
+        "limit": "2",
+        "status": "success"
+      },
+      "expected_status": 200,
+      "capture_json": {
+        "ECUR": "nextCursor"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k187"
+      },
+      "query": {
+        "limit": "2",
+        "status": "success",
+        "cursor": "{{ECUR}}"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "nextCursor": null
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{E1}}",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k187"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "id": "{{E1}}",
+        "status": "success",
+        "finished": true
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/executions/{{E1}}",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k187"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "id": "{{E1}}",
+        "deleted": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{E1}}",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k187"
+      },
+      "expected_status": 404
+    }
+  ]
+}

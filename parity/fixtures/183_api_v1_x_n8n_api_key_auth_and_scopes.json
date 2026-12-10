@@ -1,0 +1,206 @@
+{
+  "server_encryption_key": "p10-183-enc-key",
+  "api_keys": [
+    {
+      "key": "n8n_k183_admin",
+      "tenant_id": "t183",
+      "role": "admin",
+      "subject": "admin",
+      "scopes": []
+    },
+    {
+      "key": "n8n_k183_readonly",
+      "tenant_id": "t183",
+      "role": "editor",
+      "subject": "ro-scoped",
+      "scopes": [
+        "workflow:read",
+        "tag:read"
+      ]
+    }
+  ],
+  "tenant_workflows": {
+    "t183": [
+      {
+        "id": "wf-183",
+        "name": "Scoped WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "s183"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-183",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k183_wrong"
+      },
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k183_readonly"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "wf-183",
+        "\"nextCursor\":null"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k183_readonly"
+      },
+      "body": {
+        "id": "wf-183-deny",
+        "name": "Denied",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "d183"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-183-deny",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k183_readonly"
+      },
+      "body": {
+        "name": "blocked"
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k183_admin"
+      },
+      "body": {
+        "id": "tag-183",
+        "name": "allowed"
+      },
+      "expected_status": 201,
+      "expected_json_eq": {
+        "id": "tag-183",
+        "name": "allowed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,394 @@
+{
+  "mock_s3": {
+    "access_key_id": "TESTACCESSKEY0000206",
+    "secret_access_key": "test-secret-access-key-000206",
+    "verify_sigv4": true,
+    "expected_requests": 1
+  },
+  "mock_redis": {
+    "expected_connections": 2
+  },
+  "workflow": {
+    "id": "wf-206-gdpr",
+    "name": "16-Node GDPR Export Suite",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SeedUsers",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "executeQuery",
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS gdpr206 (uid TEXT PRIMARY KEY, full_name TEXT, email TEXT, country TEXT)",
+            "INSERT INTO gdpr206 VALUES ('U1', 'Alice Martin', 'alice@example.test', 'FR'), ('U2', 'Bob Leroy', 'bob@example.test', 'DE')"
+          ],
+          "query": "SELECT uid, full_name, email, country FROM gdpr206 ORDER BY uid ASC"
+        }
+      },
+      {
+        "id": "3",
+        "name": "RenameCols",
+        "type": "n8n-nodes-base.renameKeys",
+        "parameters": {
+          "keys": {
+            "key": [
+              {
+                "currentKey": "full_name",
+                "newKey": "name"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "MaskPii",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "const parts = String($json.email).split('@'); return { json: { uid: $json.uid, name: $json.name, maskedEmail: parts[0][0] + '***@' + parts[1], country: $json.country } };"
+        }
+      },
+      {
+        "id": "5",
+        "name": "MakeXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "sheetName": "GDPR"
+        }
+      },
+      {
+        "id": "6",
+        "name": "ReadXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx"
+        }
+      },
+      {
+        "id": "7",
+        "name": "MakeCsv",
+        "type": "n8n-nodes-base.convertToFile",
+        "parameters": {
+          "operation": "toCsv",
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "8",
+        "name": "GzipCsv",
+        "type": "n8n-nodes-base.compression",
+        "parameters": {
+          "operation": "compress",
+          "outputFormat": "gzip",
+          "binaryPropertyName": "data",
+          "outputPrefix": "archive"
+        }
+      },
+      {
+        "id": "9",
+        "name": "AggMasked",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "records"
+        }
+      },
+      {
+        "id": "10",
+        "name": "XmlAudit",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "auditXml",
+          "options": {
+            "rootName": "gdprExport",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "DigestSha",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hash",
+          "type": "SHA256",
+          "value": "={{ $json.auditXml }}",
+          "dataPropertyName": "sha256"
+        }
+      },
+      {
+        "id": "12",
+        "name": "UploadS3",
+        "type": "n8n-nodes-base.awsS3",
+        "parameters": {
+          "endpoint": "{{MOCK_S3_URL}}",
+          "region": "eu-west-1",
+          "accessKeyId": "TESTACCESSKEY0000206",
+          "secretAccessKey": "test-secret-access-key-000206",
+          "operation": "putObject",
+          "bucketName": "gdpr-exports",
+          "fileKey": "exports/batch-206.xml",
+          "fileContent": "={{ $json.auditXml }}",
+          "contentType": "application/xml"
+        }
+      },
+      {
+        "id": "13",
+        "name": "CacheSet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "set",
+          "key": "gdpr:206:sha",
+          "value": "={{ $('DigestSha').first().json.sha256 }}",
+          "ttl": 600
+        }
+      },
+      {
+        "id": "14",
+        "name": "CacheGet",
+        "type": "n8n-nodes-base.redis",
+        "parameters": {
+          "host": "127.0.0.1",
+          "port": "{{MOCK_REDIS_PORT}}",
+          "respVersion": 3,
+          "operation": "get",
+          "key": "gdpr:206:sha"
+        }
+      },
+      {
+        "id": "15",
+        "name": "MergeDone",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "chooseBranch",
+          "output": "input2"
+        }
+      },
+      {
+        "id": "16",
+        "name": "NotifyEmail",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "dpo@example.test",
+          "toEmail": "compliance@example.test",
+          "subject": "GDPR Batch 206 Exported",
+          "text": "={{ 'Exported ' + $('ReadXlsx').all().length + ' masked records to S3; sha=' + $('CacheGet').first().json.value }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SeedUsers",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SeedUsers": {
+        "main": [
+          [
+            {
+              "node": "RenameCols",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RenameCols": {
+        "main": [
+          [
+            {
+              "node": "MaskPii",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MaskPii": {
+        "main": [
+          [
+            {
+              "node": "MakeXlsx",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "MakeCsv",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "AggMasked",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MakeXlsx": {
+        "main": [
+          [
+            {
+              "node": "ReadXlsx",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ReadXlsx": {
+        "main": [
+          [
+            {
+              "node": "MergeDone",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "MakeCsv": {
+        "main": [
+          [
+            {
+              "node": "GzipCsv",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AggMasked": {
+        "main": [
+          [
+            {
+              "node": "XmlAudit",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "XmlAudit": {
+        "main": [
+          [
+            {
+              "node": "DigestSha",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DigestSha": {
+        "main": [
+          [
+            {
+              "node": "UploadS3",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "UploadS3": {
+        "main": [
+          [
+            {
+              "node": "CacheSet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CacheSet": {
+        "main": [
+          [
+            {
+              "node": "CacheGet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CacheGet": {
+        "main": [
+          [
+            {
+              "node": "MergeDone",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeDone": {
+        "main": [
+          [
+            {
+              "node": "NotifyEmail",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReadXlsx": [
+        [
+          {
+            "uid": "U1",
+            "name": "Alice Martin",
+            "maskedEmail": "a***@example.test",
+            "country": "FR"
+          },
+          {
+            "uid": "U2",
+            "name": "Bob Leroy",
+            "maskedEmail": "b***@example.test",
+            "country": "DE"
+          }
+        ]
+      ]
+    },
+    "sent_emails": [
+      {
+        "from": "dpo@example.test",
+        "to": [
+          "compliance@example.test"
+        ],
+        "subject": "GDPR Batch 206 Exported",
+        "text_contains": "Exported 2 masked records to S3"
+      }
+    ]
+  }
+}

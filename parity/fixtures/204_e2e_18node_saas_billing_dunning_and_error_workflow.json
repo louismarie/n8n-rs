@@ -1,0 +1,592 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/crm/dunning",
+      "status": 503,
+      "body": {
+        "err": "crm down"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-204-billing",
+    "name": "18-Node SaaS Billing & Dunning Suite",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParsePricing",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "pricingToml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "AttachAccounts",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "lateFee",
+                "value": "={{ $json.lateFee }}",
+                "type": "number"
+              },
+              {
+                "id": "a2",
+                "name": "discountPct",
+                "value": "={{ $json.discountPct }}",
+                "type": "number"
+              },
+              {
+                "id": "a3",
+                "name": "accounts",
+                "value": "={{ $('Start').first().json.accounts }}",
+                "type": "array"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "SplitAccounts",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "accounts",
+          "include": "selectedOtherFields",
+          "fieldsToInclude": "lateFee,discountPct"
+        }
+      },
+      {
+        "id": "5",
+        "name": "FlatAcc",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "acct",
+                "value": "={{ $json.id }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "status",
+                "value": "={{ $json.status }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "mrr",
+                "value": "={{ $json.mrr }}",
+                "type": "number"
+              },
+              {
+                "id": "a4",
+                "name": "lateFee",
+                "value": "={{ $json.lateFee }}",
+                "type": "number"
+              },
+              {
+                "id": "a5",
+                "name": "discountPct",
+                "value": "={{ $json.discountPct }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "SwitchStatus",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.status }}",
+                      "rightValue": "paid",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.status }}",
+                      "rightValue": "past_due",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.status }}",
+                      "rightValue": "trial",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7",
+        "name": "ProratePaid",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "return { json: { acct: $json.acct, status: 'paid', billed: $json.mrr, action: 'receipt' } };"
+        }
+      },
+      {
+        "id": "8",
+        "name": "AddLateFee",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "return { json: { acct: $json.acct, status: 'past_due', billed: $json.mrr + $json.lateFee, action: 'dunning' } };"
+        }
+      },
+      {
+        "id": "9",
+        "name": "CrmSync",
+        "type": "n8n-nodes-base.httpRequest",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/crm/dunning",
+          "sendBody": true,
+          "jsonBody": "={{ $json }}"
+        }
+      },
+      {
+        "id": "10",
+        "name": "CrmFallback",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "acct",
+                "value": "={{ $('AddLateFee').first().json.acct }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "status",
+                "value": "past_due",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "billed",
+                "value": "={{ $('AddLateFee').first().json.billed }}",
+                "type": "number"
+              },
+              {
+                "id": "a4",
+                "name": "action",
+                "value": "queued-crm-fallback",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "TrialOffer",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "return { json: { acct: $json.acct, status: 'trial', billed: Math.round($json.mrr * (100 - $json.discountPct) / 100), action: 'offer' } };"
+        }
+      },
+      {
+        "id": "12",
+        "name": "MergePaidDue",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "13",
+        "name": "MergeAll",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "14",
+        "name": "LedgerSql",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS bill204 (acct TEXT PRIMARY KEY, status TEXT, billed INTEGER, action TEXT)"
+          ],
+          "table": "bill204",
+          "columns": {
+            "value": {
+              "acct": "={{ $json.acct }}",
+              "status": "={{ $json.status }}",
+              "billed": "={{ $json.billed }}",
+              "action": "={{ $json.action }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "15",
+        "name": "SortLedger",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              {
+                "fieldName": "acct",
+                "order": "ascending"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "16",
+        "name": "AggBill",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "rows"
+        }
+      },
+      {
+        "id": "17",
+        "name": "RenderMd",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "escapeHtml": false,
+          "template": "# Billing Run\n{{#each rows}}- {{acct}}: {{billed}} ({{action}})\n{{/each}}",
+          "destinationKey": "mdReport"
+        }
+      },
+      {
+        "id": "18",
+        "name": "SendDigest",
+        "type": "n8n-nodes-base.emailSend",
+        "parameters": {
+          "fromEmail": "billing@example.test",
+          "toEmail": "cfo@example.test",
+          "subject": "SaaS Billing Run",
+          "text": "={{ $json.mdReport }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParsePricing",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParsePricing": {
+        "main": [
+          [
+            {
+              "node": "AttachAccounts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AttachAccounts": {
+        "main": [
+          [
+            {
+              "node": "SplitAccounts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitAccounts": {
+        "main": [
+          [
+            {
+              "node": "FlatAcc",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FlatAcc": {
+        "main": [
+          [
+            {
+              "node": "SwitchStatus",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SwitchStatus": {
+        "main": [
+          [
+            {
+              "node": "ProratePaid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "AddLateFee",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "TrialOffer",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ProratePaid": {
+        "main": [
+          [
+            {
+              "node": "MergePaidDue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AddLateFee": {
+        "main": [
+          [
+            {
+              "node": "CrmSync",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CrmSync": {
+        "main": [
+          [],
+          [
+            {
+              "node": "CrmFallback",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CrmFallback": {
+        "main": [
+          [
+            {
+              "node": "MergePaidDue",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergePaidDue": {
+        "main": [
+          [
+            {
+              "node": "MergeAll",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TrialOffer": {
+        "main": [
+          [
+            {
+              "node": "MergeAll",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeAll": {
+        "main": [
+          [
+            {
+              "node": "LedgerSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LedgerSql": {
+        "main": [
+          [
+            {
+              "node": "SortLedger",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SortLedger": {
+        "main": [
+          [
+            {
+              "node": "AggBill",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AggBill": {
+        "main": [
+          [
+            {
+              "node": "RenderMd",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RenderMd": {
+        "main": [
+          [
+            {
+              "node": "SendDigest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "pricingToml": "lateFee = 25\ndiscountPct = 20\n",
+      "accounts": [
+        {
+          "id": "ACC-1",
+          "status": "paid",
+          "mrr": 500
+        },
+        {
+          "id": "ACC-2",
+          "status": "past_due",
+          "mrr": 300
+        },
+        {
+          "id": "ACC-3",
+          "status": "trial",
+          "mrr": 200
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SortLedger": [
+        [
+          {
+            "acct": "ACC-1",
+            "status": "paid",
+            "billed": 500,
+            "action": "receipt"
+          },
+          {
+            "acct": "ACC-2",
+            "status": "past_due",
+            "billed": 325,
+            "action": "queued-crm-fallback"
+          },
+          {
+            "acct": "ACC-3",
+            "status": "trial",
+            "billed": 160,
+            "action": "offer"
+          }
+        ]
+      ]
+    },
+    "sent_emails": [
+      {
+        "from": "billing@example.test",
+        "to": [
+          "cfo@example.test"
+        ],
+        "subject": "SaaS Billing Run",
+        "text_contains": "ACC-2: 325 (queued-crm-fallback)"
+      }
+    ]
+  }
+}

@@ -1,0 +1,501 @@
+{
+  "workflow": {
+    "id": "wf-210-edi",
+    "name": "18-Node Supply Chain EDI Pipeline",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParsePoXml",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "xmlToJson",
+          "dataPropertyName": "poXml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ParseTariffToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "tariffToml"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SplitLines",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "po.line"
+        }
+      },
+      {
+        "id": "5",
+        "name": "SplitTariffs",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "tariffs"
+        }
+      },
+      {
+        "id": "6",
+        "name": "NormLine",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "sku",
+                "value": "={{ $json.sku }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "region",
+                "value": "={{ $json.region }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "qty",
+                "value": "={{ Number($json.qty) }}",
+                "type": "number"
+              },
+              {
+                "id": "a4",
+                "name": "unitCost",
+                "value": "={{ Number($json.unitCost) }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7",
+        "name": "JoinTariff",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combineBySql",
+          "query": "SELECT input1.sku, input1.region, input1.qty, input1.unitCost, input2.dutyPct FROM input1 INNER JOIN input2 ON input1.region = input2.region ORDER BY input1.sku ASC"
+        }
+      },
+      {
+        "id": "8",
+        "name": "FilterValid",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "mode": "sql",
+          "whereClause": "qty > 0"
+        }
+      },
+      {
+        "id": "9",
+        "name": "SwitchRegion",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.region }}",
+                      "rightValue": "EU",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.region }}",
+                      "rightValue": "US",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.region }}",
+                      "rightValue": "APAC",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "SlaEu",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addBusinessDays",
+          "date": "2026-05-04T08:00:00Z",
+          "days": 3,
+          "outputFieldName": "slaDate"
+        }
+      },
+      {
+        "id": "11",
+        "name": "SlaUs",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addBusinessDays",
+          "date": "2026-05-04T08:00:00Z",
+          "days": 5,
+          "outputFieldName": "slaDate"
+        }
+      },
+      {
+        "id": "12",
+        "name": "SlaApac",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addBusinessDays",
+          "date": "2026-05-04T08:00:00Z",
+          "days": 7,
+          "outputFieldName": "slaDate"
+        }
+      },
+      {
+        "id": "13",
+        "name": "MergeEuUs",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "14",
+        "name": "MergeRegions",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "15",
+        "name": "CalcCustoms",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "mode": "runOnceForEachItem",
+          "jsCode": "const sub = $json.qty * $json.unitCost; const duty = Math.round(sub * $json.dutyPct / 100); return { json: { sku: $json.sku, region: $json.region, landedCost: sub + duty, slaDate: $json.slaDate } };"
+        }
+      },
+      {
+        "id": "16",
+        "name": "SaveErp",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS erp210 (sku TEXT PRIMARY KEY, region TEXT, landed_cost INTEGER)"
+          ],
+          "table": "erp210",
+          "columns": {
+            "value": {
+              "sku": "={{ $json.sku }}",
+              "region": "={{ $json.region }}",
+              "landed_cost": "={{ $json.landedCost }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "17",
+        "name": "SortErp",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              {
+                "fieldName": "sku",
+                "order": "ascending"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "18",
+        "name": "SealHmac",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hmac",
+          "type": "SHA256",
+          "secret": "edi_seal_key_210",
+          "value": "={{ $json.sku + ':' + $json.landed_cost }}",
+          "dataPropertyName": "seal"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParsePoXml",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "ParseTariffToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParsePoXml": {
+        "main": [
+          [
+            {
+              "node": "SplitLines",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitLines": {
+        "main": [
+          [
+            {
+              "node": "NormLine",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseTariffToml": {
+        "main": [
+          [
+            {
+              "node": "SplitTariffs",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "NormLine": {
+        "main": [
+          [
+            {
+              "node": "JoinTariff",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitTariffs": {
+        "main": [
+          [
+            {
+              "node": "JoinTariff",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "JoinTariff": {
+        "main": [
+          [
+            {
+              "node": "FilterValid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FilterValid": {
+        "main": [
+          [
+            {
+              "node": "SwitchRegion",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SwitchRegion": {
+        "main": [
+          [
+            {
+              "node": "SlaEu",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "SlaUs",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "SlaApac",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlaEu": {
+        "main": [
+          [
+            {
+              "node": "MergeEuUs",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlaUs": {
+        "main": [
+          [
+            {
+              "node": "MergeEuUs",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeEuUs": {
+        "main": [
+          [
+            {
+              "node": "MergeRegions",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlaApac": {
+        "main": [
+          [
+            {
+              "node": "MergeRegions",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeRegions": {
+        "main": [
+          [
+            {
+              "node": "CalcCustoms",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CalcCustoms": {
+        "main": [
+          [
+            {
+              "node": "SaveErp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SaveErp": {
+        "main": [
+          [
+            {
+              "node": "SortErp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SortErp": {
+        "main": [
+          [
+            {
+              "node": "SealHmac",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "poXml": "<po><line><sku>A-100</sku><region>EU</region><qty>10</qty><unitCost>20</unitCost></line><line><sku>B-200</sku><region>US</region><qty>5</qty><unitCost>40</unitCost></line><line><sku>C-300</sku><region>APAC</region><qty>4</qty><unitCost>50</unitCost></line></po>",
+      "tariffToml": "[[tariffs]]\nregion = \"EU\"\ndutyPct = 5\n\n[[tariffs]]\nregion = \"US\"\ndutyPct = 10\n\n[[tariffs]]\nregion = \"APAC\"\ndutyPct = 15\n"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SortErp": [
+        [
+          {
+            "sku": "A-100",
+            "region": "EU",
+            "landed_cost": 210
+          },
+          {
+            "sku": "B-200",
+            "region": "US",
+            "landed_cost": 220
+          },
+          {
+            "sku": "C-300",
+            "region": "APAC",
+            "landed_cost": 230
+          }
+        ]
+      ]
+    }
+  }
+}

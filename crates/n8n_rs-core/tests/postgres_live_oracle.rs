@@ -1,12 +1,14 @@
 use n8n_rs_core::{
     compute_shopify_webhook_signature, debug_workflow, execute_http_request,
     execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
-    CredentialCipher, DebugOptions, ExecutionOptions, HttpRequestSpec, ServerConfig, Storage,
-    TenantApiToken, TenantRole, WebhookServer, Workflow,
+    ApiKeySpec, CredentialCipher, DebugOptions, ExecutionOptions, HttpRequestSpec,
+    ResilienceController, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookServer,
+    Workflow,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1290,4 +1292,202 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
     .unwrap_or_else(|e| panic!("p9 profile: {e}"));
     assert_eq!(prof_rep.runs, 3);
     assert!(prof_rep.nodes.iter().any(|n| n.node_name == "UpsertPg16"));
+
+    // ------------------------------------------------------------------------
+    // Pass 10: Public REST API v1 Control Plane (X-N8N-API-KEY + tags + audit)
+    // + Circuit Breaker/Bulkhead + Idempotent DLQ Replay against live PG16
+    // ------------------------------------------------------------------------
+    let p10_key = "n8n_p10_pg16_test_key";
+    let p10_resilience = Arc::new(ResilienceController::new());
+    let p10_server = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_keys: vec![ApiKeySpec {
+            key: p10_key.to_string(),
+            tenant_id: "p10-tenant".to_string(),
+            role: TenantRole::Admin,
+            subject: "p10-tester".to_string(),
+            scopes: vec![],
+        }],
+        encryption_key: Some("p10-pg16-enc-secret".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        resilience: Some(Arc::clone(&p10_resilience)),
+        ..ServerConfig::default()
+    })
+    .unwrap_or_else(|e| panic!("p10 server: {e}"));
+    let p10_hdrs = BTreeMap::from([
+        ("X-N8N-API-KEY".to_string(), p10_key.to_string()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ]);
+    let p10_c = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/credentials", p10_server.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(
+            json!({
+                "id": "pg16-p10",
+                "name": "PG16 P10",
+                "type": "postgres",
+                "data": {"connectionString": url}
+            })
+            .to_string(),
+        ),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p10 cred: {e}"));
+    assert_eq!(p10_c.status, 201);
+    assert!(!p10_c.body_text.contains(PG_PASS));
+
+    let p10_wf = json!({
+        "id": "wf-p10-pg-live",
+        "name": "Pass 10 PG16 Live Control Plane",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "p10-pg"}},
+            {"id": "2", "name": "UpsertPg", "type": "n8n-nodes-base.postgres", "credentials": {"postgres": {"id": "pg16-p10", "name": "PG16 P10"}}, "parameters": {
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS p10_test_orders",
+                    "CREATE TABLE p10_test_orders (id TEXT PRIMARY KEY, total INTEGER NOT NULL)"
+                ],
+                "query": "INSERT INTO p10_test_orders (id, total) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET total = EXCLUDED.total RETURNING id, total",
+                "queryParams": ["={{ $json.body.id }}", "={{ $json.body.total }}"],
+                "circuitBreaker": {"key": "pg16-p10-cb", "failureThreshold": 3, "resetTimeoutMs": 5000},
+                "bulkhead": {"key": "pg16-p10-bh", "maxConcurrent": 2}
+            }},
+            {"id": "3", "name": "Reply", "type": "n8n-nodes-base.respondToWebhook", "parameters": {"respondWith": "json", "responseBody": "={{ $json }}"}}
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "UpsertPg", "type": "main", "index": 0}]]},
+            "UpsertPg": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    });
+    let p10_w = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/workflows", p10_server.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(p10_wf.to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p10 wf post: {e}"));
+    assert_eq!(p10_w.status, 201);
+
+    let p10_hit = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/t/p10-tenant/p10-pg", p10_server.base_url()),
+        headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+        query: BTreeMap::new(),
+        body: Some(json!({"id": "P10-LIVE-1", "total": 9900}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p10 hit: {e}"));
+    assert_eq!(p10_hit.status, 200);
+    assert_eq!(p10_hit.body_json["id"], json!("P10-LIVE-1"));
+    assert_eq!(p10_hit.body_json["total"], json!(9900));
+
+    let p10_audit = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/audit", p10_server.base_url()),
+        headers: p10_hdrs,
+        query: BTreeMap::new(),
+        body: Some(json!({}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .unwrap_or_else(|e| panic!("p10 audit: {e}"));
+    assert_eq!(p10_audit.status, 200);
+    assert_eq!(
+        p10_audit.body_json["summary"]["unauthenticatedWebhooks"],
+        json!(1)
+    );
+    assert!(!p10_audit.body_text.contains(PG_PASS));
+    p10_server.shutdown();
+
+    // Idempotent DLQ replay against live PG16 inserts strictly once
+    let p10_store = Storage::open_in_memory().unwrap_or_else(|e| panic!("p10 db: {e}"));
+    let p10_fail: Workflow = serde_json::from_value(json!({
+        "id": "wf-p10-idem",
+        "name": "P10 PG Idem",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Ins", "type": "n8n-nodes-base.stopAndError", "parameters": {"errorMessage": "transient"}}
+        ],
+        "connections": {"Start": {"main": [[{"node": "Ins", "type": "main", "index": 0}]]}}
+    }))
+    .unwrap_or_else(|e| panic!("p10 fail wf: {e}"));
+    let p10_ok: Workflow = serde_json::from_value(json!({
+        "id": "wf-p10-idem",
+        "name": "P10 PG Idem",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Ins", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": url,
+                "operation": "executeQuery",
+                "setupQueries": ["DROP TABLE IF EXISTS p10_idem_events", "CREATE TABLE p10_idem_events (seq SERIAL PRIMARY KEY, code TEXT NOT NULL)"],
+                "query": "INSERT INTO p10_idem_events (code) VALUES ($1) RETURNING code",
+                "queryParams": ["={{ $json.code }}"]
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "Ins", "type": "main", "index": 0}]]}}
+    }))
+    .unwrap_or_else(|e| panic!("p10 ok wf: {e}"));
+    p10_store
+        .upsert_workflow(&p10_fail)
+        .unwrap_or_else(|e| panic!("upsert: {e}"));
+    let fail_snap = execute_workflow_capturing_failure(
+        &p10_fail,
+        vec![json!({"code": "ONCE-ONLY"})],
+        &live_opts,
+    )
+    .err()
+    .unwrap_or_else(|| panic!("expected fail"));
+    let dlq_id = p10_store
+        .record_dead_letter(
+            "exec-p10-t",
+            "wf-p10-idem",
+            "P10 PG Idem",
+            "webhook",
+            fail_snap.failed_node.as_deref(),
+            &fail_snap.error.to_string(),
+            &[json!({"code": "ONCE-ONLY"})],
+            &fail_snap.partial_outputs,
+            &BTreeMap::new(),
+        )
+        .unwrap_or_else(|e| panic!("record dlq: {e}"));
+    p10_store
+        .upsert_workflow(&p10_ok)
+        .unwrap_or_else(|e| panic!("upsert ok: {e}"));
+    let rep1 = p10_store
+        .replay_dead_letter(&dlq_id, None, &live_opts, false)
+        .unwrap_or_else(|e| panic!("rep1: {e}"));
+    let rep2 = p10_store
+        .replay_dead_letter(&dlq_id, None, &live_opts, false)
+        .unwrap_or_else(|e| panic!("rep2: {e}"));
+    assert_eq!(rep1.status, "replayed");
+    assert_eq!(rep1.replay_count, 1);
+    assert_eq!(rep2.status, "already_replayed");
+    assert!(rep2.already_replayed);
+    assert_eq!(rep2.replay_count, 1);
+    let cnt_wf: Workflow = serde_json::from_value(json!({
+        "name": "Count P10 Idem",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Cnt", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": url,
+                "operation": "executeQuery",
+                "query": "SELECT COUNT(*)::int AS cnt FROM p10_idem_events"
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "Cnt", "type": "main", "index": 0}]]}}
+    }))
+    .unwrap_or_else(|e| panic!("cnt_wf: {e}"));
+    let cnt_res = execute_workflow_with_options(&cnt_wf, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("cnt_res: {e}"));
+    assert_eq!(cnt_res.node_outputs["Cnt"][0][0]["cnt"], json!(1));
 }

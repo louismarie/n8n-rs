@@ -1,0 +1,148 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/sink192",
+      "sequence": [
+        {
+          "status": 503,
+          "status_text": "Service Unavailable",
+          "body": {
+            "err": "down"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "delivered": true,
+            "seq": 1
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "mock_http_verify_exact_count": true,
+  "api_keys": [
+    {
+      "key": "n8n_k192",
+      "tenant_id": "t192",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "t192": [
+      {
+        "id": "wf-192",
+        "name": "DLQ Sink WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "dlq192"
+            }
+          },
+          {
+            "id": "2",
+            "name": "PostSink",
+            "type": "n8n-nodes-base.httpRequest",
+            "parameters": {
+              "method": "POST",
+              "url": "{{MOCK_SERVER_URL}}/sink192",
+              "sendBody": true,
+              "jsonBody": "={{ { orderId: $json.body.orderId } }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "PostSink",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t192/dlq192",
+      "body": {
+        "orderId": "ORD-192"
+      },
+      "expected_status": 500,
+      "capture_json": {
+        "DLQ_ID": "dlqId"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dlq/{{DLQ_ID}}/replay",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k192"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_json_eq": {
+        "status": "replayed",
+        "replay_count": 1,
+        "already_replayed": false
+      },
+      "capture_json": {
+        "FIRST_EID": "execution_id"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/dlq/{{DLQ_ID}}/replay",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k192"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_headers": {
+        "X-Idempotent-Replayed": "true"
+      },
+      "expected_json_eq": {
+        "status": "already_replayed",
+        "replay_count": 1,
+        "already_replayed": true,
+        "execution_id": "{{FIRST_EID}}"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/dlq/{{DLQ_ID}}",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k192"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "deleted": true,
+        "purged": 1
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/dlq/{{DLQ_ID}}",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k192"
+      },
+      "expected_status": 404
+    }
+  ]
+}

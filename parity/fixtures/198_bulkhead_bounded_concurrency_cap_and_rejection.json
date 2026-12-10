@@ -1,0 +1,49 @@
+{
+  "workflow": {
+    "id": "wf-198",
+    "name": "Bulkhead Cap",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SlowOp",
+        "type": "n8n-nodes-base.wait",
+        "parameters": {
+          "resume": "timeInterval",
+          "amount": 100,
+          "unit": "milliseconds",
+          "bulkhead": {
+            "key": "bh-198",
+            "maxConcurrent": 2,
+            "acquireTimeoutMs": 0
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SlowOp",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "bulkhead_concurrent",
+    "concurrent_threads": 5,
+    "bulkhead_key": "bh-198",
+    "expected_peak_max": 2,
+    "expected_min_rejected": 3
+  }
+}

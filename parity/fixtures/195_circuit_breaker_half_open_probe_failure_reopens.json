@@ -1,0 +1,124 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/reopen195",
+      "sequence": [
+        {
+          "status": 502,
+          "status_text": "Bad Gateway",
+          "body": {
+            "err": 1
+          }
+        },
+        {
+          "status": 502,
+          "status_text": "Bad Gateway",
+          "body": {
+            "err": 2
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "recovered": true
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "id": "wf-195",
+    "name": "CB Reopen WF",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Upstream",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/reopen195",
+          "circuitBreaker": {
+            "key": "cb-195",
+            "failureThreshold": 1,
+            "resetTimeoutMs": 4000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Upstream",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "initial_clock_ms": 300000,
+    "expected_mock_http_count": 3,
+    "steps": [
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-195": {
+            "state": "open"
+          }
+        }
+      },
+      {
+        "advance_ms": 4000,
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-195": {
+            "state": "open",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "advance_ms": 1000,
+        "expect_error": true,
+        "expect_error_contains": "is open",
+        "expected_circuits": {
+          "cb-195": {
+            "state": "open",
+            "short_circuited": 1
+          }
+        }
+      },
+      {
+        "advance_ms": 3500,
+        "expect_error": false,
+        "expected_node_outputs": {
+          "Upstream": [
+            {
+              "recovered": true
+            }
+          ]
+        },
+        "expected_circuits": {
+          "cb-195": {
+            "state": "closed",
+            "short_circuited": 1
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,512 @@
+{
+  "workflow": {
+    "id": "wf-203-ecom",
+    "name": "16-Node E-Commerce Fulfillment Saga",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "ShopHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/ecom203",
+          "authentication": "shopifySignature",
+          "webhookSecret": "shpss_203_secret"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ParsePolicy",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "body.yamlPolicy"
+        }
+      },
+      {
+        "id": "3",
+        "name": "AttachItems",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "orderId",
+                "value": "={{ $('ShopHook').first().json.body.orderId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "customer",
+                "value": "={{ $('ShopHook').first().json.body.customer }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "warehouse",
+                "value": "={{ $json.warehouse }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "taxRate",
+                "value": "={{ $json.taxRate }}",
+                "type": "number"
+              },
+              {
+                "id": "a5",
+                "name": "items",
+                "value": "={{ $('ShopHook').first().json.body.items }}",
+                "type": "array"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "SplitItems",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "items",
+          "include": "selectedOtherFields",
+          "fieldsToInclude": "orderId,customer,warehouse,taxRate"
+        }
+      },
+      {
+        "id": "5",
+        "name": "FlattenLine",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "orderId",
+                "value": "={{ $json.orderId }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "customer",
+                "value": "={{ $json.customer }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "warehouse",
+                "value": "={{ $json.warehouse }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "sku",
+                "value": "={{ $json.sku }}",
+                "type": "string"
+              },
+              {
+                "id": "a5",
+                "name": "kind",
+                "value": "={{ $json.kind }}",
+                "type": "string"
+              },
+              {
+                "id": "a6",
+                "name": "price",
+                "value": "={{ $json.price }}",
+                "type": "number"
+              },
+              {
+                "id": "a7",
+                "name": "active",
+                "value": "={{ $json.active }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a8",
+                "name": "total",
+                "value": "={{ Math.round($json.price * (1 + $json.taxRate)) }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "FilterActive",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $json.active }}",
+                "rightValue": true,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "equals"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7",
+        "name": "RouteKind",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.kind }}",
+                      "rightValue": "digital",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.kind }}",
+                      "rightValue": "physical",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8",
+        "name": "LicenseHash",
+        "type": "n8n-nodes-base.crypto",
+        "parameters": {
+          "action": "hash",
+          "type": "SHA256",
+          "value": "={{ $json.orderId + ':' + $json.sku }}",
+          "dataPropertyName": "licenseKey"
+        }
+      },
+      {
+        "id": "9",
+        "name": "TagDigital",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "channel",
+                "value": "instant-download",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "ShipEta",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addBusinessDays",
+          "date": "2026-04-06T09:00:00Z",
+          "days": 2,
+          "outputFieldName": "etaDate"
+        }
+      },
+      {
+        "id": "11",
+        "name": "TagPhysical",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "channel",
+                "value": "courier",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "12",
+        "name": "MergeFulfill",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "13",
+        "name": "SaveSql",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS ecom203 (sku TEXT PRIMARY KEY, channel TEXT, total INTEGER)"
+          ],
+          "table": "ecom203",
+          "columns": {
+            "value": {
+              "sku": "={{ $json.sku }}",
+              "channel": "={{ $json.channel }}",
+              "total": "={{ $json.total }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "14",
+        "name": "XmlManifest",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "manifestXml",
+          "options": {
+            "rootName": "line",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "15",
+        "name": "AggLines",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "lines"
+        }
+      },
+      {
+        "id": "16",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { orderId: 'SHP-203', fulfilledCount: $json.lines.length, skus: $jmespath($('SaveSql').all(), '[*].json.sku | sort(@)') } }}"
+        }
+      }
+    ],
+    "connections": {
+      "ShopHook": {
+        "main": [
+          [
+            {
+              "node": "ParsePolicy",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParsePolicy": {
+        "main": [
+          [
+            {
+              "node": "AttachItems",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AttachItems": {
+        "main": [
+          [
+            {
+              "node": "SplitItems",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitItems": {
+        "main": [
+          [
+            {
+              "node": "FlattenLine",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FlattenLine": {
+        "main": [
+          [
+            {
+              "node": "FilterActive",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FilterActive": {
+        "main": [
+          [
+            {
+              "node": "RouteKind",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RouteKind": {
+        "main": [
+          [
+            {
+              "node": "LicenseHash",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "ShipEta",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LicenseHash": {
+        "main": [
+          [
+            {
+              "node": "TagDigital",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagDigital": {
+        "main": [
+          [
+            {
+              "node": "MergeFulfill",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ShipEta": {
+        "main": [
+          [
+            {
+              "node": "TagPhysical",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TagPhysical": {
+        "main": [
+          [
+            {
+              "node": "MergeFulfill",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeFulfill": {
+        "main": [
+          [
+            {
+              "node": "SaveSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SaveSql": {
+        "main": [
+          [
+            {
+              "node": "XmlManifest",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "XmlManifest": {
+        "main": [
+          [
+            {
+              "node": "AggLines",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AggLines": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/ecom203",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Shopify-Hmac-Sha256": "lntoIVgBNBuaLrTQDXKIwK9WtxwOzm3imtNUM8+QGOY="
+      },
+      "raw_body": "{\"orderId\":\"SHP-203\",\"customer\":\"Alice\",\"yamlPolicy\":\"taxRate: 0.1\\nwarehouse: EU-WEST\\n\",\"items\":[{\"sku\":\"DIG-1\",\"kind\":\"digital\",\"price\":100,\"active\":true},{\"sku\":\"PHY-2\",\"kind\":\"physical\",\"price\":200,\"active\":true},{\"sku\":\"OLD-3\",\"kind\":\"physical\",\"price\":50,\"active\":false}]}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "orderId": "SHP-203",
+        "fulfilledCount": 2,
+        "skus.0": "DIG-1",
+        "skus.1": "PHY-2"
+      }
+    }
+  ]
+}

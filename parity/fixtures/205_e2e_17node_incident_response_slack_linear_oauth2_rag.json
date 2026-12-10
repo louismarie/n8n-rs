@@ -1,0 +1,554 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "body": {
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": "P0 failover recommended for payments-api"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/pager/incidents",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "err": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "status_text": "OK",
+          "body": {
+            "incidentId": "INC-205",
+            "paged": true
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "oa2_fresh_205",
+        "refresh_token": "oa2_rt_205",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/api/chat.postMessage",
+      "status": 200,
+      "body": {
+        "ok": true,
+        "channel": "C-INCIDENTS",
+        "ts": "1700002005.0001"
+      }
+    }
+  ],
+  "mock_http_expected_count": 5,
+  "encrypted_credentials": {
+    "encryption_key": "e2e-205-master",
+    "items": [
+      {
+        "id": "pager-oa-205",
+        "name": "Pager OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "oa2_old_205",
+          "refresh_token": "oa2_rt_old_205",
+          "client_id": "sre-bot",
+          "client_secret": "sre_secret_205",
+          "token_url": "{{MOCK_SERVER_URL}}/oauth/token"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "id": "wf-205-sre",
+    "name": "17-Node SRE Incident Response",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "SlackCmd",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/sre205",
+          "authentication": "slackV0",
+          "signingSecret": "slack_sec_205",
+          "toleranceSeconds": 300,
+          "nowOverrideUnix": 1700002010
+        }
+      },
+      {
+        "id": "2",
+        "name": "ParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "body.yamlRunbook"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SplitRunbook",
+        "type": "n8n-nodes-base.textSplitterRecursiveCharacterTextSplitter",
+        "parameters": {
+          "textField": "playbook",
+          "chunkSize": 100,
+          "chunkOverlap": 10
+        }
+      },
+      {
+        "id": "4",
+        "name": "EmbedDocs",
+        "type": "n8n-nodes-base.embeddingsOpenAi",
+        "parameters": {
+          "provider": "local",
+          "textField": "text"
+        }
+      },
+      {
+        "id": "5",
+        "name": "StoreRag",
+        "type": "n8n-nodes-base.vectorStoreInMemory",
+        "parameters": {
+          "operation": "insert",
+          "storeKey": "sre205",
+          "textField": "text",
+          "embeddingField": "embedding"
+        }
+      },
+      {
+        "id": "6",
+        "name": "QueryRag",
+        "type": "n8n-nodes-base.vectorStoreInMemory",
+        "parameters": {
+          "operation": "query",
+          "storeKey": "sre205",
+          "query": "failover replica",
+          "topK": 1
+        }
+      },
+      {
+        "id": "7",
+        "name": "TriageAi",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "prompt": "={{ 'Triage: ' + $('ParseYaml').first().json.service }}"
+        }
+      },
+      {
+        "id": "8",
+        "name": "CombineTriage",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "service",
+                "value": "={{ $('ParseYaml').first().json.service }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "severity",
+                "value": "={{ $('ParseYaml').first().json.severity }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "owner",
+                "value": "={{ $('ParseYaml').first().json.owner }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "summary",
+                "value": "={{ $json.output }}",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9",
+        "name": "RouteSev",
+        "type": "n8n-nodes-base.switch",
+        "parameters": {
+          "rules": {
+            "values": [
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.severity }}",
+                      "rightValue": "P0",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "conditions": {
+                  "combinator": "and",
+                  "conditions": [
+                    {
+                      "leftValue": "={{ $json.severity }}",
+                      "rightValue": "P1",
+                      "operator": {
+                        "type": "string",
+                        "operation": "equals"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "PageOncall",
+        "type": "n8n-nodes-base.httpRequest",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "pager-oa-205",
+            "name": "Pager OAuth2"
+          }
+        },
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/pager/incidents",
+          "sendBody": true,
+          "jsonBody": "={{ { service: $json.service, sev: $json.severity } }}"
+        }
+      },
+      {
+        "id": "11",
+        "name": "LowPriority",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "incidentId",
+                "value": "LOW-0",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "paged",
+                "value": false,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "12",
+        "name": "MergeInc",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "13",
+        "name": "LogSql",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS inc205 (incident_id TEXT PRIMARY KEY, service TEXT, summary TEXT)"
+          ],
+          "table": "inc205",
+          "columns": {
+            "value": {
+              "incident_id": "={{ $json.incidentId }}",
+              "service": "={{ $('CombineTriage').first().json.service }}",
+              "summary": "={{ $('CombineTriage').first().json.summary }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "14",
+        "name": "PostmortemTpl",
+        "type": "n8n-nodes-base.template",
+        "parameters": {
+          "escapeHtml": false,
+          "template": "## Incident {{incident_id}}\n- Service: **{{service}}**\n- Summary: {{summary}}",
+          "destinationKey": "mdNote"
+        }
+      },
+      {
+        "id": "15",
+        "name": "RenderHtml",
+        "type": "n8n-nodes-base.markdown",
+        "parameters": {
+          "mode": "markdownToHtml",
+          "markdown": "mdNote",
+          "destinationKey": "htmlNote"
+        }
+      },
+      {
+        "id": "16",
+        "name": "SlackPost",
+        "type": "n8n-nodes-base.slack",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "accessToken": "test_slack_tok_205",
+          "resource": "message",
+          "operation": "post",
+          "channel": "C-INCIDENTS",
+          "text": "={{ $json.incident_id + ': ' + $json.summary }}"
+        }
+      },
+      {
+        "id": "17",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { incidentId: $('LogSql').first().json.incident_id, slackOk: $json.ok, summary: $('CombineTriage').first().json.summary } }}"
+        }
+      }
+    ],
+    "connections": {
+      "SlackCmd": {
+        "main": [
+          [
+            {
+              "node": "ParseYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseYaml": {
+        "main": [
+          [
+            {
+              "node": "SplitRunbook",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitRunbook": {
+        "main": [
+          [
+            {
+              "node": "EmbedDocs",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EmbedDocs": {
+        "main": [
+          [
+            {
+              "node": "StoreRag",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "StoreRag": {
+        "main": [
+          [
+            {
+              "node": "QueryRag",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "QueryRag": {
+        "main": [
+          [
+            {
+              "node": "TriageAi",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "TriageAi": {
+        "main": [
+          [
+            {
+              "node": "CombineTriage",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CombineTriage": {
+        "main": [
+          [
+            {
+              "node": "RouteSev",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RouteSev": {
+        "main": [
+          [
+            {
+              "node": "PageOncall",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "LowPriority",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PageOncall": {
+        "main": [
+          [
+            {
+              "node": "MergeInc",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LowPriority": {
+        "main": [
+          [
+            {
+              "node": "MergeInc",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeInc": {
+        "main": [
+          [
+            {
+              "node": "LogSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LogSql": {
+        "main": [
+          [
+            {
+              "node": "PostmortemTpl",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PostmortemTpl": {
+        "main": [
+          [
+            {
+              "node": "RenderHtml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "RenderHtml": {
+        "main": [
+          [
+            {
+              "node": "SlackPost",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SlackPost": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/sre205",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Slack-Signature": "v0=d4e4648a9f48066841007e70f0b2d239ad0da5eadd54670b6c51dfd2065c3f45",
+        "X-Slack-Request-Timestamp": "1700002000"
+      },
+      "raw_body": "{\"yamlRunbook\":\"service: payments-api\\nseverity: P0\\nowner: sre-oncall\\nplaybook: Restart unhealthy pod and fail over primary replica.\\n\"}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "incidentId": "INC-205",
+        "slackOk": true
+      },
+      "expected_body_not_contains": [
+        "oa2_old_205",
+        "oa2_fresh_205",
+        "sre_secret_205"
+      ]
+    }
+  ]
+}

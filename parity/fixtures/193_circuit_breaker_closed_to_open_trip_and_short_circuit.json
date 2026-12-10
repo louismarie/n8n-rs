@@ -1,0 +1,116 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/flaky193",
+      "sequence": [
+        {
+          "status": 500,
+          "status_text": "Internal Server Error",
+          "body": {
+            "err": 1
+          }
+        },
+        {
+          "status": 500,
+          "status_text": "Internal Server Error",
+          "body": {
+            "err": 2
+          }
+        },
+        {
+          "status": 500,
+          "status_text": "Internal Server Error",
+          "body": {
+            "err": 3
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "id": "wf-193",
+    "name": "CB Trip WF",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CallUpstream",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/flaky193",
+          "circuitBreaker": {
+            "key": "cb-193",
+            "failureThreshold": 3,
+            "resetTimeoutMs": 10000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CallUpstream",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "initial_clock_ms": 100000,
+    "expected_mock_http_count": 3,
+    "steps": [
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-193": {
+            "state": "closed",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-193": {
+            "state": "closed",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "expect_error": true,
+        "expected_circuits": {
+          "cb-193": {
+            "state": "open",
+            "short_circuited": 0
+          }
+        }
+      },
+      {
+        "advance_ms": 1000,
+        "expect_error": true,
+        "expect_error_contains": "circuit breaker 'cb-193' for node 'CallUpstream' is open",
+        "expected_circuits": {
+          "cb-193": {
+            "state": "open",
+            "short_circuited": 1
+          }
+        }
+      }
+    ]
+  }
+}

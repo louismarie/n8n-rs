@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod api_v1;
 pub mod aws_sigv4;
 pub mod code_node;
 pub mod conditions;
@@ -24,12 +25,22 @@ pub mod oauth2;
 pub mod postgres_wire;
 pub mod queue;
 pub mod redis_resp;
+pub mod resilience;
 pub mod server;
 pub mod storage;
 pub mod versioning;
 pub mod webhooks_verify;
 pub mod workflow;
 
+pub use api_v1::{
+    authorize_scope, build_live_audit_report, decode_cursor, encode_cursor,
+    format_credential_summary_v1, format_execution_v1, format_workflow_v1, paginate_items,
+    parse_limit_param, ApiKeySpec, AuditAdditionalOptions, AuditCategoryReport, AuditFinding,
+    AuditRequest, AuditSection, AuditSummary, CursorPage, DEFAULT_API_V1_LIMIT, MAX_API_V1_LIMIT,
+    SCOPE_AUDIT_READ, SCOPE_CREDENTIAL_READ, SCOPE_CREDENTIAL_WRITE, SCOPE_DLQ_READ,
+    SCOPE_DLQ_WRITE, SCOPE_EXECUTION_READ, SCOPE_EXECUTION_WRITE, SCOPE_TAG_READ, SCOPE_TAG_WRITE,
+    SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
+};
 pub use aws_sigv4::{
     aws_uri_encode, derive_sigv4_signing_key, sha256_hex, sign_aws_v4, verify_aws_v4_authorization,
     SigV4Request, SigV4SignedOutput,
@@ -117,6 +128,12 @@ pub use redis_resp::{
     decode_resp_slice, encode_resp_command, encode_resp_value, read_resp_value, RedisClient,
     RedisConfig, RespValue, MAX_RESP_BULK_BYTES, MAX_RESP_COLLECTION_LEN, MAX_RESP_DEPTH,
 };
+pub use resilience::{
+    extract_node_bulkhead, extract_node_circuit_breaker, Bulkhead, BulkheadConfig, BulkheadGuard,
+    BulkheadRegistry, BulkheadSnapshot, CircuitBreaker, CircuitBreakerConfig,
+    CircuitBreakerRegistry, CircuitBreakerSnapshot, CircuitState, ResilienceController,
+    ResilienceSnapshot,
+};
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
     TenantApiToken, TenantRole, TokenBucket, WebhookRateLimitConfig, WebhookServer,
@@ -126,7 +143,7 @@ pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,
     redact_secrets_in_value, CredentialCipher, CredentialRecord, CredentialSummary,
     DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, ExecutionSearchHit, Storage,
-    StoredWorkflowRecord, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
+    StoredWorkflowRecord, TagRecord, WebhookIdempotencyRecord, DEFAULT_TENANT_ID,
 };
 pub use versioning::{
     canonical_workflow_sha256, canonicalize_json, compute_workflow_diff, BreakingChange,

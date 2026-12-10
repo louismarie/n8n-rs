@@ -1,0 +1,931 @@
+{
+  "server_encryption_key": "p10-209-enc",
+  "api_keys": [
+    {
+      "key": "n8n_k209",
+      "tenant_id": "t209",
+      "role": "admin",
+      "subject": "cd-bot",
+      "scopes": []
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k209"
+      },
+      "body": {
+        "id": "tag-canary",
+        "name": "canary"
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k209"
+      },
+      "body": {
+        "id": "wf-209-canary",
+        "name": "16-Node Canary SaaS Pipeline",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "canary209"
+            }
+          },
+          {
+            "id": "2",
+            "name": "ParseYaml",
+            "type": "n8n-nodes-base.yaml",
+            "parameters": {
+              "mode": "yamlToJson",
+              "dataPropertyName": "body.yaml"
+            }
+          },
+          {
+            "id": "3",
+            "name": "InitStage",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "stage",
+                    "value": "v1-canary",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "region",
+                    "value": "={{ $json.region }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "items",
+                    "value": "={{ $json.items }}",
+                    "type": "array"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "4",
+            "name": "SplitItems",
+            "type": "n8n-nodes-base.splitOut",
+            "parameters": {
+              "fieldToSplitOut": "items",
+              "include": "selectedOtherFields",
+              "fieldsToInclude": "stage,region"
+            }
+          },
+          {
+            "id": "5",
+            "name": "Extract",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "sku",
+                    "value": "={{ $json.sku }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "qty",
+                    "value": "={{ $json.qty }}",
+                    "type": "number"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "stage",
+                    "value": "={{ $json.stage }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a4",
+                    "name": "region",
+                    "value": "={{ $json.region }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "6",
+            "name": "FilterPos",
+            "type": "n8n-nodes-base.filter",
+            "parameters": {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.qty }}",
+                    "rightValue": 0,
+                    "operator": {
+                      "type": "number",
+                      "operation": "gt"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "7",
+            "name": "CalcHash",
+            "type": "n8n-nodes-base.crypto",
+            "parameters": {
+              "action": "hash",
+              "type": "SHA256",
+              "value": "={{ $json.sku + ':' + $json.qty }}",
+              "dataPropertyName": "sig"
+            }
+          },
+          {
+            "id": "8",
+            "name": "CheckRegion",
+            "type": "n8n-nodes-base.if",
+            "parameters": {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.region }}",
+                    "rightValue": "eu",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "9",
+            "name": "EuTax",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": false,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "vat",
+                    "value": 20,
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "10",
+            "name": "UsTax",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": false,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "vat",
+                    "value": 8,
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "11",
+            "name": "MergeReg",
+            "type": "n8n-nodes-base.merge",
+            "parameters": {
+              "mode": "append"
+            }
+          },
+          {
+            "id": "12",
+            "name": "SortSku",
+            "type": "n8n-nodes-base.sort",
+            "parameters": {
+              "sortFieldsUi": {
+                "sortField": [
+                  {
+                    "fieldName": "sku",
+                    "order": "ascending"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "13",
+            "name": "AggItems",
+            "type": "n8n-nodes-base.aggregate",
+            "parameters": {
+              "aggregate": "aggregateAllItemData",
+              "destinationFieldName": "lines"
+            }
+          },
+          {
+            "id": "14",
+            "name": "ToToml",
+            "type": "n8n-nodes-base.toml",
+            "parameters": {
+              "mode": "jsonToToml",
+              "dataPropertyName": "tomlOut"
+            }
+          },
+          {
+            "id": "15",
+            "name": "NoOp",
+            "type": "n8n-nodes-base.noOp",
+            "parameters": {}
+          },
+          {
+            "id": "16",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { stage: $('AggItems').first().json.lines[0].stage, count: $('AggItems').first().json.lines.length, vat: $('AggItems').first().json.lines[0].vat } }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "ParseYaml",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "ParseYaml": {
+            "main": [
+              [
+                {
+                  "node": "InitStage",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "InitStage": {
+            "main": [
+              [
+                {
+                  "node": "SplitItems",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "SplitItems": {
+            "main": [
+              [
+                {
+                  "node": "Extract",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Extract": {
+            "main": [
+              [
+                {
+                  "node": "FilterPos",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "FilterPos": {
+            "main": [
+              [
+                {
+                  "node": "CalcHash",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "CalcHash": {
+            "main": [
+              [
+                {
+                  "node": "CheckRegion",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "CheckRegion": {
+            "main": [
+              [
+                {
+                  "node": "EuTax",
+                  "type": "main",
+                  "index": 0
+                }
+              ],
+              [
+                {
+                  "node": "UsTax",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "EuTax": {
+            "main": [
+              [
+                {
+                  "node": "MergeReg",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "UsTax": {
+            "main": [
+              [
+                {
+                  "node": "MergeReg",
+                  "type": "main",
+                  "index": 1
+                }
+              ]
+            ]
+          },
+          "MergeReg": {
+            "main": [
+              [
+                {
+                  "node": "SortSku",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "SortSku": {
+            "main": [
+              [
+                {
+                  "node": "AggItems",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "AggItems": {
+            "main": [
+              [
+                {
+                  "node": "ToToml",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "ToToml": {
+            "main": [
+              [
+                {
+                  "node": "NoOp",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "NoOp": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-209-canary/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k209"
+      },
+      "body": [
+        {
+          "id": "tag-canary"
+        }
+      ],
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t209/canary209",
+      "body": {
+        "yaml": "region: eu\nitems:\n  - sku: K1\n    qty: 3\n  - sku: K2\n    qty: 0\n  - sku: K3\n    qty: 5\n"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "stage": "v1-canary",
+        "count": 2,
+        "vat": 20
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-209-canary",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k209"
+      },
+      "body": {
+        "id": "wf-209-canary",
+        "name": "16-Node Canary SaaS Pipeline",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "canary209"
+            }
+          },
+          {
+            "id": "2",
+            "name": "ParseYaml",
+            "type": "n8n-nodes-base.yaml",
+            "parameters": {
+              "mode": "yamlToJson",
+              "dataPropertyName": "body.yaml"
+            }
+          },
+          {
+            "id": "3",
+            "name": "InitStage",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "stage",
+                    "value": "v2-prod",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "region",
+                    "value": "={{ $json.region }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "items",
+                    "value": "={{ $json.items }}",
+                    "type": "array"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "4",
+            "name": "SplitItems",
+            "type": "n8n-nodes-base.splitOut",
+            "parameters": {
+              "fieldToSplitOut": "items",
+              "include": "selectedOtherFields",
+              "fieldsToInclude": "stage,region"
+            }
+          },
+          {
+            "id": "5",
+            "name": "Extract",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "sku",
+                    "value": "={{ $json.sku }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "qty",
+                    "value": "={{ $json.qty }}",
+                    "type": "number"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "stage",
+                    "value": "={{ $json.stage }}",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a4",
+                    "name": "region",
+                    "value": "={{ $json.region }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "6",
+            "name": "FilterPos",
+            "type": "n8n-nodes-base.filter",
+            "parameters": {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.qty }}",
+                    "rightValue": 0,
+                    "operator": {
+                      "type": "number",
+                      "operation": "gt"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "7",
+            "name": "CalcHash",
+            "type": "n8n-nodes-base.crypto",
+            "parameters": {
+              "action": "hash",
+              "type": "SHA256",
+              "value": "={{ $json.sku + ':' + $json.qty }}",
+              "dataPropertyName": "sig"
+            }
+          },
+          {
+            "id": "8",
+            "name": "CheckRegion",
+            "type": "n8n-nodes-base.if",
+            "parameters": {
+              "conditions": {
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.region }}",
+                    "rightValue": "eu",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "9",
+            "name": "EuTax",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": false,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "vat",
+                    "value": 20,
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "10",
+            "name": "UsTax",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": false,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "vat",
+                    "value": 8,
+                    "type": "number"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "11",
+            "name": "MergeReg",
+            "type": "n8n-nodes-base.merge",
+            "parameters": {
+              "mode": "append"
+            }
+          },
+          {
+            "id": "12",
+            "name": "SortSku",
+            "type": "n8n-nodes-base.sort",
+            "parameters": {
+              "sortFieldsUi": {
+                "sortField": [
+                  {
+                    "fieldName": "sku",
+                    "order": "ascending"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "13",
+            "name": "AggItems",
+            "type": "n8n-nodes-base.aggregate",
+            "parameters": {
+              "aggregate": "aggregateAllItemData",
+              "destinationFieldName": "lines"
+            }
+          },
+          {
+            "id": "14",
+            "name": "ToToml",
+            "type": "n8n-nodes-base.toml",
+            "parameters": {
+              "mode": "jsonToToml",
+              "dataPropertyName": "tomlOut"
+            }
+          },
+          {
+            "id": "15",
+            "name": "NoOp",
+            "type": "n8n-nodes-base.noOp",
+            "parameters": {}
+          },
+          {
+            "id": "16",
+            "name": "Reply",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+              "respondWith": "json",
+              "responseCode": 200,
+              "responseBody": "={{ { stage: $('AggItems').first().json.lines[0].stage, count: $('AggItems').first().json.lines.length, vat: $('AggItems').first().json.lines[0].vat } }}"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "ParseYaml",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "ParseYaml": {
+            "main": [
+              [
+                {
+                  "node": "InitStage",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "InitStage": {
+            "main": [
+              [
+                {
+                  "node": "SplitItems",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "SplitItems": {
+            "main": [
+              [
+                {
+                  "node": "Extract",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "Extract": {
+            "main": [
+              [
+                {
+                  "node": "FilterPos",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "FilterPos": {
+            "main": [
+              [
+                {
+                  "node": "CalcHash",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "CalcHash": {
+            "main": [
+              [
+                {
+                  "node": "CheckRegion",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "CheckRegion": {
+            "main": [
+              [
+                {
+                  "node": "EuTax",
+                  "type": "main",
+                  "index": 0
+                }
+              ],
+              [
+                {
+                  "node": "UsTax",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "EuTax": {
+            "main": [
+              [
+                {
+                  "node": "MergeReg",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "UsTax": {
+            "main": [
+              [
+                {
+                  "node": "MergeReg",
+                  "type": "main",
+                  "index": 1
+                }
+              ]
+            ]
+          },
+          "MergeReg": {
+            "main": [
+              [
+                {
+                  "node": "SortSku",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "SortSku": {
+            "main": [
+              [
+                {
+                  "node": "AggItems",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "AggItems": {
+            "main": [
+              [
+                {
+                  "node": "ToToml",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "ToToml": {
+            "main": [
+              [
+                {
+                  "node": "NoOp",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "NoOp": {
+            "main": [
+              [
+                {
+                  "node": "Reply",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t209/canary209",
+      "body": {
+        "yaml": "region: us\nitems:\n  - sku: K9\n    qty: 2\n"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "stage": "v2-prod",
+        "count": 1,
+        "vat": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audit",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k209"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_json_eq": {
+        "summary.unauthenticatedWebhooks": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,360 @@
+{
+  "workflow": {
+    "id": "wf-207-events",
+    "name": "15-Node Event Dedupe Queue ETL",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "LinearHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "e2e/lin207",
+          "authentication": "linearSignature",
+          "webhookSecret": "lin_sec_207",
+          "toleranceMs": 60000,
+          "nowOverrideUnix": 1700003005
+        }
+      },
+      {
+        "id": "2",
+        "name": "SplitEvts",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "body.events"
+        }
+      },
+      {
+        "id": "3",
+        "name": "SplitTeams",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "body.teams"
+        }
+      },
+      {
+        "id": "4",
+        "name": "DedupeEvts",
+        "type": "n8n-nodes-base.dedupe",
+        "parameters": {
+          "namespace": "evts207",
+          "key": "={{ $json.id }}",
+          "ttlSeconds": 3600,
+          "nowOverrideUnix": 1700003005
+        }
+      },
+      {
+        "id": "5",
+        "name": "PubQ",
+        "type": "n8n-nodes-base.queuePublish",
+        "parameters": {
+          "queue": "q207",
+          "priority": "={{ $json.pts }}",
+          "dedupId": "={{ $json.id }}",
+          "payload": "={{ $json }}",
+          "nowOverrideUnix": 1700003005
+        }
+      },
+      {
+        "id": "6",
+        "name": "ConsumeQ",
+        "type": "n8n-nodes-base.queueConsume",
+        "parameters": {
+          "queue": "q207",
+          "maxMessages": 10,
+          "visibilityTimeoutSeconds": 30,
+          "nowOverrideUnix": 1700003005
+        }
+      },
+      {
+        "id": "7",
+        "name": "AckQ",
+        "type": "n8n-nodes-base.queueAck",
+        "parameters": {
+          "queue": "q207",
+          "strictReceipt": true,
+          "nowOverrideUnix": 1700003006
+        }
+      },
+      {
+        "id": "8",
+        "name": "UnwrapPayload",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "id",
+                "value": "={{ $json.payload.id }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "team",
+                "value": "={{ $json.payload.team }}",
+                "type": "string"
+              },
+              {
+                "id": "a3",
+                "name": "pts",
+                "value": "={{ $json.payload.pts }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9",
+        "name": "FilterMin",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "mode": "sql",
+          "whereClause": "pts >= 3"
+        }
+      },
+      {
+        "id": "10",
+        "name": "SortPts",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              {
+                "fieldName": "pts",
+                "order": "descending"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "LimitTop",
+        "type": "n8n-nodes-base.limit",
+        "parameters": {
+          "maxItems": 3
+        }
+      },
+      {
+        "id": "12",
+        "name": "SqlJoin",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "combineBySql",
+          "query": "SELECT input1.id, input1.team, input1.pts, input2.lead FROM input1 INNER JOIN input2 ON input1.team = input2.team ORDER BY input1.pts DESC"
+        }
+      },
+      {
+        "id": "13",
+        "name": "SumByTeam",
+        "type": "n8n-nodes-base.summarize",
+        "parameters": {
+          "fieldsToSummarize": {
+            "values": [
+              {
+                "aggregation": "sum",
+                "field": "pts"
+              }
+            ]
+          },
+          "fieldsToSplitBy": "team"
+        }
+      },
+      {
+        "id": "14",
+        "name": "ToYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "jsonToYaml",
+          "dataPropertyName": "yamlOut"
+        }
+      },
+      {
+        "id": "15",
+        "name": "Reply",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseCode": 200,
+          "responseBody": "={{ { joinedCount: $('SqlJoin').all().length, topLead: $('SqlJoin').first().json.lead, summaryCount: $input.all().length } }}"
+        }
+      }
+    ],
+    "connections": {
+      "LinearHook": {
+        "main": [
+          [
+            {
+              "node": "SplitEvts",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "SplitTeams",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitEvts": {
+        "main": [
+          [
+            {
+              "node": "DedupeEvts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DedupeEvts": {
+        "main": [
+          [
+            {
+              "node": "PubQ",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PubQ": {
+        "main": [
+          [
+            {
+              "node": "ConsumeQ",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ConsumeQ": {
+        "main": [
+          [
+            {
+              "node": "AckQ",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "UnwrapPayload",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "UnwrapPayload": {
+        "main": [
+          [
+            {
+              "node": "FilterMin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FilterMin": {
+        "main": [
+          [
+            {
+              "node": "SortPts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SortPts": {
+        "main": [
+          [
+            {
+              "node": "LimitTop",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "LimitTop": {
+        "main": [
+          [
+            {
+              "node": "SqlJoin",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitTeams": {
+        "main": [
+          [
+            {
+              "node": "SqlJoin",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "SqlJoin": {
+        "main": [
+          [
+            {
+              "node": "SumByTeam",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SumByTeam": {
+        "main": [
+          [
+            {
+              "node": "ToYaml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToYaml": {
+        "main": [
+          [
+            {
+              "node": "Reply",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/e2e/lin207",
+      "headers": {
+        "Content-Type": "application/json",
+        "Linear-Signature": "6d7c3c060f62c5e0ce4278a9cb2000c7bb77275e7c33b3618e18ebece83a62a6"
+      },
+      "raw_body": "{\"webhookTimestamp\":1700003000000,\"events\":[{\"id\":\"EVT-1\",\"team\":\"ENG\",\"pts\":5},{\"id\":\"EVT-1\",\"team\":\"ENG\",\"pts\":5},{\"id\":\"EVT-2\",\"team\":\"ENG\",\"pts\":8},{\"id\":\"EVT-3\",\"team\":\"OPS\",\"pts\":3}],\"teams\":[{\"team\":\"ENG\",\"lead\":\"Ada\"},{\"team\":\"OPS\",\"lead\":\"Lin\"}]}",
+      "expected_status": 200,
+      "expected_json_eq": {
+        "joinedCount": 3,
+        "topLead": "Ada",
+        "summaryCount": 2
+      }
+    }
+  ]
+}

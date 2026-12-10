@@ -27,6 +27,8 @@ use std::time::Instant;
 
 static EXEC_COUNTER: AtomicU64 = AtomicU64::new(1);
 static DLQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TAG_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CRED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Default workspace tenant ID used in single-tenant mode.
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -122,6 +124,17 @@ pub struct DeadLetterRecord {
     pub replayed_at: Option<String>,
 }
 
+/// Metadata summary of a stored tag scoped to a tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TagRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
 /// Outcome returned by replaying a persisted Dead-Letter Queue entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DlqReplayOutcome {
@@ -130,6 +143,8 @@ pub struct DlqReplayOutcome {
     pub workflow_id: String,
     pub status: String,
     pub replay_count: u64,
+    #[serde(default)]
+    pub already_replayed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +729,26 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_webhook_idemp_expires
                     ON webhook_idempotency (expires_at_unix);
+
+                CREATE TABLE IF NOT EXISTS tags (
+                    id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, id),
+                    UNIQUE (tenant_id, name)
+                );
+
+                CREATE TABLE IF NOT EXISTS workflow_tags (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    workflow_id TEXT NOT NULL,
+                    tag_id TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, workflow_id, tag_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_workflow_tags_tag
+                    ON workflow_tags (tenant_id, tag_id);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS executions_fts USING fts5(
                     execution_id UNINDEXED,
@@ -1304,6 +1339,78 @@ impl Storage {
             .map_err(|e| EngineError::Storage(format!("get_workflow failed: {e}")))
     }
 
+    /// Deletes a workflow by ID in the default tenant, returning the removed record if found.
+    pub fn delete_workflow(&self, id: &str) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        self.delete_workflow_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Deletes a workflow and its tag assignments strictly within `tenant_id`.
+    pub fn delete_workflow_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let existing = self.get_workflow_for_tenant(tid, id)?;
+        let Some(rec) = existing else {
+            return Ok(None);
+        };
+        self.conn
+            .execute(
+                "DELETE FROM workflow_tags WHERE tenant_id = ?1 AND workflow_id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_workflow tags failed: {e}")))?;
+        self.conn
+            .execute(
+                "DELETE FROM workflows WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_workflow failed: {e}")))?;
+        Ok(Some(rec))
+    }
+
+    /// Activates or deactivates a workflow in the default tenant.
+    pub fn set_workflow_active(
+        &self,
+        id: &str,
+        active: bool,
+    ) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        self.set_workflow_active_for_tenant(DEFAULT_TENANT_ID, id, active)
+    }
+
+    /// Activates or deactivates a workflow strictly within `tenant_id`, syncing the stored JSON.
+    pub fn set_workflow_active_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        active: bool,
+    ) -> Result<Option<StoredWorkflowRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let Some(existing) = self.get_workflow_for_tenant(tid, id)? else {
+            return Ok(None);
+        };
+        let mut wf = parse_workflow(&existing.json)?;
+        wf.active = active;
+        let updated_json = serde_json::to_string(&wf)?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.conn
+            .execute(
+                "UPDATE workflows
+                 SET active = ?1, json = ?2, updated_at = ?3
+                 WHERE tenant_id = ?4 AND id = ?5",
+                params![i64::from(active), updated_json, now, tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("set_workflow_active failed: {e}")))?;
+        Ok(Some(StoredWorkflowRecord {
+            id: existing.id,
+            name: existing.name,
+            active,
+            json: updated_json,
+            updated_at: now,
+        }))
+    }
+
     /// Persists an execution outcome in the default tenant (either `Ok(ExecutionResult)` or `Err(error_message)`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_execution(
@@ -1704,6 +1811,131 @@ impl Storage {
             .map_err(|e| EngineError::Storage(format!("get_execution failed: {e}")))
     }
 
+    /// Lists execution records filtered by optional `workflow_id` and `status` within `tenant_id`.
+    pub fn list_executions_filtered_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionLogRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let lim = limit.clamp(1, 1000) as i64;
+        let mut out = Vec::new();
+        match (workflow_id, status) {
+            (Some(wf_id), Some(st)) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, workflow_id, workflow_name, trigger_type, status,
+                                started_at, finished_at, duration_us,
+                                node_outputs_json, trace_json, errors_json, error_message,
+                                failed_node, parent_execution_id, input_items_json
+                         FROM executions
+                         WHERE tenant_id = ?1 AND workflow_id = ?2 AND status = ?3
+                         ORDER BY started_at DESC, id DESC
+                         LIMIT ?4",
+                    )
+                    .map_err(|e| {
+                        EngineError::Storage(format!("list_executions_filtered prepare: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map(params![tid, wf_id, st, lim], decode_execution_row)
+                    .map_err(|e| {
+                        EngineError::Storage(format!("list_executions_filtered query: {e}"))
+                    })?;
+                for r in rows {
+                    out.push(r.map_err(|e| EngineError::Storage(format!("exec row: {e}")))?);
+                }
+            }
+            (Some(wf_id), None) => {
+                return self.list_executions_for_tenant(tid, Some(wf_id), limit);
+            }
+            (None, Some(st)) => {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT id, workflow_id, workflow_name, trigger_type, status,
+                                started_at, finished_at, duration_us,
+                                node_outputs_json, trace_json, errors_json, error_message,
+                                failed_node, parent_execution_id, input_items_json
+                         FROM executions
+                         WHERE tenant_id = ?1 AND status = ?2
+                         ORDER BY started_at DESC, id DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(|e| {
+                        EngineError::Storage(format!("list_executions_filtered prepare: {e}"))
+                    })?;
+                let rows = stmt
+                    .query_map(params![tid, st, lim], decode_execution_row)
+                    .map_err(|e| {
+                        EngineError::Storage(format!("list_executions_filtered query: {e}"))
+                    })?;
+                for r in rows {
+                    out.push(r.map_err(|e| EngineError::Storage(format!("exec row: {e}")))?);
+                }
+            }
+            (None, None) => {
+                return self.list_executions_for_tenant(tid, None, limit);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes a single execution record by ID in the default tenant.
+    pub fn delete_execution(&self, id: &str) -> Result<Option<ExecutionLogRecord>, EngineError> {
+        self.delete_execution_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Deletes an execution record and removes it from the FTS5 index strictly within `tenant_id`.
+    pub fn delete_execution_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<ExecutionLogRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let Some(rec) = self.get_execution_for_tenant(tid, id)? else {
+            return Ok(None);
+        };
+        self.conn
+            .execute(
+                "DELETE FROM executions WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_execution failed: {e}")))?;
+        let _ = self.conn.execute(
+            "DELETE FROM executions_fts WHERE execution_id = ?1 AND tenant_id = ?2",
+            params![id, tid],
+        );
+        Ok(Some(rec))
+    }
+
+    /// Persists redacted input items and failed node name on an existing execution row
+    /// so `POST /api/v1/executions/{id}/retry` can accurately replay failed executions.
+    pub fn update_execution_failure_metadata(
+        &self,
+        exec_id: &str,
+        failed_node: Option<&str>,
+        input_items: &[Value],
+        credentials: &BTreeMap<String, CredentialRecord>,
+    ) -> Result<(), EngineError> {
+        let safe_inputs = redact_dlq_payload(&Value::Array(input_items.to_vec()), credentials);
+        let inputs_json = serde_json::to_string(&safe_inputs).unwrap_or_else(|_| "[]".into());
+        self.conn
+            .execute(
+                "UPDATE executions
+                 SET failed_node = COALESCE(?1, failed_node),
+                     input_items_json = ?2
+                 WHERE id = ?3",
+                params![failed_node, inputs_json, exec_id],
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("update_execution_failure_metadata failed: {e}"))
+            })?;
+        Ok(())
+    }
+
     /// Encrypts and upserts a credential in SQLite using AES-256-GCM in the default tenant.
     pub fn save_credential(
         &self,
@@ -1890,7 +2122,290 @@ impl Storage {
         Ok(out)
     }
 
-    /// Atomically rotates the AES-256-GCM encryption key for all stored credential rows across all tenants.
+    /// Deletes a stored credential by ID in the default tenant, returning non-secret metadata.
+    pub fn delete_credential(&self, id: &str) -> Result<Option<CredentialSummary>, EngineError> {
+        self.delete_credential_for_tenant(DEFAULT_TENANT_ID, id)
+    }
+
+    /// Deletes a stored credential strictly within `tenant_id`, returning non-secret metadata only.
+    pub fn delete_credential_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<CredentialSummary>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let summary = self
+            .conn
+            .query_row(
+                "SELECT id, name, cred_type, created_at, updated_at
+                 FROM credentials WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+                |row| {
+                    Ok(CredentialSummary {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        cred_type: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("delete_credential lookup failed: {e}")))?;
+        let Some(summary) = summary else {
+            return Ok(None);
+        };
+        self.conn
+            .execute(
+                "DELETE FROM credentials WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_credential failed: {e}")))?;
+        Ok(Some(summary))
+    }
+
+    /// Generates a unique credential ID when a REST client omits `id`.
+    pub fn generate_credential_id() -> String {
+        let seq = CRED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ts = Utc::now().timestamp_micros();
+        format!("cred-{ts}-{seq:04}")
+    }
+
+    // ========================================================================
+    // Tags & Workflow Tag Associations (n8n Public API v1)
+    // ========================================================================
+
+    /// Creates a new tag strictly within `tenant_id`.
+    pub fn create_tag_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: Option<&str>,
+        name: &str,
+    ) -> Result<TagRecord, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::InvalidInput("tag name cannot be empty".into()));
+        }
+        let tag_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(explicit) => explicit.to_string(),
+            None => generate_tag_id(),
+        };
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.conn
+            .execute(
+                "INSERT INTO tags (id, tenant_id, name, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![tag_id, tid, trimmed, now, now],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    EngineError::InvalidInput(format!("tag '{trimmed}' already exists"))
+                } else {
+                    EngineError::Storage(format!("create_tag failed: {e}"))
+                }
+            })?;
+        Ok(TagRecord {
+            id: tag_id,
+            name: trimmed.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Lists all tags scoped to `tenant_id` in deterministic ID order.
+    pub fn list_tags_for_tenant(&self, tenant_id: &str) -> Result<Vec<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, created_at, updated_at
+                 FROM tags
+                 WHERE tenant_id = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| EngineError::Storage(format!("list_tags prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![tid], |row| {
+                Ok(TagRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| EngineError::Storage(format!("list_tags query: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| EngineError::Storage(format!("tag row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a single tag by ID within `tenant_id`.
+    pub fn get_tag_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        self.conn
+            .query_row(
+                "SELECT id, name, created_at, updated_at
+                 FROM tags WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+                |row| {
+                    Ok(TagRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        created_at: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_tag failed: {e}")))
+    }
+
+    /// Updates a tag's name within `tenant_id`.
+    pub fn update_tag_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+        name: &str,
+    ) -> Result<Option<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::InvalidInput("tag name cannot be empty".into()));
+        }
+        let Some(existing) = self.get_tag_for_tenant(tid, id)? else {
+            return Ok(None);
+        };
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.conn
+            .execute(
+                "UPDATE tags SET name = ?1, updated_at = ?2 WHERE tenant_id = ?3 AND id = ?4",
+                params![trimmed, now, tid, id],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    EngineError::InvalidInput(format!("tag '{trimmed}' already exists"))
+                } else {
+                    EngineError::Storage(format!("update_tag failed: {e}"))
+                }
+            })?;
+        Ok(Some(TagRecord {
+            id: existing.id,
+            name: trimmed.to_string(),
+            created_at: existing.created_at,
+            updated_at: now,
+        }))
+    }
+
+    /// Deletes a tag and removes all its workflow associations strictly within `tenant_id`.
+    pub fn delete_tag_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> Result<Option<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let Some(existing) = self.get_tag_for_tenant(tid, id)? else {
+            return Ok(None);
+        };
+        self.conn
+            .execute(
+                "DELETE FROM workflow_tags WHERE tenant_id = ?1 AND tag_id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_tag links failed: {e}")))?;
+        self.conn
+            .execute(
+                "DELETE FROM tags WHERE tenant_id = ?1 AND id = ?2",
+                params![tid, id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_tag failed: {e}")))?;
+        Ok(Some(existing))
+    }
+
+    /// Lists all tags assigned to `workflow_id` within `tenant_id`.
+    pub fn get_workflow_tags_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+    ) -> Result<Vec<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT t.id, t.name, t.created_at, t.updated_at
+                 FROM tags t
+                 INNER JOIN workflow_tags wt
+                   ON wt.tenant_id = t.tenant_id AND wt.tag_id = t.id
+                 WHERE wt.tenant_id = ?1 AND wt.workflow_id = ?2
+                 ORDER BY t.id ASC",
+            )
+            .map_err(|e| EngineError::Storage(format!("get_workflow_tags prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![tid, workflow_id], |row| {
+                Ok(TagRecord {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| EngineError::Storage(format!("get_workflow_tags query: {e}")))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| EngineError::Storage(format!("wf tag row: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Replaces the tag set assigned to `workflow_id` within `tenant_id`.
+    /// Every referenced `tag_id` must exist in the same tenant.
+    pub fn set_workflow_tags_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        tag_ids: &[String],
+    ) -> Result<Vec<TagRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut unique_ids = BTreeSet::new();
+        for raw_id in tag_ids {
+            let clean = raw_id.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if self.get_tag_for_tenant(tid, clean)?.is_none() {
+                return Err(EngineError::Storage(format!(
+                    "tag '{clean}' not found in tenant '{tid}'"
+                )));
+            }
+            unique_ids.insert(clean.to_string());
+        }
+        self.conn
+            .execute(
+                "DELETE FROM workflow_tags WHERE tenant_id = ?1 AND workflow_id = ?2",
+                params![tid, workflow_id],
+            )
+            .map_err(|e| EngineError::Storage(format!("set_workflow_tags clear failed: {e}")))?;
+        for tag_id in &unique_ids {
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_tags (tenant_id, workflow_id, tag_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![tid, workflow_id, tag_id],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("set_workflow_tags insert failed: {e}"))
+                })?;
+        }
+        self.get_workflow_tags_for_tenant(tid, workflow_id)
+    }
     pub fn rotate_credential_key(
         &self,
         old_cipher: &CredentialCipher,
@@ -2281,6 +2796,60 @@ impl Storage {
                 EngineError::Storage(format!("dead-letter entry '{dlq_id}' not found"))
             })?;
 
+        // Strict idempotency guard: never double-deliver an already replayed DLQ entry.
+        if rec.status == "replayed" {
+            return Ok(DlqReplayOutcome {
+                dlq_id: dlq_id.to_string(),
+                execution_id: rec
+                    .last_replay_execution_id
+                    .clone()
+                    .unwrap_or_else(|| rec.execution_id.clone()),
+                workflow_id: rec.workflow_id,
+                status: "already_replayed".to_string(),
+                replay_count: rec.replay_count,
+                already_replayed: true,
+                failed_node: None,
+                error_message: None,
+                result: None,
+            });
+        }
+
+        // Atomic conditional claim so concurrent replay attempts cannot double-deliver.
+        let claimed = self
+            .conn
+            .execute(
+                "UPDATE dead_letter_queue
+                 SET status = 'replaying'
+                 WHERE tenant_id = ?1 AND id = ?2 AND status IN ('pending', 'replay_failed')",
+                params![tid, dlq_id],
+            )
+            .map_err(|e| EngineError::Storage(format!("dlq idempotent claim failed: {e}")))?;
+        if claimed == 0 {
+            let latest = self
+                .get_dead_letter_for_tenant(tid, dlq_id)?
+                .ok_or_else(|| {
+                    EngineError::Storage(format!("dead-letter entry '{dlq_id}' not found"))
+                })?;
+            return Ok(DlqReplayOutcome {
+                dlq_id: dlq_id.to_string(),
+                execution_id: latest
+                    .last_replay_execution_id
+                    .clone()
+                    .unwrap_or_else(|| latest.execution_id.clone()),
+                workflow_id: latest.workflow_id,
+                status: if latest.status == "replayed" {
+                    "already_replayed".to_string()
+                } else {
+                    latest.status
+                },
+                replay_count: latest.replay_count,
+                already_replayed: true,
+                failed_node: None,
+                error_message: None,
+                result: None,
+            });
+        }
+
         let wf = if let Some(over) = workflow_override {
             over.clone()
         } else {
@@ -2350,6 +2919,7 @@ impl Storage {
                     workflow_id: rec.workflow_id,
                     status: "replayed".to_string(),
                     replay_count,
+                    already_replayed: false,
                     failed_node: None,
                     error_message: None,
                     result: Some(res),
@@ -2374,12 +2944,81 @@ impl Storage {
                     workflow_id: rec.workflow_id,
                     status: "replay_failed".to_string(),
                     replay_count,
+                    already_replayed: false,
                     failed_node: snap.failed_node,
                     error_message: Some(safe_err),
                     result: None,
                 })
             }
         }
+    }
+
+    /// Purges Dead-Letter Queue entries in the default tenant matching optional filters.
+    pub fn purge_dead_letters(
+        &self,
+        status: Option<&str>,
+        workflow_id: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<usize, EngineError> {
+        self.purge_dead_letters_for_tenant(DEFAULT_TENANT_ID, status, workflow_id, id)
+    }
+
+    /// Purges Dead-Letter Queue entries strictly scoped to `tenant_id` matching optional filters.
+    pub fn purge_dead_letters_for_tenant(
+        &self,
+        tenant_id: &str,
+        status: Option<&str>,
+        workflow_id: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<usize, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let deleted = match (id, status, workflow_id) {
+            (Some(dlq_id), _, _) => self
+                .conn
+                .execute(
+                    "DELETE FROM dead_letter_queue WHERE tenant_id = ?1 AND id = ?2",
+                    params![tid, dlq_id],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("purge_dead_letters by id failed: {e}"))
+                })?,
+            (None, Some(st), Some(wf_id)) => self
+                .conn
+                .execute(
+                    "DELETE FROM dead_letter_queue
+                     WHERE tenant_id = ?1 AND status = ?2 AND workflow_id = ?3",
+                    params![tid, st, wf_id],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("purge_dead_letters status+wf failed: {e}"))
+                })?,
+            (None, Some(st), None) => self
+                .conn
+                .execute(
+                    "DELETE FROM dead_letter_queue WHERE tenant_id = ?1 AND status = ?2",
+                    params![tid, st],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("purge_dead_letters by status failed: {e}"))
+                })?,
+            (None, None, Some(wf_id)) => self
+                .conn
+                .execute(
+                    "DELETE FROM dead_letter_queue WHERE tenant_id = ?1 AND workflow_id = ?2",
+                    params![tid, wf_id],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("purge_dead_letters by workflow failed: {e}"))
+                })?,
+            (None, None, None) => self
+                .conn
+                .execute(
+                    "DELETE FROM dead_letter_queue WHERE tenant_id = ?1",
+                    params![tid],
+                )
+                .map_err(|e| EngineError::Storage(format!("purge_dead_letters all failed: {e}")))?,
+        };
+        Ok(deleted)
     }
 
     // ========================================================================
@@ -2948,4 +3587,10 @@ fn generate_dlq_id() -> String {
     let seq = DLQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = Utc::now().timestamp_micros();
     format!("dlq-{ts}-{seq:04}")
+}
+
+fn generate_tag_id() -> String {
+    let seq = TAG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = Utc::now().timestamp_micros();
+    format!("tag-{ts}-{seq:04}")
 }

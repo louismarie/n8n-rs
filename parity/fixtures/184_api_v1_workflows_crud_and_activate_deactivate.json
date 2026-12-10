@@ -1,0 +1,254 @@
+{
+  "api_keys": [
+    {
+      "key": "n8n_k184",
+      "tenant_id": "t184",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "body": {
+        "id": "wf-184",
+        "name": "Orders v1",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "o184"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-184",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 201,
+      "expected_json_eq": {
+        "id": "wf-184",
+        "active": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-184",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "id": "wf-184",
+        "name": "Orders v1",
+        "active": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t184/o184",
+      "body": {
+        "order": "A-1"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "rev": "v1",
+        "order": "A-1"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-184",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "body": {
+        "id": "wf-184",
+        "name": "Orders v2",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "o184"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-184",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v2",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "name": "Orders v2",
+        "version": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t184/o184",
+      "body": {
+        "order": "A-2"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "rev": "v2",
+        "order": "A-2"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows/wf-184/deactivate",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "active": false
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t184/o184",
+      "body": {
+        "order": "A-3"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/workflows/wf-184/activate",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "active": true
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/t184/o184",
+      "body": {
+        "order": "A-4"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "rev": "v2",
+        "order": "A-4"
+      }
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/workflows/wf-184",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "id": "wf-184",
+        "deleted": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-184",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k184"
+      },
+      "expected_status": 404
+    }
+  ]
+}

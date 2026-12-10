@@ -1,0 +1,126 @@
+{
+  "workflow": {
+    "id": "wf-199",
+    "name": "Bulkhead RAII",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CheckVar",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $vars.ok }}",
+                "rightValue": true,
+                "operator": {
+                  "type": "boolean",
+                  "operation": "equals"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FailNode",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "fail inside bulkhead",
+          "bulkhead": {
+            "key": "bh-199-shared",
+            "maxConcurrent": 1,
+            "acquireTimeoutMs": 0
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "OkNode",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "o1",
+                "name": "acquired",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          },
+          "bulkhead": {
+            "key": "bh-199-shared",
+            "maxConcurrent": 1,
+            "acquireTimeoutMs": 0
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CheckVar",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CheckVar": {
+        "main": [
+          [
+            {
+              "node": "OkNode",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "FailNode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "circuit_breaker",
+    "steps": [
+      {
+        "vars": {
+          "ok": false
+        },
+        "expect_error": true,
+        "expect_error_contains": "fail inside bulkhead"
+      },
+      {
+        "vars": {
+          "ok": true
+        },
+        "expect_error": false,
+        "expected_node_outputs": {
+          "OkNode": [
+            {
+              "acquired": true
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

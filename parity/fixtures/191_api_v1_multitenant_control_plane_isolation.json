@@ -1,0 +1,220 @@
+{
+  "server_encryption_key": "p10-191-enc",
+  "api_keys": [
+    {
+      "key": "n8n_k191_acme",
+      "tenant_id": "acme",
+      "role": "admin",
+      "subject": "a",
+      "scopes": []
+    },
+    {
+      "key": "n8n_k191_globex",
+      "tenant_id": "globex",
+      "role": "admin",
+      "subject": "g",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "acme": [
+      {
+        "id": "wf-acme",
+        "name": "Acme WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "acme-h"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-acme",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ],
+    "globex": [
+      {
+        "id": "wf-globex",
+        "name": "Globex WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "globex-h"
+            }
+          },
+          {
+            "id": "2",
+            "name": "Process",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "keepOnlySet": true,
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "wf",
+                    "value": "wf-globex",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a2",
+                    "name": "rev",
+                    "value": "v1",
+                    "type": "string"
+                  },
+                  {
+                    "id": "a3",
+                    "name": "order",
+                    "value": "={{ $json.body.order || 'none' }}",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "Process",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/api/v1/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_acme"
+      },
+      "body": {
+        "id": "tag-acme",
+        "name": "secret-acme-tag"
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/credentials",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_acme"
+      },
+      "body": {
+        "id": "cred-acme",
+        "name": "AcmeKey",
+        "type": "httpBearerAuth",
+        "data": {
+          "token": "acme_tok_191"
+        }
+      },
+      "expected_status": 201
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows/wf-acme",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_globex"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v1/workflows/wf-globex/tags",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_globex"
+      },
+      "body": [
+        {
+          "id": "tag-acme"
+        }
+      ],
+      "expected_status": 404
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v1/credentials/cred-acme",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_globex"
+      },
+      "expected_status": 404
+    },
+    {
+      "method": "POST",
+      "path": "/api/v1/audit",
+      "headers": {
+        "X-N8N-API-KEY": "n8n_k191_globex"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_json_eq": {
+        "summary.tenantId": "globex",
+        "summary.unusedCredentials": 0
+      },
+      "expected_body_not_contains": [
+        "wf-acme",
+        "AcmeKey",
+        "acme_tok_191"
+      ]
+    }
+  ]
+}

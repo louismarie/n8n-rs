@@ -1,0 +1,600 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/pay208",
+      "status": 503,
+      "body": {
+        "err": "gw down"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-208-resilient",
+    "name": "19-Node Resilient Orchestrator",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ParseYaml",
+        "type": "n8n-nodes-base.yaml",
+        "parameters": {
+          "mode": "yamlToJson",
+          "dataPropertyName": "cfgYaml"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ParseToml",
+        "type": "n8n-nodes-base.toml",
+        "parameters": {
+          "mode": "tomlToJson",
+          "dataPropertyName": "limitsToml"
+        }
+      },
+      {
+        "id": "4",
+        "name": "BuildContext",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "env",
+                "value": "={{ $('ParseYaml').first().json.env }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "maxAmt",
+                "value": "={{ $json.maxAmt }}",
+                "type": "number"
+              },
+              {
+                "id": "a3",
+                "name": "orders",
+                "value": "={{ $('Start').first().json.orders }}",
+                "type": "array"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "SplitOrders",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {
+          "fieldToSplitOut": "orders",
+          "include": "selectedOtherFields",
+          "fieldsToInclude": "env,maxAmt"
+        }
+      },
+      {
+        "id": "6",
+        "name": "FlatOrder",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "id",
+                "value": "={{ $json.id }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "amount",
+                "value": "={{ $json.amount }}",
+                "type": "number"
+              },
+              {
+                "id": "a3",
+                "name": "env",
+                "value": "={{ $json.env }}",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "maxAmt",
+                "value": "={{ $json.maxAmt }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7",
+        "name": "CheckCap",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {
+                "leftValue": "={{ $json.amount }}",
+                "rightValue": "={{ $json.maxAmt }}",
+                "operator": {
+                  "type": "number",
+                  "operation": "lte"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8",
+        "name": "EnrichBulkhead",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "e1",
+                "name": "risk",
+                "value": "approved",
+                "type": "string"
+              }
+            ]
+          },
+          "bulkhead": {
+            "key": "enrich-208",
+            "maxConcurrent": 2,
+            "acquireTimeoutMs": 50
+          }
+        }
+      },
+      {
+        "id": "9",
+        "name": "ManualReview",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "risk",
+                "value": "manual-review",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "payStatus",
+                "value": "held",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10",
+        "name": "ChargeCb",
+        "type": "n8n-nodes-base.httpRequest",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/pay208",
+          "sendBody": true,
+          "jsonBody": "={{ { id: $json.id, amount: $json.amount } }}",
+          "circuitBreaker": {
+            "key": "pay-208",
+            "failureThreshold": 1,
+            "resetTimeoutMs": 30000
+          }
+        }
+      },
+      {
+        "id": "11",
+        "name": "PaidOk",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": false,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "payStatus",
+                "value": "paid",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "12",
+        "name": "FallbackQueue",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "id",
+                "value": "={{ $('EnrichBulkhead').first().json.id }}",
+                "type": "string"
+              },
+              {
+                "id": "a2",
+                "name": "amount",
+                "value": "={{ $('EnrichBulkhead').first().json.amount }}",
+                "type": "number"
+              },
+              {
+                "id": "a3",
+                "name": "risk",
+                "value": "approved",
+                "type": "string"
+              },
+              {
+                "id": "a4",
+                "name": "payStatus",
+                "value": "circuit-fallback",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "13",
+        "name": "MergePay",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "14",
+        "name": "MergeAll",
+        "type": "n8n-nodes-base.merge",
+        "parameters": {
+          "mode": "append"
+        }
+      },
+      {
+        "id": "15",
+        "name": "SaveState",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "insert",
+          "returning": true,
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS res208 (id TEXT PRIMARY KEY, amount INTEGER, pay_status TEXT)"
+          ],
+          "table": "res208",
+          "columns": {
+            "value": {
+              "id": "={{ $json.id }}",
+              "amount": "={{ $json.amount }}",
+              "pay_status": "={{ $json.payStatus }}"
+            }
+          }
+        }
+      },
+      {
+        "id": "16",
+        "name": "SortRes",
+        "type": "n8n-nodes-base.sort",
+        "parameters": {
+          "sortFieldsUi": {
+            "sortField": [
+              {
+                "fieldName": "id",
+                "order": "ascending"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "17",
+        "name": "AggRes",
+        "type": "n8n-nodes-base.aggregate",
+        "parameters": {
+          "aggregate": "aggregateAllItemData",
+          "destinationFieldName": "results"
+        }
+      },
+      {
+        "id": "18",
+        "name": "XmlSummary",
+        "type": "n8n-nodes-base.xml",
+        "parameters": {
+          "mode": "jsonToXml",
+          "dataPropertyName": "xmlOut",
+          "options": {
+            "rootName": "batch",
+            "headless": true
+          }
+        }
+      },
+      {
+        "id": "19",
+        "name": "FinalReport",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "count",
+                "value": "={{ $('AggRes').first().json.results.length }}",
+                "type": "number"
+              },
+              {
+                "id": "a2",
+                "name": "hasXml",
+                "value": "={{ $json.xmlOut.includes('<batch>') }}",
+                "type": "boolean"
+              },
+              {
+                "id": "a3",
+                "name": "statuses",
+                "value": "={{ $jmespath($('AggRes').first().json.results, '[*].pay_status') }}",
+                "type": "array"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ParseYaml",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "ParseToml",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ParseToml": {
+        "main": [
+          [
+            {
+              "node": "BuildContext",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "BuildContext": {
+        "main": [
+          [
+            {
+              "node": "SplitOrders",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SplitOrders": {
+        "main": [
+          [
+            {
+              "node": "FlatOrder",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FlatOrder": {
+        "main": [
+          [
+            {
+              "node": "CheckCap",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "CheckCap": {
+        "main": [
+          [
+            {
+              "node": "EnrichBulkhead",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "ManualReview",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EnrichBulkhead": {
+        "main": [
+          [
+            {
+              "node": "ChargeCb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ChargeCb": {
+        "main": [
+          [
+            {
+              "node": "PaidOk",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "FallbackQueue",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PaidOk": {
+        "main": [
+          [
+            {
+              "node": "MergePay",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FallbackQueue": {
+        "main": [
+          [
+            {
+              "node": "MergePay",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergePay": {
+        "main": [
+          [
+            {
+              "node": "MergeAll",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ManualReview": {
+        "main": [
+          [
+            {
+              "node": "MergeAll",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      },
+      "MergeAll": {
+        "main": [
+          [
+            {
+              "node": "SaveState",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SaveState": {
+        "main": [
+          [
+            {
+              "node": "SortRes",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SortRes": {
+        "main": [
+          [
+            {
+              "node": "AggRes",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "AggRes": {
+        "main": [
+          [
+            {
+              "node": "XmlSummary",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "XmlSummary": {
+        "main": [
+          [
+            {
+              "node": "FinalReport",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "cfgYaml": "env: production\n",
+      "limitsToml": "maxAmt = 500\n",
+      "orders": [
+        {
+          "id": "O-1",
+          "amount": 250
+        },
+        {
+          "id": "O-2",
+          "amount": 900
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "FinalReport": [
+        [
+          {
+            "count": 2,
+            "hasXml": true,
+            "statuses": [
+              "circuit-fallback",
+              "held"
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

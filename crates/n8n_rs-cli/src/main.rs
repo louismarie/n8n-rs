@@ -381,6 +381,10 @@ enum DlqAction {
         #[arg(long, default_value = "n8n-rs.db")]
         db: PathBuf,
 
+        /// Tenant ID (defaults to 'default')
+        #[arg(long, default_value = "default")]
+        tenant: String,
+
         /// Filter by status (pending | replayed | replay_failed)
         #[arg(long)]
         status: Option<String>,
@@ -398,17 +402,22 @@ enum DlqAction {
         json: bool,
     },
 
-    /// Show a single Dead-Letter Queue entry by ID
-    Show {
+    /// Inspect a single Dead-Letter Queue entry by ID (alias: show)
+    #[command(visible_alias = "show")]
+    Inspect {
         /// Dead-Letter Queue entry ID (e.g. dlq-...)
         id: String,
 
         /// Path to SQLite database file
         #[arg(long, default_value = "n8n-rs.db")]
         db: PathBuf,
+
+        /// Tenant ID (defaults to 'default')
+        #[arg(long, default_value = "default")]
+        tenant: String,
     },
 
-    /// Replay a failed workflow execution from the Dead-Letter Queue
+    /// Idempotently replay a failed workflow execution from the Dead-Letter Queue
     Replay {
         /// Dead-Letter Queue entry ID to replay (e.g. dlq-...)
         id: String,
@@ -416,6 +425,10 @@ enum DlqAction {
         /// Path to SQLite database file
         #[arg(long, default_value = "n8n-rs.db")]
         db: PathBuf,
+
+        /// Tenant ID (defaults to 'default')
+        #[arg(long, default_value = "default")]
+        tenant: String,
 
         /// Optional encryption key for loading stored credentials (defaults to N8N_ENCRYPTION_KEY)
         #[arg(long)]
@@ -430,6 +443,37 @@ enum DlqAction {
         live_postgres: bool,
 
         /// Emit full JSON replay outcome
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Purge Dead-Letter Queue entries by ID, status, workflow ID, or all
+    Purge {
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Tenant ID (defaults to 'default')
+        #[arg(long, default_value = "default")]
+        tenant: String,
+
+        /// Purge a specific DLQ entry ID
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Purge entries matching status (e.g. replayed | pending | replay_failed)
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Purge entries matching a specific workflow ID
+        #[arg(long)]
+        workflow_id: Option<String>,
+
+        /// Confirm purging all entries when no filter is supplied
+        #[arg(long)]
+        all: bool,
+
+        /// Emit JSON output
         #[arg(long)]
         json: bool,
     },
@@ -818,6 +862,7 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
     match action {
         DlqAction::List {
             db,
+            tenant,
             status,
             workflow_id,
             limit,
@@ -825,7 +870,12 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
         } => {
             let storage = Storage::open(&db).map_err(|e| e.to_string())?;
             let entries = storage
-                .list_dead_letters(status.as_deref(), workflow_id.as_deref(), limit)
+                .list_dead_letters_for_tenant(
+                    &tenant,
+                    status.as_deref(),
+                    workflow_id.as_deref(),
+                    limit,
+                )
                 .map_err(|e| e.to_string())?;
             if json {
                 let out = serde_json::to_string_pretty(&entries)
@@ -849,10 +899,10 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
             }
             Ok(())
         }
-        DlqAction::Show { id, db } => {
+        DlqAction::Inspect { id, db, tenant } => {
             let storage = Storage::open(&db).map_err(|e| e.to_string())?;
             let rec = storage
-                .get_dead_letter(&id)
+                .get_dead_letter_for_tenant(&tenant, &id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("dead-letter entry '{id}' not found"))?;
             let out = serde_json::to_string_pretty(&rec)
@@ -863,6 +913,7 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
         DlqAction::Replay {
             id,
             db,
+            tenant,
             encryption_key,
             from_failed_node,
             live_postgres,
@@ -877,7 +928,9 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
                     _ => None,
                 };
             let credentials = match cipher_opt {
-                Some(ref c) => storage.load_all_credentials(c).map_err(|e| e.to_string())?,
+                Some(ref c) => storage
+                    .load_all_credentials_for_tenant(&tenant, c)
+                    .map_err(|e| e.to_string())?,
                 None => std::collections::BTreeMap::new(),
             };
             let opts = ExecutionOptions {
@@ -886,12 +939,17 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
                 ..ExecutionOptions::default()
             };
             let outcome = storage
-                .replay_dead_letter(&id, None, &opts, from_failed_node)
+                .replay_dead_letter_for_tenant(&tenant, &id, None, &opts, from_failed_node)
                 .map_err(|e| e.to_string())?;
             if json {
                 let out = serde_json::to_string_pretty(&outcome)
                     .map_err(|e| format!("failed serializing replay outcome: {e}"))?;
                 println!("{out}");
+            } else if outcome.already_replayed {
+                println!(
+                    "DLQ '{}' already replayed (idempotent no-op) execution_id={} replay_count={}",
+                    outcome.dlq_id, outcome.execution_id, outcome.replay_count
+                );
             } else {
                 println!(
                     "DLQ '{}' replay status={} execution_id={} replay_count={}",
@@ -901,13 +959,48 @@ fn run_dlq(action: DlqAction) -> Result<(), String> {
                     eprintln!("replay error: {err}");
                 }
             }
-            if outcome.status == "replayed" {
+            if outcome.status == "replayed" || outcome.status == "already_replayed" {
                 Ok(())
             } else {
                 Err(outcome
                     .error_message
                     .unwrap_or_else(|| format!("DLQ replay '{id}' failed")))
             }
+        }
+        DlqAction::Purge {
+            db,
+            tenant,
+            id,
+            status,
+            workflow_id,
+            all,
+            json,
+        } => {
+            if id.is_none() && status.is_none() && workflow_id.is_none() && !all {
+                return Err(
+                    "dlq purge requires --id, --status, --workflow-id, or --all".to_string()
+                );
+            }
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let purged = storage
+                .purge_dead_letters_for_tenant(
+                    &tenant,
+                    status.as_deref(),
+                    workflow_id.as_deref(),
+                    id.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&serde_json::json!({
+                    "tenant": tenant,
+                    "purged": purged,
+                }))
+                .map_err(|e| format!("failed serializing purge result: {e}"))?;
+                println!("{out}");
+            } else {
+                println!("Purged {purged} Dead-Letter Queue entry(ies) from tenant '{tenant}'.");
+            }
+            Ok(())
         }
     }
 }

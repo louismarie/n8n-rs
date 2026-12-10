@@ -1,0 +1,49 @@
+{
+  "workflow": {
+    "id": "wf-200",
+    "name": "Bulkhead Queue",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "BriefWork",
+        "type": "n8n-nodes-base.wait",
+        "parameters": {
+          "resume": "timeInterval",
+          "amount": 25,
+          "unit": "milliseconds",
+          "bulkhead": {
+            "key": "bh-200",
+            "maxConcurrent": 1,
+            "acquireTimeoutMs": 600
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "BriefWork",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "resilience_scenario": {
+    "kind": "bulkhead_concurrent",
+    "concurrent_threads": 3,
+    "bulkhead_key": "bh-200",
+    "expected_peak_max": 1,
+    "expected_exact_succeeded": 3
+  }
+}

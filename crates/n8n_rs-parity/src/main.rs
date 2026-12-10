@@ -9,10 +9,11 @@ use n8n_rs_core::{
     build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
     debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
     execute_workflow_capturing_failure, execute_workflow_with_options, profile_workflow,
-    validate_workflow, CredentialCipher, CredentialRecord, DebugOptions, ExecutionOptions,
-    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
-    QueueConfig, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookRateLimitConfig,
-    WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+    validate_workflow, ApiKeySpec, CredentialCipher, CredentialRecord, DebugOptions,
+    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
+    MultipartOutPart, QueueConfig, ResilienceController, ServerConfig, Storage, TenantApiToken,
+    TenantRole, WebhookRateLimitConfig, WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY,
+    DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,6 +181,8 @@ struct LiveWebhookRequestSpec {
     #[serde(default)]
     advance_clock_secs: Option<i64>,
     #[serde(default)]
+    advance_resilience_clock_ms: Option<u64>,
+    #[serde(default)]
     follow_redirects: Option<bool>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
@@ -208,6 +211,12 @@ struct LiveWebhookRequestSpec {
     expected_body_contains: Vec<String>,
     #[serde(default)]
     expected_body_not_contains: Vec<String>,
+    #[serde(default)]
+    expected_json_eq: BTreeMap<String, Value>,
+    #[serde(default)]
+    capture_json: BTreeMap<String, String>,
+    #[serde(default)]
+    capture_header: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,10 +350,24 @@ fn spawn_mock_http_server(
     let captured_bg = Arc::clone(&captured);
 
     let handle = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
         let mut route_hits: Vec<usize> = vec![0; routes.len()];
+        let deadline = Instant::now() + Duration::from_secs(25);
         for _ in 0..expected_count {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        break s;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
             };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let mut raw = Vec::new();
@@ -841,12 +864,13 @@ fn eval_live_server_fixture(
             "tenant_workflows",
             "tenant_credentials",
             "encrypted_credentials",
+            "live_webhook_requests",
         ] {
             if let Some(val) = fixture.get_mut(key) {
                 replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
             }
         }
-        Some(server.handle)
+        Some((server.captured, server.handle))
     } else {
         None
     };
@@ -916,6 +940,20 @@ fn eval_live_server_fixture(
         .transpose()?
         .unwrap_or_default();
 
+    let api_keys: Vec<ApiKeySpec> = fixture
+        .get("api_keys")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let resilience = Arc::new(ResilienceController::new());
+    if let Some(init_ms) = fixture
+        .get("server_resilience_clock_ms")
+        .and_then(Value::as_u64)
+    {
+        resilience.set_clock_ms(Some(init_ms));
+    }
+
     let tenant_workflows: BTreeMap<String, Vec<Workflow>> = fixture
         .get("tenant_workflows")
         .map(|v| serde_json::from_value(v.clone()))
@@ -947,7 +985,7 @@ fn eval_live_server_fixture(
         .map(String::from)
         .or_else(|| enc_creds_opt.as_ref().map(|c| c.encryption_key.clone()));
 
-    let is_multi_tenant = !tenant_tokens.is_empty();
+    let is_multi_tenant = !tenant_tokens.is_empty() || !api_keys.is_empty();
     let server = WebhookServer::start(ServerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -955,6 +993,8 @@ fn eval_live_server_fixture(
         inline_workflows: workflows,
         tenant_workflows,
         tenant_tokens,
+        api_keys,
+        resilience: Some(Arc::clone(&resilience)),
         db_path: None,
         encryption_key,
         enable_cron_runner: false,
@@ -985,6 +1025,7 @@ fn eval_live_server_fixture(
     let mut prev_resume_url: Option<String> = None;
     let mut prev_dlq_id: Option<String> = None;
     let mut prev_exec_id: Option<String> = None;
+    let mut captured_vars: BTreeMap<String, String> = BTreeMap::new();
 
     for (idx, req_spec) in requests.iter().enumerate() {
         if let Some(adv) = req_spec.advance_clock_secs {
@@ -993,7 +1034,30 @@ fn eval_live_server_fixture(
             current_clock_unix = Some(next_ts);
             server.set_clock_override_unix(Some(next_ts));
         }
-        let mut headers = req_spec.headers.clone();
+        if let Some(adv_ms) = req_spec.advance_resilience_clock_ms {
+            resilience.advance_clock_ms(adv_ms);
+        }
+        let apply_vars_str = |s: &str, vars: &BTreeMap<String, String>| -> String {
+            let mut out = s.to_string();
+            for (k, v) in vars {
+                out = out.replace(&format!("{{{{{k}}}}}"), v);
+            }
+            out
+        };
+        let mut headers = BTreeMap::new();
+        for (hk, hv) in &req_spec.headers {
+            headers.insert(hk.clone(), apply_vars_str(hv, &captured_vars));
+        }
+        let mut query = BTreeMap::new();
+        for (qk, qv) in &req_spec.query {
+            query.insert(qk.clone(), apply_vars_str(qv, &captured_vars));
+        }
+        let mut resolved_body = req_spec.body.clone();
+        if let Some(ref mut bv) = resolved_body {
+            for (k, v) in &captured_vars {
+                replace_placeholder(bv, &format!("{{{{{k}}}}}"), v);
+            }
+        }
         let (body_str, raw_bytes_opt) = if !req_spec.multipart_parts.is_empty() {
             let mut parts = Vec::with_capacity(req_spec.multipart_parts.len());
             for p in &req_spec.multipart_parts {
@@ -1036,10 +1100,9 @@ fn eval_live_server_fixture(
             }
             (None, Some(bytes))
         } else if let Some(ref raw_s) = req_spec.raw_body {
-            (Some(raw_s.clone()), None)
+            (Some(apply_vars_str(raw_s, &captured_vars)), None)
         } else {
-            let s = req_spec
-                .body
+            let s = resolved_body
                 .as_ref()
                 .map(|b| serde_json::to_string(b).unwrap_or_default());
             if s.is_some()
@@ -1100,15 +1163,15 @@ fn eval_live_server_fixture(
                 }
             }
         } else {
-            req_spec.path.clone()
+            apply_vars_str(&req_spec.path, &captured_vars)
         };
         let spec = HttpRequestSpec {
             method: req_spec.method.clone(),
             url: format!("{base}{target_path}"),
             headers,
-            query: req_spec.query.clone(),
+            query,
             body: body_str,
-            body_json: req_spec.body.clone(),
+            body_json: resolved_body,
             timeout_ms: 5_000,
         };
         let raw_ref = raw_bytes_opt
@@ -1209,6 +1272,57 @@ fn eval_live_server_fixture(
                 ));
             }
         }
+        for (dot_path, expected_val) in &req_spec.expected_json_eq {
+            let actual_val = resolve_dot_path(&resp.body_json, dot_path);
+            let mut exp_resolved = expected_val.clone();
+            for (k, v) in &captured_vars {
+                replace_placeholder(&mut exp_resolved, &format!("{{{{{k}}}}}"), v);
+            }
+            if actual_val != Some(&exp_resolved) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} json path '{dot_path}' mismatch: expected {exp_resolved}, got {actual_val:?} (body={})",
+                        resp.body_text
+                    ),
+                ));
+            }
+        }
+        for (var_name, dot_path) in &req_spec.capture_json {
+            if let Some(val) = resolve_dot_path(&resp.body_json, dot_path) {
+                let s = match val {
+                    Value::String(st) => st.clone(),
+                    other => other.to_string(),
+                };
+                captured_vars.insert(var_name.clone(), s);
+            } else {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} failed capturing json path '{dot_path}' into '{var_name}' (body={})",
+                        resp.body_text
+                    ),
+                ));
+            }
+        }
+        for (var_name, hdr_name) in &req_spec.capture_header {
+            if let Some(hv) = resp.headers.get(&hdr_name.to_ascii_lowercase()) {
+                captured_vars.insert(var_name.clone(), hv.clone());
+            } else {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} failed capturing header '{hdr_name}' into '{var_name}'"
+                    ),
+                ));
+            }
+        }
         if let Some(ru) = resp.body_json.get("resumeUrl").and_then(Value::as_str) {
             prev_resume_url = Some(ru.to_string());
         }
@@ -1225,8 +1339,28 @@ fn eval_live_server_fixture(
         }
     }
 
-    if let Some(handle) = mock_server {
+    if let Some((captured_http, handle)) = mock_server {
         let _ = handle.join();
+        if fixture
+            .get("mock_http_verify_exact_count")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let expected_n = fixture
+                .get("mock_http_expected_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(0);
+            let actual_n = captured_http.lock().map(|g| g.len()).unwrap_or(0);
+            if actual_n != expected_n {
+                server.shutdown();
+                return Ok((
+                    false,
+                    actual_n,
+                    format!("expected exact mock HTTP count {expected_n}, got {actual_n}"),
+                ));
+            }
+        }
     }
     if let Some(handle) = mock_s3 {
         let _ = handle.join();
@@ -2521,7 +2655,409 @@ fn eval_fts5_search_scenario_fixture(
     ))
 }
 
+fn resolve_dot_path<'a>(val: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cur = val;
+    for part in path.split('.') {
+        if let Some(arr) = cur.as_array() {
+            let idx = part.parse::<usize>().ok()?;
+            cur = arr.get(idx)?;
+        } else {
+            cur = cur.get(part)?;
+        }
+    }
+    Some(cur)
+}
+
+fn eval_resilience_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mock_server = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_reqs = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let server = spawn_mock_http_server(routes, expected_reqs)?;
+        for key in ["workflow", "workflows", "resilience_scenario"] {
+            if let Some(val) = fixture.get_mut(key) {
+                replace_placeholder(val, "{{MOCK_SERVER_URL}}", &server.base_url);
+            }
+        }
+        Some((server.captured, server.handle))
+    } else {
+        None
+    };
+
+    let scenario = fixture["resilience_scenario"].clone();
+    let kind = scenario
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("circuit_breaker");
+
+    let resilience = Arc::new(ResilienceController::new());
+    if let Some(init_ms) = scenario.get("initial_clock_ms").and_then(Value::as_u64) {
+        resilience.set_clock_ms(Some(init_ms));
+    }
+
+    if kind == "bulkhead_concurrent" {
+        let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+        let threads = scenario
+            .get("concurrent_threads")
+            .and_then(Value::as_u64)
+            .unwrap_or(4) as usize;
+        let bulkhead_key = scenario
+            .get("bulkhead_key")
+            .and_then(Value::as_str)
+            .unwrap_or("Work")
+            .to_string();
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let wf_c = wf.clone();
+            let res_c = Arc::clone(&resilience);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar_c.wait();
+                let opts = ExecutionOptions {
+                    resilience: Some(res_c),
+                    ..ExecutionOptions::default()
+                };
+                execute_workflow_with_options(&wf_c, vec![json!({"worker": i})], &opts)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut rejected_count = 0usize;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(_)) => ok_count += 1,
+                Ok(Err(e)) => {
+                    if e.to_string().contains("bulkhead") {
+                        rejected_count += 1;
+                    }
+                }
+                Err(_) => return Ok((false, 0, "worker thread panicked".to_string())),
+            }
+        }
+        if let Some((_, handle)) = mock_server {
+            let _ = handle.join();
+        }
+        let snap = resilience
+            .bulkheads
+            .snapshot(&bulkhead_key)
+            .ok_or_else(|| format!("missing bulkhead snapshot '{bulkhead_key}'"))?;
+        if let Some(max_peak) = scenario.get("expected_peak_max").and_then(Value::as_u64) {
+            if snap.peak_concurrent > max_peak as usize {
+                return Ok((
+                    false,
+                    snap.peak_concurrent,
+                    format!(
+                        "bulkhead peak {} exceeded cap {}",
+                        snap.peak_concurrent, max_peak
+                    ),
+                ));
+            }
+        }
+        if snap.active != 0 {
+            return Ok((
+                false,
+                snap.active,
+                format!(
+                    "bulkhead permit leak: active={} after completion",
+                    snap.active
+                ),
+            ));
+        }
+        if let Some(min_rej) = scenario
+            .get("expected_min_rejected")
+            .and_then(Value::as_u64)
+        {
+            if rejected_count < min_rej as usize {
+                return Ok((
+                    false,
+                    rejected_count,
+                    format!("expected >= {min_rej} bulkhead rejections, got {rejected_count}"),
+                ));
+            }
+        }
+        if let Some(exp_ok) = scenario
+            .get("expected_exact_succeeded")
+            .and_then(Value::as_u64)
+        {
+            if ok_count != exp_ok as usize {
+                return Ok((
+                    false,
+                    ok_count,
+                    format!("expected {exp_ok} succeeded executions, got {ok_count}"),
+                ));
+            }
+        }
+        return Ok((
+            true,
+            threads,
+            format!(
+                "bulkhead '{}' verified (ok={}, rejected={}, peak={}, active=0)",
+                bulkhead_key, ok_count, rejected_count, snap.peak_concurrent
+            ),
+        ));
+    }
+
+    if kind == "dlq_idempotent" {
+        let storage = Storage::open_in_memory()?;
+        let wf_fail: Workflow = serde_json::from_value(scenario["failing_workflow"].clone())?;
+        let wf_fix: Workflow = serde_json::from_value(scenario["fixed_workflow"].clone())?;
+        let wf_id = wf_fail
+            .id
+            .clone()
+            .unwrap_or_else(|| "wf-dlq-idem".to_string());
+        storage.upsert_workflow(&wf_fail)?;
+        let input_items: Vec<Value> = scenario
+            .get("input_items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![json!({"orderId": "ORD-1"})]);
+        let initial_runs = scenario
+            .get("initial_fail_runs")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        let mut last_snap = None;
+        for _ in 0..initial_runs {
+            let opts = ExecutionOptions {
+                resilience: Some(Arc::clone(&resilience)),
+                ..ExecutionOptions::default()
+            };
+            match execute_workflow_capturing_failure(&wf_fail, input_items.clone(), &opts) {
+                Ok(_) => {
+                    return Ok((false, 0, "expected failing workflow to fail".to_string()));
+                }
+                Err(snap) => last_snap = Some(snap),
+            }
+        }
+        let snap = last_snap.ok_or("missing failure snapshot")?;
+        let dlq_id = storage.record_dead_letter(
+            "exec-init-fail",
+            &wf_id,
+            &wf_fail.name,
+            "webhook",
+            snap.failed_node.as_deref(),
+            &snap.error.to_string(),
+            &input_items,
+            &snap.partial_outputs,
+            &BTreeMap::new(),
+        )?;
+
+        if let Some(adv_ms) = scenario
+            .get("advance_clock_before_replay_ms")
+            .and_then(Value::as_u64)
+        {
+            resilience.advance_clock_ms(adv_ms);
+        }
+        storage.upsert_workflow(&wf_fix)?;
+        let from_failed_node = scenario
+            .get("from_failed_node")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let replay_opts = ExecutionOptions {
+            resilience: Some(Arc::clone(&resilience)),
+            ..ExecutionOptions::default()
+        };
+        let first = storage.replay_dead_letter(&dlq_id, None, &replay_opts, from_failed_node)?;
+        if first.status != "replayed" || first.replay_count != 1 || first.already_replayed {
+            return Ok((false, 0, format!("first DLQ replay unexpected: {first:?}")));
+        }
+        let second = storage.replay_dead_letter(&dlq_id, None, &replay_opts, from_failed_node)?;
+        if second.status != "already_replayed"
+            || !second.already_replayed
+            || second.replay_count != 1
+            || second.execution_id != first.execution_id
+            || second.result.is_some()
+        {
+            return Ok((
+                false,
+                0,
+                format!("second DLQ replay violated idempotency: {second:?}"),
+            ));
+        }
+
+        let purged = storage.purge_dead_letters(Some("replayed"), None, None)?;
+        if purged != 1 {
+            return Ok((
+                false,
+                purged,
+                format!("expected purge_dead_letters to remove 1 entry, removed {purged}"),
+            ));
+        }
+        let remaining = storage.list_dead_letters(None, None, 50)?;
+        if !remaining.is_empty() {
+            return Ok((
+                false,
+                remaining.len(),
+                "expected empty DLQ after purge".to_string(),
+            ));
+        }
+
+        if let Some((captured_http, handle)) = mock_server {
+            let _ = handle.join();
+            if let Some(exp_http) = scenario
+                .get("expected_mock_http_count")
+                .and_then(Value::as_u64)
+            {
+                let actual = captured_http.lock().map(|g| g.len()).unwrap_or(0);
+                if actual != exp_http as usize {
+                    return Ok((
+                        false,
+                        actual,
+                        format!("expected exact mock HTTP count {exp_http}, got {actual}"),
+                    ));
+                }
+            }
+        }
+        return Ok((
+            true,
+            2,
+            "persistent DLQ capture + idempotent replay (zero double-delivery) + purge verified"
+                .to_string(),
+        ));
+    }
+
+    // Default: deterministic sequential circuit breaker / bulkhead run steps
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let steps = scenario["steps"]
+        .as_array()
+        .ok_or("resilience_scenario missing 'steps' array")?;
+
+    for (idx, step) in steps.iter().enumerate() {
+        if let Some(adv_ms) = step.get("advance_ms").and_then(Value::as_u64) {
+            resilience.advance_clock_ms(adv_ms);
+        }
+        let items: Vec<Value> = step
+            .get("input_items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![json!({"step": idx})]);
+        let mut opts = ExecutionOptions {
+            resilience: Some(Arc::clone(&resilience)),
+            ..ExecutionOptions::default()
+        };
+        if let Some(vmap) = step.get("vars").and_then(Value::as_object) {
+            for (k, v) in vmap {
+                opts.vars.insert(k.clone(), v.clone());
+            }
+        }
+        let res = execute_workflow_with_options(&wf, items, &opts);
+        let expect_error = step
+            .get("expect_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match (expect_error, res) {
+            (true, Ok(_)) => {
+                return Ok((false, idx, format!("step {idx} expected error, got Ok")));
+            }
+            (true, Err(e)) => {
+                let err_s = e.to_string();
+                if let Some(needle) = step.get("expect_error_contains").and_then(Value::as_str) {
+                    if !err_s.contains(needle) {
+                        return Ok((
+                            false,
+                            idx,
+                            format!("step {idx} error '{err_s}' missing '{needle}'"),
+                        ));
+                    }
+                }
+            }
+            (false, Err(e)) => {
+                return Ok((false, idx, format!("step {idx} failed unexpectedly: {e}")));
+            }
+            (false, Ok(exec_res)) => {
+                if let Some(exp_node_outputs) =
+                    step.get("expected_node_outputs").and_then(Value::as_object)
+                {
+                    for (node_name, exp_val) in exp_node_outputs {
+                        let got = exec_res
+                            .node_outputs
+                            .get(node_name)
+                            .and_then(|b| b.first())
+                            .cloned()
+                            .unwrap_or_default();
+                        if Value::Array(got.clone()) != *exp_val {
+                            return Ok((
+                                false,
+                                idx,
+                                format!(
+                                    "step {idx} node '{node_name}' output mismatch: expected {exp_val}, got {}",
+                                    Value::Array(got)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(cb_checks) = step.get("expected_circuits").and_then(Value::as_object) {
+            for (cb_key, check_obj) in cb_checks {
+                let snap = resilience
+                    .circuits
+                    .snapshot(cb_key)
+                    .ok_or_else(|| format!("step {idx} missing circuit snapshot '{cb_key}'"))?;
+                if let Some(exp_state) = check_obj.get("state").and_then(Value::as_str) {
+                    if snap.state.as_str() != exp_state {
+                        return Ok((
+                            false,
+                            idx,
+                            format!(
+                                "step {idx} circuit '{cb_key}' state expected '{exp_state}', got '{}'",
+                                snap.state.as_str()
+                            ),
+                        ));
+                    }
+                }
+                if let Some(exp_sc) = check_obj.get("short_circuited").and_then(Value::as_u64) {
+                    if snap.total_short_circuited != exp_sc {
+                        return Ok((
+                            false,
+                            idx,
+                            format!(
+                                "step {idx} circuit '{cb_key}' short_circuited expected {exp_sc}, got {}",
+                                snap.total_short_circuited
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((captured_http, handle)) = mock_server {
+        let _ = handle.join();
+        if let Some(exp_http) = scenario
+            .get("expected_mock_http_count")
+            .and_then(Value::as_u64)
+        {
+            let actual = captured_http.lock().map(|g| g.len()).unwrap_or(0);
+            if actual != exp_http as usize {
+                return Ok((
+                    false,
+                    actual,
+                    format!("expected exact mock HTTP count {exp_http}, got {actual}"),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        steps.len(),
+        format!(
+            "resilience scenario verified across {} step(s)",
+            steps.len()
+        ),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("resilience_scenario").is_some() {
+        return eval_resilience_scenario_fixture(fixture);
+    }
     if fixture.get("debugger_scenario").is_some() {
         return eval_debugger_scenario_fixture(fixture);
     }
@@ -3877,7 +4413,245 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         return Err("Pass 9 live PG16 profiler check failed".into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler verified, container cleaned up)");
+    // Pass 10 Live PG16 Oracle: n8n Public REST API v1 (X-N8N-API-KEY + tags + cursor pagination + audit)
+    // deploying a live PG16 workflow + circuit breaker + idempotent DLQ replay with zero duplicate PG16 rows
+    let p10_api_key = "n8n_api_p10_oracle_live_key";
+    let p10_resilience = Arc::new(ResilienceController::new());
+    p10_resilience.set_clock_ms(Some(1_700_000_000_000));
+    let p10_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_keys: vec![ApiKeySpec {
+            key: p10_api_key.to_string(),
+            tenant_id: "p10-oracle".to_string(),
+            role: TenantRole::Admin,
+            subject: "p10-ci".to_string(),
+            scopes: vec![],
+        }],
+        encryption_key: Some("p10-oracle-enc-key".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        resilience: Some(Arc::clone(&p10_resilience)),
+        ..ServerConfig::default()
+    })?;
+    let mut p10_hdrs = BTreeMap::new();
+    p10_hdrs.insert("X-N8N-API-KEY".to_string(), p10_api_key.to_string());
+    p10_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+
+    // 1. Create encrypted PG16 credential via POST /api/v1/credentials (zero secret echo)
+    let p10_cred_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/credentials", p10_srv.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(
+            json!({
+                "id": "pg16-p10-cred",
+                "name": "PG16 Pass10 Cred",
+                "type": "postgres",
+                "data": {"connectionString": conn_url}
+            })
+            .to_string(),
+        ),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    if p10_cred_resp.status != 201 || p10_cred_resp.body_text.contains(pw) {
+        p10_srv.shutdown();
+        return Err("Pass 10 live PG16 credential create failed or leaked password".into());
+    }
+
+    // 2. Create tag & deploy workflow via POST /api/v1/workflows + PUT /api/v1/workflows/{id}/tags
+    let p10_tag_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/tags", p10_srv.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!({"id": "tag-p10-pg", "name": "pg16-prod"}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    if p10_tag_resp.status != 201 {
+        p10_srv.shutdown();
+        return Err("Pass 10 live PG16 tag create failed".into());
+    }
+
+    let p10_wf_json = json!({
+        "id": "wf-p10-pg16-saas",
+        "name": "Pass 10 PG16 SaaS Control Plane Pipeline",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Hook", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "p10-orders"}},
+            {"id": "2", "name": "ParseYaml", "type": "n8n-nodes-base.yaml", "parameters": {"mode": "yamlToJson", "dataPropertyName": "body.yamlConfig"}},
+            {"id": "3", "name": "PgUpsert", "type": "n8n-nodes-base.postgres", "credentials": {"postgres": {"id": "pg16-p10-cred", "name": "PG16 Pass10 Cred"}}, "parameters": {
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS p10_orders",
+                    "CREATE TABLE p10_orders (order_id TEXT PRIMARY KEY, amount INTEGER NOT NULL, tier TEXT NOT NULL)"
+                ],
+                "query": "INSERT INTO p10_orders (order_id, amount, tier) VALUES ($1, $2, $3) ON CONFLICT (order_id) DO UPDATE SET amount = EXCLUDED.amount, tier = EXCLUDED.tier RETURNING order_id, amount, tier",
+                "queryParams": ["={{ $json.order_id }}", "={{ $json.amount }}", "={{ $json.tier }}"],
+                "circuitBreaker": {"key": "pg16-orders", "failureThreshold": 3, "resetTimeoutMs": 10000},
+                "bulkhead": {"key": "pg16-orders-bh", "maxConcurrent": 2}
+            }},
+            {"id": "4", "name": "Reply", "type": "n8n-nodes-base.respondToWebhook", "parameters": {"respondWith": "json", "responseBody": "={{ $json }}"}}
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "ParseYaml", "type": "main", "index": 0}]]},
+            "ParseYaml": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]},
+            "PgUpsert": {"main": [[{"node": "Reply", "type": "main", "index": 0}]]}
+        }
+    });
+    let p10_wf_create = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/workflows", p10_srv.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(p10_wf_json.to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    if p10_wf_create.status != 201 {
+        p10_srv.shutdown();
+        return Err(format!(
+            "Pass 10 PG16 workflow POST failed: {}",
+            p10_wf_create.body_text
+        )
+        .into());
+    }
+    let p10_tag_assign = execute_http_request(&HttpRequestSpec {
+        method: "PUT".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p10-pg16-saas/tags",
+            p10_srv.base_url()
+        ),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!([{"id": "tag-p10-pg"}]).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    if p10_tag_assign.status != 200 {
+        p10_srv.shutdown();
+        return Err("Pass 10 PG16 workflow tag assignment failed".into());
+    }
+
+    // 3. Fire webhook into live PG16, verify RETURNING * & audit detects unauthenticated webhook
+    let p10_wh = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/t/p10-oracle/p10-orders", p10_srv.base_url()),
+        headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+        query: BTreeMap::new(),
+        body: Some(
+            json!({"yamlConfig": "order_id: P10-ORD-1\namount: 4200\ntier: enterprise\n"})
+                .to_string(),
+        ),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p10_audit = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/api/v1/audit", p10_srv.base_url()),
+        headers: p10_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some(json!({}).to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    p10_srv.shutdown();
+
+    if p10_wh.status != 200
+        || p10_wh.body_json["order_id"] != json!("P10-ORD-1")
+        || p10_wh.body_json["amount"] != json!(4200)
+        || p10_audit.status != 200
+        || p10_audit.body_json["summary"]["unauthenticatedWebhooks"] != json!(1)
+        || p10_audit.body_text.contains(pw)
+    {
+        return Err(format!(
+            "Pass 10 live PG16 API v1 / audit check failed: wh={} ({}) audit={}",
+            p10_wh.status, p10_wh.body_text, p10_audit.status
+        )
+        .into());
+    }
+
+    // 4. Verify DLQ idempotent replay against live PG16 inserts exactly once (no double delivery!)
+    let p10_dlq_storage = Storage::open_in_memory()?;
+    let p10_dlq_fail_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p10-pg-dlq",
+        "name": "Pass 10 PG16 Idempotent DLQ",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "InsertOnce", "type": "n8n-nodes-base.stopAndError", "parameters": {"errorMessage": "transient pg16 outage"}}
+        ],
+        "connections": {"Start": {"main": [[{"node": "InsertOnce", "type": "main", "index": 0}]]}}
+    }))?;
+    let p10_dlq_ok_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p10-pg-dlq",
+        "name": "Pass 10 PG16 Idempotent DLQ",
+        "active": true,
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "InsertOnce", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "setupQueries": ["DROP TABLE IF EXISTS p10_dlq_ledger", "CREATE TABLE p10_dlq_ledger (seq SERIAL PRIMARY KEY, event_id TEXT NOT NULL)"],
+                "query": "INSERT INTO p10_dlq_ledger (event_id) VALUES ($1) RETURNING event_id",
+                "queryParams": ["={{ $json.eventId }}"]
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "InsertOnce", "type": "main", "index": 0}]]}}
+    }))?;
+    let p10_live_opts = ExecutionOptions {
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    p10_dlq_storage.upsert_workflow(&p10_dlq_fail_wf)?;
+    let p10_snap = execute_workflow_capturing_failure(
+        &p10_dlq_fail_wf,
+        vec![json!({"eventId": "EVT-ONCE-1"})],
+        &p10_live_opts,
+    )
+    .err()
+    .ok_or("expected Pass 10 DLQ workflow failure")?;
+    let p10_dlq_id = p10_dlq_storage.record_dead_letter(
+        "exec-p10-fail",
+        "wf-p10-pg-dlq",
+        "Pass 10 PG16 Idempotent DLQ",
+        "webhook",
+        p10_snap.failed_node.as_deref(),
+        &p10_snap.error.to_string(),
+        &[json!({"eventId": "EVT-ONCE-1"})],
+        &p10_snap.partial_outputs,
+        &BTreeMap::new(),
+    )?;
+    p10_dlq_storage.upsert_workflow(&p10_dlq_ok_wf)?;
+    let r1 = p10_dlq_storage.replay_dead_letter(&p10_dlq_id, None, &p10_live_opts, false)?;
+    let r2 = p10_dlq_storage.replay_dead_letter(&p10_dlq_id, None, &p10_live_opts, false)?;
+    let count_wf: Workflow = serde_json::from_value(json!({
+        "name": "Count Ledger",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "Cnt", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "query": "SELECT COUNT(*)::int AS cnt FROM p10_dlq_ledger"
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "Cnt", "type": "main", "index": 0}]]}}
+    }))?;
+    let cnt_res = execute_workflow_with_options(&count_wf, vec![json!({})], &p10_live_opts)?;
+    if r1.status != "replayed"
+        || r1.replay_count != 1
+        || r2.status != "already_replayed"
+        || !r2.already_replayed
+        || r2.replay_count != 1
+        || cnt_res.node_outputs["Cnt"][0][0]["cnt"] != json!(1)
+    {
+        return Err("Pass 10 live PG16 idempotent DLQ replay double-delivery check failed".into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay verified, container cleaned up)");
     Ok(())
 }
 

@@ -8,6 +8,7 @@ use crate::nodes_ai::InMemoryVectorStore;
 use crate::nodes_ext::{WaitResumeToken, WebhookResponseSpec};
 use crate::nodes_pass3::{RecordedEmail, SqlConnectionPool};
 use crate::oauth2::OAuth2RuntimeState;
+use crate::resilience::ResilienceController;
 use crate::storage::{
     redact_credential_secrets, CredentialCipher, CredentialRecord, DEFAULT_TENANT_ID,
 };
@@ -16,6 +17,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_VALUE_DEPTH: usize = 64;
@@ -51,6 +53,8 @@ pub struct ExecutionOptions {
     pub credential_cipher: Option<CredentialCipher>,
     /// Workspace tenant ID used when persisting rotated OAuth2 credentials.
     pub credential_tenant_id: String,
+    /// Optional shared Circuit Breaker & Bulkhead resilience controller.
+    pub resilience: Option<Arc<ResilienceController>>,
 }
 
 impl Default for ExecutionOptions {
@@ -81,6 +85,7 @@ impl Default for ExecutionOptions {
             credential_store_path: None,
             credential_cipher: None,
             credential_tenant_id: DEFAULT_TENANT_ID.to_string(),
+            resilience: None,
         }
     }
 }
@@ -463,6 +468,9 @@ fn execute_workflow_internal(
     };
     let sql_pool = SqlConnectionPool::new();
     let vector_store = InMemoryVectorStore::new();
+    let local_resilience = ResilienceController::new();
+    let active_resilience: &ResilienceController =
+        options.resilience.as_deref().unwrap_or(&local_resilience);
 
     let mut pending_inputs: BTreeMap<String, BTreeMap<usize, Vec<Value>>> = BTreeMap::new();
     let mut ready_queue: VecDeque<String> = VecDeque::new();
@@ -1052,48 +1060,112 @@ fn execute_workflow_internal(
             }
         }
 
-        // 5. Execute built-in node (with node-level retry/backoff for non-HTTP nodes)
-        let max_node_tries = if node.retry_on_fail && node.node_type != "n8n-nodes-base.httpRequest"
-        {
-            node.max_tries.unwrap_or(3).clamp(1, 10)
-        } else {
-            1
-        };
-        let node_base_wait = node.wait_between_tries.unwrap_or(1000).min(10_000);
-        let mut exec_res = execute_builtin_node_with_runtime(
-            node,
-            &inputs,
-            &node_outputs,
-            options,
-            Some(&runtime_meta),
-            &sql_pool,
-            &vector_store,
-            Some(&oauth2_state),
+        // 5. Execute built-in node (with optional Bulkhead + Circuit Breaker + node-level retry/backoff)
+        let bh_cfg = active_resilience.effective_bulkhead(node);
+        let cb_cfg = active_resilience.effective_circuit_breaker(node);
+        let now_ms_for_cb = active_resilience.now_ms(
+            options
+                .now_override
+                .map(|dt| dt.timestamp_millis().max(0) as u64),
         );
-        for attempt in 1..max_node_tries {
-            match &exec_res {
-                Ok(_) => break,
-                Err(e) if is_guard_error(e) => break,
-                Err(_) => {
-                    let delay_ms = node_base_wait
-                        .saturating_mul(1u64 << (attempt - 1).min(10))
-                        .min(30_000);
-                    if delay_ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+
+        let bh_guard_res = match bh_cfg {
+            Some(ref cfg) => {
+                let key = cfg.key.as_deref().unwrap_or(&node.name);
+                active_resilience
+                    .bulkheads
+                    .acquire(key, &node.name, cfg)
+                    .map(Some)
+            }
+            None => Ok(None),
+        };
+
+        let exec_res = match bh_guard_res {
+            Err(bh_err) => Err(bh_err),
+            Ok(_bh_guard) => {
+                let cb_admitted = match cb_cfg {
+                    Some(ref cfg) => {
+                        let key = cfg.key.as_deref().unwrap_or(&node.name);
+                        active_resilience
+                            .circuits
+                            .allow(key, &node.name, cfg, now_ms_for_cb)
+                            .map(|_| Some(key.to_string()))
                     }
-                    exec_res = execute_builtin_node_with_runtime(
-                        node,
-                        &inputs,
-                        &node_outputs,
-                        options,
-                        Some(&runtime_meta),
-                        &sql_pool,
-                        &vector_store,
-                        Some(&oauth2_state),
-                    );
+                    None => Ok(None),
+                };
+
+                match cb_admitted {
+                    Err(cb_err) => Err(cb_err),
+                    Ok(cb_key_opt) => {
+                        let max_node_tries = if node.retry_on_fail
+                            && node.node_type != "n8n-nodes-base.httpRequest"
+                        {
+                            node.max_tries.unwrap_or(3).clamp(1, 10)
+                        } else {
+                            1
+                        };
+                        let node_base_wait = node.wait_between_tries.unwrap_or(1000).min(10_000);
+                        let mut attempt_res = execute_builtin_node_with_runtime(
+                            node,
+                            &inputs,
+                            &node_outputs,
+                            options,
+                            Some(&runtime_meta),
+                            &sql_pool,
+                            &vector_store,
+                            Some(&oauth2_state),
+                        );
+                        for attempt in 1..max_node_tries {
+                            match &attempt_res {
+                                Ok(_) => break,
+                                Err(e) if is_guard_error(e) => break,
+                                Err(_) => {
+                                    let delay_ms = node_base_wait
+                                        .saturating_mul(1u64 << (attempt - 1).min(10))
+                                        .min(30_000);
+                                    if delay_ms > 0 {
+                                        std::thread::sleep(std::time::Duration::from_millis(
+                                            delay_ms,
+                                        ));
+                                    }
+                                    attempt_res = execute_builtin_node_with_runtime(
+                                        node,
+                                        &inputs,
+                                        &node_outputs,
+                                        options,
+                                        Some(&runtime_meta),
+                                        &sql_pool,
+                                        &vector_store,
+                                        Some(&oauth2_state),
+                                    );
+                                }
+                            }
+                        }
+
+                        if let (Some(ref cfg), Some(ref cb_key)) = (&cb_cfg, &cb_key_opt) {
+                            let failed_call = match &attempt_res {
+                                Err(_) => true,
+                                Ok(outcome) => !outcome.errors.is_empty(),
+                            };
+                            if failed_call {
+                                active_resilience.circuits.record_failure(
+                                    cb_key,
+                                    cfg,
+                                    now_ms_for_cb,
+                                );
+                            } else {
+                                active_resilience.circuits.record_success(
+                                    cb_key,
+                                    cfg,
+                                    now_ms_for_cb,
+                                );
+                            }
+                        }
+                        attempt_res
+                    }
                 }
             }
-        }
+        };
         let duration_us = node_t0.elapsed().as_micros() as u64;
 
         match exec_res {

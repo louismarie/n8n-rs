@@ -1,0 +1,176 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/pay202",
+      "status": 200,
+      "body": {
+        "charged": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "resilience_scenario": {
+    "kind": "dlq_idempotent",
+    "initial_clock_ms": 600000,
+    "initial_fail_runs": 2,
+    "advance_clock_before_replay_ms": 15000,
+    "from_failed_node": true,
+    "expected_mock_http_count": 1,
+    "input_items": [
+      {
+        "invoiceId": "INV-202",
+        "amount": 550
+      }
+    ],
+    "failing_workflow": {
+      "id": "wf-202",
+      "name": "Circuit+DLQ Recovery",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Start",
+          "type": "n8n-nodes-base.manualTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "Prepare",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "assignments": {
+              "assignments": [
+                {
+                  "id": "a1",
+                  "name": "inv",
+                  "value": "={{ $json.invoiceId }}",
+                  "type": "string"
+                },
+                {
+                  "id": "a2",
+                  "name": "cents",
+                  "value": "={{ $json.amount * 100 }}",
+                  "type": "number"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "3",
+          "name": "Charge",
+          "type": "n8n-nodes-base.stopAndError",
+          "parameters": {
+            "errorMessage": "gateway 503",
+            "circuitBreaker": {
+              "key": "cb-202",
+              "failureThreshold": 1,
+              "resetTimeoutMs": 10000
+            }
+          }
+        }
+      ],
+      "connections": {
+        "Start": {
+          "main": [
+            [
+              {
+                "node": "Prepare",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        },
+        "Prepare": {
+          "main": [
+            [
+              {
+                "node": "Charge",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "fixed_workflow": {
+      "id": "wf-202",
+      "name": "Circuit+DLQ Recovery",
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Start",
+          "type": "n8n-nodes-base.manualTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "Prepare",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "keepOnlySet": true,
+            "assignments": {
+              "assignments": [
+                {
+                  "id": "a1",
+                  "name": "inv",
+                  "value": "={{ $json.invoiceId }}",
+                  "type": "string"
+                },
+                {
+                  "id": "a2",
+                  "name": "cents",
+                  "value": "={{ $json.amount * 100 }}",
+                  "type": "number"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "3",
+          "name": "Charge",
+          "type": "n8n-nodes-base.httpRequest",
+          "parameters": {
+            "method": "POST",
+            "url": "{{MOCK_SERVER_URL}}/pay202",
+            "sendBody": true,
+            "jsonBody": "={{ { inv: $json.inv, cents: $json.cents } }}",
+            "circuitBreaker": {
+              "key": "cb-202",
+              "failureThreshold": 1,
+              "resetTimeoutMs": 10000
+            }
+          }
+        }
+      ],
+      "connections": {
+        "Start": {
+          "main": [
+            [
+              {
+                "node": "Prepare",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        },
+        "Prepare": {
+          "main": [
+            [
+              {
+                "node": "Charge",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    }
+  }
+}
