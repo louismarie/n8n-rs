@@ -1,0 +1,100 @@
+{
+  "workflow": {
+    "id": "wf-e2e-rl-dlq-metrics",
+    "name": "E2E Rate-Limited Webhook + DLQ Replay + Metrics",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "ops/orders",
+          "rateLimit": {"capacity": 2, "windowSeconds": 120}
+        }
+      },
+      {
+        "id": "2",
+        "name": "CheckHealth",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $vars.dbUp || $json.body.fastPath }}", "rightValue": true, "operator": {"type": "boolean", "operation": "equals"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FailDb",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {"errorMessage": "database connection refused"}
+      },
+      {
+        "id": "4",
+        "name": "Confirm",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { orderId: $json.body.orderId, ok: true } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {"main": [[{"node": "CheckHealth", "type": "main", "index": 0}]]},
+      "CheckHealth": {
+        "main": [
+          [{"node": "Confirm", "type": "main", "index": 0}],
+          [{"node": "FailDb", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/ops/orders",
+      "body": {"orderId": "ORD-1", "fastPath": true},
+      "expected_status": 200,
+      "expected_body": {"orderId": "ORD-1", "ok": true}
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/ops/orders",
+      "headers": {"Authorization": "Bearer top_secret_ops_key_99"},
+      "body": {"orderId": "ORD-2", "fastPath": false},
+      "expected_status": 500,
+      "expected_headers_present": ["x-dlq-id"],
+      "expected_body_contains": ["dlqId"]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/ops/orders",
+      "body": {"orderId": "ORD-3", "fastPath": true},
+      "expected_status": 429,
+      "expected_headers_present": ["retry-after"],
+      "expected_body_contains": ["Too Many Requests"]
+    },
+    {
+      "method": "POST",
+      "use_prev_dlq_replay_url": true,
+      "body": {"fromFailedNode": false, "vars": {"dbUp": true}},
+      "expected_status": 200,
+      "expected_body_contains": ["\"status\":\"replayed\"", "ORD-2"],
+      "expected_body_not_contains": ["top_secret_ops_key_99"]
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"429\"} 1",
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/api/v1/dlq/:id/replay\",status=\"200\"} 1"
+      ]
+    }
+  ],
+  "expected_persisted_executions": 3
+}

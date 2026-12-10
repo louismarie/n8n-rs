@@ -16,9 +16,8 @@ use crate::nodes_ai::{
     InMemoryVectorStore,
 };
 use crate::nodes_ext::{
-    exec_compare_datasets, exec_crypto, exec_csv_node, exec_date_time, exec_html,
-    exec_respond_to_webhook, exec_schedule_trigger, exec_wait, exec_xml, WaitResumeToken,
-    WebhookResponseSpec,
+    exec_compare_datasets, exec_crypto, exec_date_time, exec_html, exec_respond_to_webhook,
+    exec_schedule_trigger, exec_wait, exec_xml, WaitResumeToken, WebhookResponseSpec,
 };
 use crate::nodes_integrations::{exec_aws_s3, exec_github, exec_redis, exec_slack, exec_stripe};
 use crate::nodes_pass3::{
@@ -26,6 +25,7 @@ use crate::nodes_pass3::{
     exec_move_binary_data, exec_rename_keys, exec_sql_node, exec_summarize, read_binary_entry,
     RecordedEmail, SqlConnectionPool,
 };
+use crate::nodes_pass7::{exec_rss_feed_read, exec_spreadsheet_node};
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::workflow::{OnErrorMode, WorkflowNode};
 use base64::Engine as _;
@@ -153,8 +153,17 @@ pub(crate) fn execute_builtin_node_with_runtime(
         "n8n-nodes-base.html" => exec_html(node, &primary_items, node_outputs, meta),
         "n8n-nodes-base.xml" => exec_xml(node, &primary_items),
         "n8n-nodes-base.spreadsheetFile" | "n8n-nodes-base.extractFromFile" => {
-            exec_csv_node(node, &primary_items, max_items)
+            exec_spreadsheet_node(node, &primary_items, max_items)
         }
+        "n8n-nodes-base.rssFeedRead" | "n8n-nodes-base.rssFeed" => exec_rss_feed_read(
+            node,
+            &primary_items,
+            node_outputs,
+            meta,
+            &options.credentials,
+            &options.http_security_policy,
+            max_items,
+        ),
         "n8n-nodes-base.convertToFile" => exec_convert_to_file(node, &primary_items),
         "n8n-nodes-base.moveBinaryData" => exec_move_binary_data(node, &primary_items),
         "n8n-nodes-base.compression" => exec_compression(node, &primary_items),

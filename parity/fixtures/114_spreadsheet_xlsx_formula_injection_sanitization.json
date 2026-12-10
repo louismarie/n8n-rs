@@ -1,0 +1,65 @@
+{
+  "workflow": {
+    "name": "SpreadsheetFile Formula-Injection-Safe XLSX & CSV Export",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "SafeXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "sanitizeFormulas": true,
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ReadBackXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx",
+          "binaryPropertyName": "data"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SafeCsv",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "sanitizeFormulas": true,
+          "dataPropertyName": "csvOut"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "SafeXlsx", "type": "main", "index": 0},
+          {"node": "SafeCsv", "type": "main", "index": 0}
+        ]]
+      },
+      "SafeXlsx": {"main": [[{"node": "ReadBackXlsx", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"note": "=CMD|' /C calc'!A0", "tag": "+1+1", "user": "alice"},
+    {"note": "@SUM(A1:A9)", "tag": "-2+3", "user": "bob"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReadBackXlsx": [[
+        {"note": "'=CMD|' /C calc'!A0", "tag": "'+1+1", "user": "alice"},
+        {"note": "'@SUM(A1:A9)", "tag": "'-2+3", "user": "bob"}
+      ]],
+      "SafeCsv": [[
+        {
+          "csvOut": "note,tag,user\n'=CMD|' /C calc'!A0,'+1+1,alice\n'@SUM(A1:A9),'-2+3,bob"
+        }
+      ]]
+    }
+  }
+}

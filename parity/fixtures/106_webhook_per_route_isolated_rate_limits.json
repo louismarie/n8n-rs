@@ -1,0 +1,93 @@
+{
+  "workflows": [
+    {
+      "id": "wf-rl-route-a",
+      "name": "Route A Strict Limit",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "HookA",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "rl/route-a",
+            "rateLimit": {"capacity": 1, "refillPerSec": 0.01}
+          }
+        },
+        {
+          "id": "2",
+          "name": "RespA",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ { route: 'A', ok: true } }}"
+          }
+        }
+      ],
+      "connections": {
+        "HookA": {"main": [[{"node": "RespA", "type": "main", "index": 0}]]}
+      }
+    },
+    {
+      "id": "wf-rl-route-b",
+      "name": "Route B Independent Limit",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "HookB",
+          "type": "n8n-nodes-base.webhook",
+          "parameters": {
+            "httpMethod": "POST",
+            "path": "rl/route-b",
+            "rateLimit": {"capacity": 2, "refillPerSec": 0.01}
+          }
+        },
+        {
+          "id": "2",
+          "name": "RespB",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "json",
+            "responseBody": "={{ { route: 'B', ok: true } }}"
+          }
+        }
+      ],
+      "connections": {
+        "HookB": {"main": [[{"node": "RespB", "type": "main", "index": 0}]]}
+      }
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/rl/route-a",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {"route": "A", "ok": true}
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/rl/route-a",
+      "body": {},
+      "expected_status": 429,
+      "expected_headers_present": ["retry-after"]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/rl/route-b",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {"route": "B", "ok": true}
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/rl/route-b",
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {"route": "B", "ok": true}
+    }
+  ],
+  "expected_persisted_executions": 3
+}

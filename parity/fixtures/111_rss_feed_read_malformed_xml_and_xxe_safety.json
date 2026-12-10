@@ -1,0 +1,54 @@
+{
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true,
+      "allowed_hosts": []
+    }
+  },
+  "workflow": {
+    "name": "RSS Feed Malformed XML, XXE & SSRF Safety",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ParseMalformed",
+        "type": "n8n-nodes-base.rssFeedRead",
+        "onError": "continueErrorOutput",
+        "parameters": {}
+      },
+      {
+        "id": "3",
+        "name": "FetchSsrf",
+        "type": "n8n-nodes-base.rssFeedRead",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "url": "http://169.254.169.254/latest/meta-data/feed.xml"
+        }
+      },
+      {"id": "4", "name": "XmlErrors", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "5", "name": "SsrfErrors", "type": "n8n-nodes-base.noOp", "parameters": {}}
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "ParseMalformed", "type": "main", "index": 0},
+          {"node": "FetchSsrf", "type": "main", "index": 0}
+        ]]
+      },
+      "ParseMalformed": {"main": [[], [{"node": "XmlErrors", "type": "main", "index": 0}]]},
+      "FetchSsrf": {"main": [[], [{"node": "SsrfErrors", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"xml": "<?xml version=\"1.0\"?><!DOCTYPE lolz [<!ENTITY lol \"lol\">]><rss><channel><item><title>&lol;</title></item></channel></rss>"},
+    {"xml": "<rss><channel><item><title>Broken</link></item></channel></rss>"}
+  ],
+  "expected": {
+    "errors_count": 4,
+    "error_substrings": [
+      "DOCTYPE ENTITY",
+      "mismatched XML tag",
+      "SSRF blocked"
+    ]
+  }
+}

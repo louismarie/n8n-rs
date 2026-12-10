@@ -1,0 +1,80 @@
+{
+  "workflow": {
+    "id": "wf-rate-limited-hook",
+    "name": "Rate-Limited Webhook",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "limited/ingest",
+          "rateLimit": {
+            "capacity": 2,
+            "windowSeconds": 120
+          }
+        }
+      },
+      {
+        "id": "2",
+        "name": "Ack",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ { accepted: true, seq: $json.body.seq } }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {"main": [[{"node": "Ack", "type": "main", "index": 0}]]}
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/limited/ingest",
+      "body": {"seq": 1},
+      "expected_status": 200,
+      "expected_headers": {
+        "x-ratelimit-limit": "2",
+        "x-ratelimit-remaining": "1"
+      },
+      "expected_body": {"accepted": true, "seq": 1}
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/limited/ingest",
+      "body": {"seq": 2},
+      "expected_status": 200,
+      "expected_headers": {
+        "x-ratelimit-limit": "2",
+        "x-ratelimit-remaining": "0"
+      },
+      "expected_body": {"accepted": true, "seq": 2}
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/limited/ingest",
+      "body": {"seq": 3},
+      "expected_status": 429,
+      "expected_headers": {
+        "x-ratelimit-limit": "2",
+        "x-ratelimit-remaining": "0"
+      },
+      "expected_headers_present": ["retry-after"],
+      "expected_body_contains": ["Too Many Requests", "retryAfter"]
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"200\"} 2",
+        "n8n_rs_http_requests_total{method=\"POST\",route=\"/webhook/:path\",status=\"429\"} 1"
+      ]
+    }
+  ],
+  "expected_persisted_executions": 2
+}

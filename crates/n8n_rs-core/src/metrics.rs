@@ -196,6 +196,12 @@ pub fn normalize_metric_route(path: &str) -> &'static str {
         "/api/v1/executions/:id"
     } else if path == "/api/v1/schedules" {
         "/api/v1/schedules"
+    } else if path == "/api/v1/dlq" {
+        "/api/v1/dlq"
+    } else if path.starts_with("/api/v1/dlq/") && path.ends_with("/replay") {
+        "/api/v1/dlq/:id/replay"
+    } else if path.starts_with("/api/v1/dlq/") {
+        "/api/v1/dlq/:id"
     } else if path.starts_with("/webhook-waiting/") {
         "/webhook-waiting/:token"
     } else if path.starts_with("/webhook-test/") {

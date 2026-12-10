@@ -1,0 +1,139 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/news.xml",
+      "status": 200,
+      "headers": {"Content-Type": "application/rss+xml"},
+      "raw_body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>Ops Digest</title><link>https://example.org/ops</link><item><title>PG16 Upgrade</title><link>https://example.org/ops/1</link><pubDate>Thu, 02 Jul 2026 10:00:00 GMT</pubDate><description>Zero downtime migration.</description></item><item><title>XLSX Export</title><link>https://example.org/ops/2</link><pubDate>Fri, 03 Jul 2026 10:00:00 GMT</pubDate><description>Pure Rust OOXML writer.</description></item></channel></rss>"
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "headers": {"Content-Type": "text/event-stream"},
+      "raw_body": "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Digest: \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"2 ops updates scheduled.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "id": "wf-e2e-rss-xlsx-sse",
+    "name": "E2E RSS -> DateTime BizDays -> LoopV3 -> SSE AI Agent -> XLSX",
+    "active": true,
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "FetchRss",
+        "type": "n8n-nodes-base.rssFeedRead",
+        "parameters": {"url": "{{MOCK_SERVER_URL}}/news.xml"}
+      },
+      {
+        "id": "3",
+        "name": "LoopNews",
+        "type": "n8n-nodes-base.loopOverItems",
+        "typeVersion": 3,
+        "parameters": {"batchSize": 1}
+      },
+      {
+        "id": "4",
+        "name": "AddReviewSla",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addToDate",
+          "magnitude": "={{ $json.isoDate }}",
+          "duration": 2,
+          "timeUnit": "businessDays",
+          "outputFieldName": "reviewBy"
+        }
+      },
+      {
+        "id": "5",
+        "name": "KeepCols",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {"id": "k1", "name": "title", "value": "={{ $json.title }}", "type": "string"},
+              {"id": "k2", "name": "reviewBy", "value": "={{ $json.reviewBy }}", "type": "string"}
+            ]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "ExportXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "sheetName": "Digest",
+          "fileName": "ops-digest.xlsx",
+          "binaryPropertyName": "digestFile"
+        }
+      },
+      {
+        "id": "7",
+        "name": "VerifyXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx",
+          "sheetName": "Digest",
+          "binaryPropertyName": "digestFile"
+        }
+      },
+      {
+        "id": "8",
+        "name": "StreamDigest",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "prompt": "={{ 'Summarize ' + $json.rowCount + ' rows in ' + $json.fileName }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "FetchRss", "type": "main", "index": 0}]]},
+      "FetchRss": {"main": [[{"node": "LoopNews", "type": "main", "index": 0}]]},
+      "LoopNews": {
+        "main": [
+          [{"node": "KeepCols", "type": "main", "index": 0}],
+          [{"node": "AddReviewSla", "type": "main", "index": 0}]
+        ]
+      },
+      "AddReviewSla": {"main": [[{"node": "LoopNews", "type": "main", "index": 0}]]},
+      "KeepCols": {"main": [[{"node": "ExportXlsx", "type": "main", "index": 0}]]},
+      "ExportXlsx": {
+        "main": [[
+          {"node": "VerifyXlsx", "type": "main", "index": 0},
+          {"node": "StreamDigest", "type": "main", "index": 0}
+        ]]
+      }
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "VerifyXlsx": [[
+        {"reviewBy": "2026-07-06T10:00:00Z", "title": "PG16 Upgrade"},
+        {"reviewBy": "2026-07-07T10:00:00Z", "title": "XLSX Export"}
+      ]],
+      "StreamDigest": [[
+        {
+          "output": "Digest: 2 ops updates scheduled.",
+          "iterations": 1,
+          "intermediateSteps": [],
+          "model": "gpt-4o-mini",
+          "streamed": true,
+          "streamChunks": 2,
+          "streamDone": true,
+          "finishReason": "stop"
+        }
+      ]]
+    }
+  }
+}

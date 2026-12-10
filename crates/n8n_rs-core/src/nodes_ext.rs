@@ -6,7 +6,8 @@ use crate::nodes::NodeExecOutcome;
 use crate::workflow::WorkflowNode;
 use base64::Engine as _;
 use chrono::{
-    DateTime, Datelike, Duration, FixedOffset, Months, NaiveDateTime, TimeZone, Timelike, Utc,
+    DateTime, Datelike, Duration, FixedOffset, Months, NaiveDate, NaiveDateTime, TimeZone,
+    Timelike, Utc, Weekday,
 };
 use hmac::{Hmac, Mac};
 use md5::Md5;
@@ -24,6 +25,8 @@ pub struct WebhookResponseSpec {
     pub content_type: String,
     pub body: String,
     pub body_json: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_bytes: Option<Vec<u8>>,
 }
 
 /// Deterministic resume token captured when an `n8n-nodes-base.wait` node pauses in `webhook` mode.
@@ -380,7 +383,8 @@ pub fn exec_respond_to_webhook(
         }
     }
 
-    let (content_type, body, body_json) = match respond_with {
+    let mut body_bytes: Option<Vec<u8>> = None;
+    let (mut content_type, body, body_json) = match respond_with {
         "noData" => ("text/plain".to_string(), String::new(), None),
         "text" => {
             let raw = params.get("responseBody").unwrap_or(&Value::Null);
@@ -404,6 +408,61 @@ pub fn exec_respond_to_webhook(
             let s = serde_json::to_string(&val).unwrap_or_default();
             ("application/json".to_string(), s, Some(val))
         }
+        "binary" => {
+            let bin_prop = params
+                .get("inputDataFieldName")
+                .or_else(|| params.get("binaryPropertyName"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("data");
+            let bin_entry = first_item
+                .get("binary")
+                .and_then(|b| b.get(bin_prop))
+                .or_else(|| {
+                    first_item
+                        .get("binary")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.values().next())
+                })
+                .ok_or_else(|| EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: format!(
+                        "respondToWebhook binary mode: missing binary property '{bin_prop}'"
+                    ),
+                })?;
+            let b64 = bin_entry.get("data").and_then(Value::as_str).unwrap_or("");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| EngineError::NodeExecutionFailed {
+                    node: node.name.clone(),
+                    message: format!("respondToWebhook invalid base64 binary payload: {e}"),
+                })?;
+            let mime = bin_entry
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            if let Some(fname) = bin_entry
+                .get("fileName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let has_disp = headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-disposition"));
+                if !has_disp {
+                    let safe_name = fname.replace(['"', '\r', '\n', '\\'], "_");
+                    headers.insert(
+                        "Content-Disposition".to_string(),
+                        format!("attachment; filename=\"{safe_name}\""),
+                    );
+                }
+            }
+            let b64_preview = b64.trim().to_string();
+            body_bytes = Some(decoded);
+            (mime, b64_preview, None)
+        }
         "redirect" => {
             let url = params
                 .get("redirectURL")
@@ -425,6 +484,19 @@ pub fn exec_respond_to_webhook(
         }
     };
 
+    // Allow explicit Content-Type in custom responseHeaders to override the default MIME type
+    let custom_ct_key = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("content-type"))
+        .cloned();
+    if let Some(ct_key) = custom_ct_key {
+        if let Some(ct_val) = headers.get(&ct_key).cloned() {
+            if !ct_val.trim().is_empty() {
+                content_type = ct_val;
+            }
+        }
+    }
+
     let mut outcome = NodeExecOutcome::single(items.to_vec());
     outcome.webhook_response = Some(WebhookResponseSpec {
         status_code: if respond_with == "redirect" && status_code == 200 {
@@ -436,6 +508,7 @@ pub fn exec_respond_to_webhook(
         content_type,
         body,
         body_json,
+        body_bytes,
     });
     Ok(outcome)
 }
@@ -469,10 +542,50 @@ pub fn exec_date_time(
 
         match operation {
             "getCurrentDate" | "currentDate" => {
-                let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let now_dt = meta.and_then(|m| m.now_override).unwrap_or_else(Utc::now);
+                let offset = parse_tz_offset(
+                    params
+                        .get("toTimezone")
+                        .or_else(|| params.get("timezone"))
+                        .or_else(|| params.get("options").and_then(|o| o.get("timezone")))
+                        .and_then(Value::as_str),
+                );
+                let now = match offset {
+                    Some(off) => now_dt
+                        .with_timezone(&off)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                    None => now_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                };
                 obj.insert(
                     output_field.unwrap_or("currentDate").to_string(),
                     Value::String(now),
+                );
+            }
+            "convertTimezone" => {
+                let raw = params
+                    .get("date")
+                    .or_else(|| params.get("value"))
+                    .unwrap_or(&Value::Null);
+                let s = value_to_string(&evaluate_value(raw, &ctx)?);
+                let dt =
+                    parse_datetime_utc(&s).ok_or_else(|| EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("invalid date string '{s}'"),
+                    })?;
+                let tz_str = params
+                    .get("toTimezone")
+                    .or_else(|| params.get("timezone"))
+                    .or_else(|| params.get("options").and_then(|o| o.get("timezone")))
+                    .and_then(Value::as_str);
+                let formatted = match parse_tz_offset(tz_str) {
+                    Some(off) => dt
+                        .with_timezone(&off)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                    None => dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                };
+                obj.insert(
+                    output_field.unwrap_or("convertedDate").to_string(),
+                    Value::String(formatted),
                 );
             }
             "formatDate" | "format" => {
@@ -536,10 +649,66 @@ pub fn exec_date_time(
                 } else {
                     dur_val
                 };
-                let updated = shift_datetime(dt, signed, unit);
+                let holidays = extract_holidays_set(params);
+                let updated = if matches!(
+                    unit,
+                    "businessDays" | "businessDay" | "workdays" | "workday"
+                ) {
+                    shift_business_days(dt, signed, &holidays)
+                } else {
+                    shift_datetime(dt, signed, unit)
+                };
                 obj.insert(
                     output_field.unwrap_or("newDate").to_string(),
                     Value::String(updated.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+                );
+            }
+            "roundToDate" | "roundDate" | "startOf" | "endOf" => {
+                let raw = params
+                    .get("date")
+                    .or_else(|| params.get("value"))
+                    .unwrap_or(&Value::Null);
+                let s = value_to_string(&evaluate_value(raw, &ctx)?);
+                let dt =
+                    parse_datetime_utc(&s).ok_or_else(|| EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: format!("invalid date string '{s}'"),
+                    })?;
+                let mode = if operation == "startOf" {
+                    "roundDown"
+                } else if operation == "endOf" {
+                    "roundUp"
+                } else {
+                    params
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("roundDown")
+                };
+                let period = params
+                    .get("toNearest")
+                    .or_else(|| params.get("to"))
+                    .or_else(|| params.get("period"))
+                    .or_else(|| params.get("unit"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("day");
+                let is_end = matches!(mode, "roundUp" | "endOf" | "end");
+                let rounded = round_datetime_period(dt, period, is_end);
+                let tz_str = params
+                    .get("toTimezone")
+                    .or_else(|| params.get("timezone"))
+                    .or_else(|| params.get("options").and_then(|o| o.get("timezone")))
+                    .and_then(Value::as_str);
+                let formatted = match parse_tz_offset(tz_str) {
+                    Some(off) => {
+                        let local_dt = dt.with_timezone(&off);
+                        let local_rounded = round_fixed_offset_period(local_dt, period, is_end);
+                        local_rounded.to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
+                    }
+                    None => rounded.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                };
+                obj.insert(
+                    output_field.unwrap_or("roundedDate").to_string(),
+                    Value::String(formatted),
                 );
             }
             "getTimeBetweenDates" => {
@@ -562,18 +731,23 @@ pub fn exec_date_time(
                         message: format!("invalid endDate '{s2}'"),
                     })?;
                 let diff = d2.signed_duration_since(d1);
-                let unit = params
-                    .get("units")
-                    .and_then(Value::as_str)
-                    .unwrap_or("days");
-                let val = match unit {
-                    "seconds" => diff.num_seconds(),
-                    "minutes" => diff.num_minutes(),
-                    "hours" => diff.num_hours(),
-                    _ => diff.num_days(),
-                };
+                let holidays = extract_holidays_set(params);
                 let mut map = Map::new();
-                map.insert(unit.to_string(), Value::from(val));
+                if let Some(unit_arr) = params.get("units").and_then(Value::as_array) {
+                    for u_val in unit_arr {
+                        if let Some(u) = u_val.as_str() {
+                            let val = compute_duration_unit(d1, d2, diff, u, &holidays);
+                            map.insert(u.to_string(), Value::from(val));
+                        }
+                    }
+                } else {
+                    let unit = params
+                        .get("units")
+                        .and_then(Value::as_str)
+                        .unwrap_or("days");
+                    let val = compute_duration_unit(d1, d2, diff, unit, &holidays);
+                    map.insert(unit.to_string(), Value::from(val));
+                }
                 obj.insert(
                     output_field.unwrap_or("timeDifference").to_string(),
                     Value::Object(map),
@@ -619,10 +793,16 @@ pub(crate) fn parse_datetime_utc(s: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Some(dt.with_timezone(&Utc));
     }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(t) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S") {
+        return Some(Utc.from_utc_datetime(&ndt));
+    }
     if let Ok(ndt) = NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S") {
         return Some(Utc.from_utc_datetime(&ndt));
     }
-    if let Ok(nd) = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+    if let Ok(nd) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
         if let Some(ndt) = nd.and_hms_opt(0, 0, 0) {
             return Some(Utc.from_utc_datetime(&ndt));
         }
@@ -635,30 +815,257 @@ pub(crate) fn parse_datetime_utc(s: &str) -> Option<DateTime<Utc>> {
 
 fn parse_tz_offset(tz: Option<&str>) -> Option<FixedOffset> {
     let s = tz.map(str::trim).filter(|s| !s.is_empty())?;
-    if s.eq_ignore_ascii_case("utc") || s.eq_ignore_ascii_case("z") || s == "GMT" {
+    if s.eq_ignore_ascii_case("utc")
+        || s.eq_ignore_ascii_case("z")
+        || s.eq_ignore_ascii_case("gmt")
+        || s.eq_ignore_ascii_case("etc/utc")
+        || s.eq_ignore_ascii_case("europe/london")
+    {
         return None;
     }
-    let sign = if s.starts_with('-') { -1 } else { 1 };
-    let body = s.trim_start_matches(['+', '-']);
+    // Common IANA standard offsets (deterministic without OS tzdata dependency)
+    let named_secs: Option<i32> = match s.to_ascii_lowercase().as_str() {
+        "america/new_york" | "est" => Some(-5 * 3600),
+        "edt" => Some(-4 * 3600),
+        "america/chicago" | "cst" => Some(-6 * 3600),
+        "america/denver" | "mst" => Some(-7 * 3600),
+        "america/los_angeles" | "pst" => Some(-8 * 3600),
+        "pdt" => Some(-7 * 3600),
+        "america/sao_paulo" => Some(-3 * 3600),
+        "europe/paris" | "europe/berlin" | "europe/madrid" | "europe/rome" | "cet" => Some(3600),
+        "cest" | "europe/athens" | "europe/helsinki" | "eet" => Some(2 * 3600),
+        "asia/dubai" => Some(4 * 3600),
+        "asia/kolkata" | "asia/calcutta" | "ist" => Some(5 * 3600 + 1800),
+        "asia/singapore" | "asia/shanghai" | "asia/hong_kong" => Some(8 * 3600),
+        "asia/tokyo" | "asia/seoul" | "jst" => Some(9 * 3600),
+        "australia/sydney" | "aest" => Some(10 * 3600),
+        "pacific/auckland" => Some(12 * 3600),
+        _ => None,
+    };
+    if let Some(secs) = named_secs {
+        return FixedOffset::east_opt(secs);
+    }
+
+    let stripped = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("utc"))
+        .or_else(|| s.strip_prefix("GMT"))
+        .or_else(|| s.strip_prefix("gmt"))
+        .unwrap_or(s);
+    let sign: i32 = if stripped.starts_with('-') { -1 } else { 1 };
+    let body = stripped.trim_start_matches(['+', '-']);
     let (h, m) = if let Some((hh, mm)) = body.split_once(':') {
+        (hh.parse::<i32>().ok()?, mm.parse::<i32>().ok()?)
+    } else if body.len() == 4 && body.bytes().all(|b| b.is_ascii_digit()) {
         (
-            hh.parse::<i32>().unwrap_or(0),
-            mm.parse::<i32>().unwrap_or(0),
-        )
-    } else if body.len() == 4 {
-        (
-            body.get(0..2)
-                .and_then(|x| x.parse::<i32>().ok())
-                .unwrap_or(0),
-            body.get(2..4)
-                .and_then(|x| x.parse::<i32>().ok())
-                .unwrap_or(0),
+            body.get(0..2).and_then(|x| x.parse::<i32>().ok())?,
+            body.get(2..4).and_then(|x| x.parse::<i32>().ok())?,
         )
     } else {
-        (body.parse::<i32>().unwrap_or(0), 0)
+        (body.parse::<i32>().ok()?, 0)
     };
-    let secs = sign * (h * 3600 + m * 60);
+    let secs = sign.checked_mul(h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?)?;
     FixedOffset::east_opt(secs)
+}
+
+fn extract_holidays_set(params: &Value) -> BTreeSet<NaiveDate> {
+    let mut set = BTreeSet::new();
+    let arr = params
+        .get("holidays")
+        .or_else(|| params.get("options").and_then(|o| o.get("holidays")))
+        .and_then(Value::as_array);
+    if let Some(list) = arr {
+        for v in list {
+            if let Some(s) = v.as_str() {
+                if let Ok(nd) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d") {
+                    set.insert(nd);
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_business_day(d: NaiveDate, holidays: &BTreeSet<NaiveDate>) -> bool {
+    !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) && !holidays.contains(&d)
+}
+
+/// Shifts a UTC [`DateTime`] by `amount` business days (Mon-Fri, skipping optional `holidays`),
+/// preserving the time-of-day component. Bounded safely to avoid runaway loops on extreme values.
+pub fn shift_business_days(
+    dt: DateTime<Utc>,
+    amount: i64,
+    holidays: &BTreeSet<NaiveDate>,
+) -> DateTime<Utc> {
+    if amount == 0 {
+        return dt;
+    }
+    let capped = amount.clamp(-100_000, 100_000);
+    let step = if capped > 0 { 1i64 } else { -1i64 };
+    let mut remaining = capped.unsigned_abs();
+    let mut cur = dt;
+    let mut safety = 0u64;
+    while remaining > 0 && safety < 500_000 {
+        safety += 1;
+        cur += Duration::days(step);
+        if is_business_day(cur.date_naive(), holidays) {
+            remaining -= 1;
+        }
+    }
+    cur
+}
+
+/// Counts signed business days between `start` and `end` (excluding weekends & optional `holidays`).
+pub fn business_days_between(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    holidays: &BTreeSet<NaiveDate>,
+) -> i64 {
+    let d1 = start.date_naive();
+    let d2 = end.date_naive();
+    if d1 == d2 {
+        return 0;
+    }
+    let (forward, mut cur, target) = if d2 > d1 {
+        (true, d1, d2)
+    } else {
+        (false, d2, d1)
+    };
+    let mut count = 0i64;
+    let mut safety = 0u64;
+    while cur < target && safety < 500_000 {
+        safety += 1;
+        if let Some(next) = cur.checked_add_signed(Duration::days(1)) {
+            cur = next;
+            if is_business_day(cur, holidays) {
+                count += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if forward {
+        count
+    } else {
+        -count
+    }
+}
+
+fn compute_duration_unit(
+    d1: DateTime<Utc>,
+    d2: DateTime<Utc>,
+    diff: Duration,
+    unit: &str,
+    holidays: &BTreeSet<NaiveDate>,
+) -> i64 {
+    match unit {
+        "milliseconds" | "ms" => diff.num_milliseconds(),
+        "seconds" | "second" => diff.num_seconds(),
+        "minutes" | "minute" => diff.num_minutes(),
+        "hours" | "hour" => diff.num_hours(),
+        "weeks" | "week" => diff.num_weeks(),
+        "businessDays" | "businessDay" | "workdays" => business_days_between(d1, d2, holidays),
+        _ => diff.num_days(),
+    }
+}
+
+fn last_day_of_month(year: i32, month: u32) -> u32 {
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_y, next_m, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(28)
+}
+
+/// Rounds a UTC [`DateTime`] to the start (`is_end = false`) or end (`is_end = true`)
+/// of a calendar period (`year`, `quarter`, `month`, `week` [ISO Mon-Sun], `day`, `hour`, `minute`).
+pub fn round_datetime_period(dt: DateTime<Utc>, period: &str, is_end: bool) -> DateTime<Utc> {
+    let tz_dt = dt.fixed_offset();
+    round_fixed_offset_period(tz_dt, period, is_end).with_timezone(&Utc)
+}
+
+fn round_fixed_offset_period(
+    dt: DateTime<FixedOffset>,
+    period: &str,
+    is_end: bool,
+) -> DateTime<FixedOffset> {
+    let off = *dt.offset();
+    let y = dt.year();
+    let m = dt.month();
+    let d = dt.day();
+    let ndt_opt: Option<NaiveDateTime> = match period.to_ascii_lowercase().as_str() {
+        "year" | "years" => {
+            if is_end {
+                NaiveDate::from_ymd_opt(y, 12, 31)
+                    .and_then(|nd| nd.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                NaiveDate::from_ymd_opt(y, 1, 1).and_then(|nd| nd.and_hms_milli_opt(0, 0, 0, 0))
+            }
+        }
+        "quarter" | "quarters" => {
+            let q_start_m = ((m - 1) / 3) * 3 + 1;
+            if is_end {
+                let q_end_m = q_start_m + 2;
+                let ld = last_day_of_month(y, q_end_m);
+                NaiveDate::from_ymd_opt(y, q_end_m, ld)
+                    .and_then(|nd| nd.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                NaiveDate::from_ymd_opt(y, q_start_m, 1)
+                    .and_then(|nd| nd.and_hms_milli_opt(0, 0, 0, 0))
+            }
+        }
+        "month" | "months" => {
+            if is_end {
+                let ld = last_day_of_month(y, m);
+                NaiveDate::from_ymd_opt(y, m, ld)
+                    .and_then(|nd| nd.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                NaiveDate::from_ymd_opt(y, m, 1).and_then(|nd| nd.and_hms_milli_opt(0, 0, 0, 0))
+            }
+        }
+        "week" | "weeks" => {
+            let days_from_mon = i64::from(dt.weekday().num_days_from_monday());
+            let monday = dt.date_naive() - Duration::days(days_from_mon);
+            if is_end {
+                let sunday = monday + Duration::days(6);
+                sunday.and_hms_milli_opt(23, 59, 59, 999)
+            } else {
+                monday.and_hms_milli_opt(0, 0, 0, 0)
+            }
+        }
+        "hour" | "hours" => {
+            if is_end {
+                dt.date_naive().and_hms_milli_opt(dt.hour(), 59, 59, 999)
+            } else {
+                dt.date_naive().and_hms_milli_opt(dt.hour(), 0, 0, 0)
+            }
+        }
+        "minute" | "minutes" => {
+            if is_end {
+                dt.date_naive()
+                    .and_hms_milli_opt(dt.hour(), dt.minute(), 59, 999)
+            } else {
+                dt.date_naive()
+                    .and_hms_milli_opt(dt.hour(), dt.minute(), 0, 0)
+            }
+        }
+        _ => {
+            // day
+            if is_end {
+                NaiveDate::from_ymd_opt(y, m, d)
+                    .and_then(|nd| nd.and_hms_milli_opt(23, 59, 59, 999))
+            } else {
+                NaiveDate::from_ymd_opt(y, m, d).and_then(|nd| nd.and_hms_milli_opt(0, 0, 0, 0))
+            }
+        }
+    };
+    ndt_opt
+        .and_then(|ndt| off.from_local_datetime(&ndt).single())
+        .unwrap_or(dt)
 }
 
 pub(crate) fn format_utc_datetime_with_spec(dt: DateTime<Utc>, fmt: &str) -> String {
@@ -717,11 +1124,23 @@ fn format_datetime_with_spec(dt: DateTime<FixedOffset>, fmt: &str) -> String {
 
 pub(crate) fn shift_datetime(dt: DateTime<Utc>, amount: i64, unit: &str) -> DateTime<Utc> {
     match unit {
+        "milliseconds" | "ms" => dt + Duration::milliseconds(amount),
         "seconds" | "second" => dt + Duration::seconds(amount),
         "minutes" | "minute" => dt + Duration::minutes(amount),
         "hours" | "hour" => dt + Duration::hours(amount),
         "days" | "day" => dt + Duration::days(amount),
+        "businessDays" | "businessDay" | "workdays" | "workday" => {
+            shift_business_days(dt, amount, &BTreeSet::new())
+        }
         "weeks" | "week" => dt + Duration::weeks(amount),
+        "quarters" | "quarter" => {
+            let m = Months::new((amount.unsigned_abs() as u32).saturating_mul(3));
+            if amount >= 0 {
+                dt.checked_add_months(m).unwrap_or(dt)
+            } else {
+                dt.checked_sub_months(m).unwrap_or(dt)
+            }
+        }
         "months" | "month" => {
             let m = Months::new(amount.unsigned_abs() as u32);
             if amount >= 0 {

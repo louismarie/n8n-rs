@@ -10,7 +10,10 @@ use crate::multipart::{
 };
 use crate::nodes_ext::{cron_matches, extract_schedule_cron};
 use crate::nodes_pass3::{constant_time_eq, make_binary_entry};
-use crate::storage::{redact_credential_secrets, CredentialCipher, CredentialRecord, Storage};
+use crate::storage::{
+    redact_credential_secrets, CredentialCipher, CredentialRecord, DeadLetterRecord,
+    DlqReplayOutcome, Storage,
+};
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
 use chrono::{DateTime, Timelike, Utc};
@@ -32,6 +35,109 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Token-bucket rate limit configuration for a webhook route.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct WebhookRateLimitConfig {
+    /// Maximum burst tokens in the bucket (must be >= 1).
+    pub capacity: u32,
+    /// Sustained token refill rate in tokens per second (must be >= 0.0).
+    pub refill_per_sec: f64,
+}
+
+impl WebhookRateLimitConfig {
+    pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
+        let cap = capacity.max(1);
+        let rate = if refill_per_sec.is_finite() && refill_per_sec >= 0.0 {
+            refill_per_sec
+        } else {
+            0.0
+        };
+        Self {
+            capacity: cap,
+            refill_per_sec: rate,
+        }
+    }
+}
+
+/// Deterministic token-bucket rate limiter supporting both wall-clock (`Instant`) and
+/// injected-time (`try_consume_at`) evaluation for property tests.
+#[derive(Debug, Clone)]
+pub struct TokenBucket {
+    capacity: f64,
+    tokens: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+    last_refill_secs: f64,
+}
+
+impl TokenBucket {
+    pub fn new(cfg: WebhookRateLimitConfig) -> Self {
+        let cap = f64::from(cfg.capacity.max(1));
+        let rate = if cfg.refill_per_sec.is_finite() && cfg.refill_per_sec >= 0.0 {
+            cfg.refill_per_sec
+        } else {
+            0.0
+        };
+        Self {
+            capacity: cap,
+            tokens: cap,
+            refill_per_sec: rate,
+            last_refill: Instant::now(),
+            last_refill_secs: 0.0,
+        }
+    }
+
+    /// Consumes one token using wall-clock time.
+    /// Returns `Ok((remaining_tokens, capacity))` or `Err(retry_after_secs)`.
+    pub fn try_consume(&mut self) -> Result<(u32, u32), u64> {
+        let now = Instant::now();
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.last_refill = now;
+        self.consume_after_elapsed(elapsed)
+    }
+
+    /// Consumes one token at an explicit monotonic timestamp `now_secs` (for deterministic tests).
+    pub fn try_consume_at(&mut self, now_secs: f64) -> Result<(u32, u32), u64> {
+        let safe_now = if now_secs.is_finite() && now_secs >= self.last_refill_secs {
+            now_secs
+        } else {
+            self.last_refill_secs
+        };
+        let elapsed = (safe_now - self.last_refill_secs).max(0.0);
+        self.last_refill_secs = safe_now;
+        self.consume_after_elapsed(elapsed)
+    }
+
+    fn consume_after_elapsed(&mut self, elapsed_secs: f64) -> Result<(u32, u32), u64> {
+        if elapsed_secs > 0.0 && self.refill_per_sec > 0.0 {
+            let added = elapsed_secs * self.refill_per_sec;
+            if added.is_finite() {
+                self.tokens = (self.tokens + added).min(self.capacity);
+            }
+        }
+        let cap_u32 = (self.capacity.round() as u32).max(1);
+        if self.tokens >= 1.0 {
+            self.tokens = (self.tokens - 1.0).max(0.0);
+            Ok((self.tokens.floor() as u32, cap_u32))
+        } else {
+            let needed = (1.0 - self.tokens).max(0.0);
+            let retry_after = if self.refill_per_sec > 0.0 {
+                let raw = (needed / self.refill_per_sec).ceil();
+                if raw.is_finite() && raw >= 1.0 {
+                    (raw as u64).min(86_400)
+                } else {
+                    1
+                }
+            } else {
+                60
+            };
+            Err(retry_after)
+        }
+    }
+}
+
 /// Configuration for [`WebhookServer`].
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -46,6 +152,7 @@ pub struct ServerConfig {
     pub cron_dry_run: bool,
     pub http_security_policy: HttpSecurityPolicy,
     pub max_upload_bytes: usize,
+    pub default_webhook_rate_limit: Option<WebhookRateLimitConfig>,
 }
 
 impl Default for ServerConfig {
@@ -62,12 +169,13 @@ impl Default for ServerConfig {
             cron_dry_run: false,
             http_security_policy: HttpSecurityPolicy::default(),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            default_webhook_rate_limit: None,
         }
     }
 }
 
 /// Registered webhook route metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RegisteredWebhook {
     pub method: String,
     pub path: String,
@@ -76,6 +184,8 @@ pub struct RegisteredWebhook {
     pub node_name: String,
     #[serde(default = "default_auth_mode")]
     pub authentication: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<WebhookRateLimitConfig>,
 }
 
 fn default_auth_mode() -> String {
@@ -123,6 +233,7 @@ struct ServerState {
     waiting_executions: Mutex<BTreeMap<String, PendingWaitRecord>>,
     http_security_policy: HttpSecurityPolicy,
     max_upload_bytes: usize,
+    rate_limiters: Mutex<BTreeMap<String, TokenBucket>>,
     metrics: MetricsRegistry,
     ready: AtomicBool,
 }
@@ -191,6 +302,30 @@ impl WebhookServerHandle {
         dry_run: bool,
     ) -> Result<CronTickReport, EngineError> {
         evaluate_cron_tick(&self.state, now, dry_run, false)
+    }
+
+    /// Lists persisted Dead-Letter Queue records from this server's SQLite store.
+    pub fn list_dead_letters(
+        &self,
+        status: Option<&str>,
+        workflow_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeadLetterRecord>, EngineError> {
+        let guard = self
+            .state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        guard.list_dead_letters(status, workflow_id, limit)
+    }
+
+    /// Replays a persisted Dead-Letter Queue record by ID using this server's workflows and credentials.
+    pub fn replay_dead_letter(
+        &self,
+        dlq_id: &str,
+        from_failed_node: bool,
+    ) -> Result<DlqReplayOutcome, EngineError> {
+        replay_server_dlq(&self.state, dlq_id, from_failed_node, BTreeMap::new())
     }
 
     /// Gracefully stops the server listener and cron loops and joins background threads.
@@ -386,6 +521,8 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                     .and_then(Value::as_str)
                     .unwrap_or("none")
                     .to_string();
+                let rate_limit = extract_webhook_rate_limit(&node.parameters)
+                    .or(config.default_webhook_rate_limit);
                 webhooks.push(RegisteredWebhook {
                     method,
                     path: clean_path,
@@ -393,6 +530,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
                     workflow_name: wf.name.clone(),
                     node_name: node.name.clone(),
                     authentication,
+                    rate_limit,
                 });
             } else if node.node_type == "n8n-nodes-base.scheduleTrigger" && !node.disabled {
                 if let Some(cron_expr) = extract_schedule_cron(&node.parameters) {
@@ -425,6 +563,16 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
     let sc_count = schedules.len();
     let max_upload_bytes = config.max_upload_bytes.max(1);
 
+    let mut rate_limiters_map = BTreeMap::new();
+    for wh in &webhooks {
+        if let Some(rl) = wh.rate_limit {
+            rate_limiters_map.insert(
+                webhook_rate_limit_key(&wh.method, &wh.path),
+                TokenBucket::new(rl),
+            );
+        }
+    }
+
     let state = Arc::new(ServerState {
         workflows: workflows_map,
         sub_workflows,
@@ -437,6 +585,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         waiting_executions: Mutex::new(BTreeMap::new()),
         http_security_policy: config.http_security_policy,
         max_upload_bytes,
+        rate_limiters: Mutex::new(rate_limiters_map),
         metrics: MetricsRegistry::new(wf_count, wh_count, sc_count),
         ready: AtomicBool::new(true),
     });
@@ -548,7 +697,7 @@ fn evaluate_cron_tick(
                         .metrics
                         .record_workflow_execution("error", &snap.trace);
                     let es = snap.error.to_string();
-                    guard
+                    let eid = guard
                         .record_execution(
                             &sched.workflow_id,
                             &sched.workflow_name,
@@ -558,7 +707,23 @@ fn evaluate_cron_tick(
                             duration_us,
                             Err(&es),
                         )
-                        .unwrap_or_else(|_| "unpersisted".to_string())
+                        .unwrap_or_else(|_| "unpersisted".to_string());
+                    let _ = guard.record_dead_letter(
+                        &eid,
+                        &sched.workflow_id,
+                        &sched.workflow_name,
+                        "schedule",
+                        snap.failed_node.as_deref(),
+                        &es,
+                        std::slice::from_ref(&json!({
+                            "timestamp": tick_ts,
+                            "cronExpression": sched.cron_expression,
+                            "trigger": "schedule",
+                        })),
+                        &snap.partial_outputs,
+                        &opts.credentials,
+                    );
+                    eid
                 }
             },
             Err(_) => "unpersisted".to_string(),
@@ -794,10 +959,20 @@ fn write_http_response(
     extra_headers: &BTreeMap<String, String>,
     body: &str,
 ) {
+    write_http_response_bytes(stream, status, content_type, extra_headers, body.as_bytes());
+}
+
+fn write_http_response_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body_bytes: &[u8],
+) {
     let reason = status_reason(status);
-    let mut resp = format!(
+    let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
+        body_bytes.len()
     );
     for (k, v) in extra_headers {
         let sk = k.replace(['\r', '\n'], "");
@@ -806,12 +981,14 @@ fn write_http_response(
             && !sk.eq_ignore_ascii_case("content-length")
             && !sk.eq_ignore_ascii_case("connection")
         {
-            resp.push_str(&format!("{sk}: {sv}\r\n"));
+            head.push_str(&format!("{sk}: {sv}\r\n"));
         }
     }
-    resp.push_str("\r\n");
-    resp.push_str(body);
-    let _ = stream.write_all(resp.as_bytes());
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body_bytes.is_empty() {
+        let _ = stream.write_all(body_bytes);
+    }
     let _ = stream.flush();
     // Send TCP FIN before closing; on early 4xx/5xx rejections (e.g. 413 Payload Too Large),
     // drain a bounded amount of already-buffered unread request bytes so the OS does not
@@ -843,6 +1020,21 @@ fn write_tracked_response(
 ) {
     state.metrics.record_http_request(method, path, status);
     write_http_response(stream, status, content_type, extra_headers, body);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tracked_response_bytes(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    method: &str,
+    path: &str,
+    status: u16,
+    content_type: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body_bytes: &[u8],
+) {
+    state.metrics.record_http_request(method, path, status);
+    write_http_response_bytes(stream, status, content_type, extra_headers, body_bytes);
 }
 
 fn status_reason(code: u16) -> &'static str {
@@ -1159,6 +1351,166 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     }
 
+    // 5a. REST API: Dead-Letter Queue (`GET /api/v1/dlq`, `GET /api/v1/dlq/:id`, `POST /api/v1/dlq/:id/replay`)
+    if req.method == "GET" && req.path == "/api/v1/dlq" {
+        let limit = req
+            .query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50);
+        let status_filter = req.query.get("status").map(String::as_str);
+        let wf_filter = req.query.get("workflowId").map(String::as_str);
+        let rows_res = match state.storage.lock() {
+            Ok(guard) => guard.list_dead_letters(status_filter, wf_filter, limit),
+            Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+        };
+        match rows_res {
+            Ok(rows) => {
+                let body = json!({"data": rows}).to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    200,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+            }
+            Err(e) => {
+                let body = json!({"error": e.to_string()}).to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    500,
+                    "application/json",
+                    &BTreeMap::new(),
+                    &body,
+                );
+            }
+        }
+        return;
+    }
+
+    if req.method == "POST" {
+        if let Some(rest) = req.path.strip_prefix("/api/v1/dlq/") {
+            if let Some(dlq_id) = rest.strip_suffix("/replay") {
+                let dlq_id = dlq_id.trim_matches('/');
+                let body_text = String::from_utf8_lossy(&req.body_bytes);
+                let parsed_req: Value = if body_text.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+                };
+                let from_failed_node = parsed_req
+                    .get("fromFailedNode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut vars_override = BTreeMap::new();
+                if let Some(vmap) = parsed_req.get("vars").and_then(Value::as_object) {
+                    for (k, v) in vmap {
+                        vars_override.insert(k.clone(), v.clone());
+                    }
+                }
+
+                match replay_server_dlq(state, dlq_id, from_failed_node, vars_override) {
+                    Ok(outcome) => {
+                        let status = if outcome.status == "replayed" {
+                            200
+                        } else {
+                            500
+                        };
+                        let body = serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".into());
+                        let mut hdrs = BTreeMap::new();
+                        hdrs.insert("X-Execution-Id".to_string(), outcome.execution_id.clone());
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            status,
+                            "application/json",
+                            &hdrs,
+                            &body,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let status = if msg.contains("not found") { 404 } else { 500 };
+                        let body = json!({"error": msg}).to_string();
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            status,
+                            "application/json",
+                            &BTreeMap::new(),
+                            &body,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    if req.method == "GET" {
+        if let Some(dlq_id) = req.path.strip_prefix("/api/v1/dlq/") {
+            let dlq_id = dlq_id.trim_matches('/');
+            let row_res = match state.storage.lock() {
+                Ok(guard) => guard.get_dead_letter(dlq_id),
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match row_res {
+                Ok(Some(rec)) => {
+                    let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        200,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+                Ok(None) => {
+                    let body = json!({"error": format!("dead-letter entry '{dlq_id}' not found")})
+                        .to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        404,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+                Err(e) => {
+                    let body = json!({"error": e.to_string()}).to_string();
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        500,
+                        "application/json",
+                        &BTreeMap::new(),
+                        &body,
+                    );
+                }
+            }
+            return;
+        }
+    }
+
     // 5b. Wait Resume-Webhook endpoint: `/webhook-waiting/:token` (or `/webhook-waiting/:token/...`)
     if let Some(rest) = req.path.strip_prefix("/webhook-waiting/") {
         let token = rest.split('/').next().unwrap_or("").trim();
@@ -1253,16 +1605,29 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 if let Some(resp_spec) = res.webhook_response {
                     let mut hdrs = resp_spec.headers;
                     hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                    write_tracked_response(
-                        &mut stream,
-                        state,
-                        &req.method,
-                        &req.path,
-                        resp_spec.status_code,
-                        &resp_spec.content_type,
-                        &hdrs,
-                        &resp_spec.body,
-                    );
+                    if let Some(ref raw_bytes) = resp_spec.body_bytes {
+                        write_tracked_response_bytes(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            resp_spec.status_code,
+                            &resp_spec.content_type,
+                            &hdrs,
+                            raw_bytes,
+                        );
+                    } else {
+                        write_tracked_response(
+                            &mut stream,
+                            state,
+                            &req.method,
+                            &req.path,
+                            resp_spec.status_code,
+                            &resp_spec.content_type,
+                            &hdrs,
+                            &resp_spec.body,
+                        );
+                    }
                 } else {
                     let last_val = res
                         .trace
@@ -1371,6 +1736,49 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         );
         return;
     };
+
+    // Enforce per-webhook token-bucket rate limit (`429 Too Many Requests` + `Retry-After`)
+    let mut rate_limit_headers: BTreeMap<String, String> = BTreeMap::new();
+    if wh.rate_limit.is_some() {
+        let rl_key = webhook_rate_limit_key(&wh.method, &wh.path);
+        let rl_outcome = if let Ok(mut buckets) = state.rate_limiters.lock() {
+            buckets.get_mut(&rl_key).map(TokenBucket::try_consume)
+        } else {
+            None
+        };
+        match rl_outcome {
+            Some(Ok((remaining, cap))) => {
+                rate_limit_headers.insert("X-RateLimit-Limit".to_string(), cap.to_string());
+                rate_limit_headers
+                    .insert("X-RateLimit-Remaining".to_string(), remaining.to_string());
+            }
+            Some(Err(retry_after)) => {
+                let cap = wh.rate_limit.map(|r| r.capacity).unwrap_or(1);
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("Retry-After".to_string(), retry_after.to_string());
+                hdrs.insert("X-RateLimit-Limit".to_string(), cap.to_string());
+                hdrs.insert("X-RateLimit-Remaining".to_string(), "0".to_string());
+                let body = json!({
+                    "error": "Too Many Requests",
+                    "retryAfter": retry_after,
+                    "webhookPath": wh.path,
+                })
+                .to_string();
+                write_tracked_response(
+                    &mut stream,
+                    state,
+                    &req.method,
+                    &req.path,
+                    429,
+                    "application/json",
+                    &hdrs,
+                    &body,
+                );
+                return;
+            }
+            None => {}
+        }
+    }
 
     // Load decrypted credentials from SQLite if cipher is configured
     let credentials = load_server_credentials(state);
@@ -1507,7 +1915,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let t0 = Instant::now();
     state.metrics.inc_active_queue();
-    let exec_res = execute_workflow_capturing_failure(wf, vec![webhook_item], &opts);
+    let exec_res = execute_workflow_capturing_failure(wf, vec![webhook_item.clone()], &opts);
     state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
     let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -1555,7 +1963,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     0
                 };
                 state.metrics.set_waiting_executions(waiting_len);
-                let mut hdrs = BTreeMap::new();
+                let mut hdrs = rate_limit_headers.clone();
                 hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
                 let body = json!({
                     "status": "waiting",
@@ -1575,18 +1983,34 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     &body,
                 );
             } else if let Some(resp_spec) = res.webhook_response {
-                let mut hdrs = resp_spec.headers;
+                let mut hdrs = rate_limit_headers.clone();
+                for (k, v) in resp_spec.headers {
+                    hdrs.insert(k, v);
+                }
                 hdrs.insert("X-Execution-Id".to_string(), exec_id);
-                write_tracked_response(
-                    &mut stream,
-                    state,
-                    &req.method,
-                    &req.path,
-                    resp_spec.status_code,
-                    &resp_spec.content_type,
-                    &hdrs,
-                    &resp_spec.body,
-                );
+                if let Some(ref raw_bytes) = resp_spec.body_bytes {
+                    write_tracked_response_bytes(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        resp_spec.status_code,
+                        &resp_spec.content_type,
+                        &hdrs,
+                        raw_bytes,
+                    );
+                } else {
+                    write_tracked_response(
+                        &mut stream,
+                        state,
+                        &req.method,
+                        &req.path,
+                        resp_spec.status_code,
+                        &resp_spec.content_type,
+                        &hdrs,
+                        &resp_spec.body,
+                    );
+                }
             } else {
                 let last_val = res
                     .trace
@@ -1601,7 +2025,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         }
                     })
                     .unwrap_or_else(|| json!({"status": "ok", "executionId": exec_id}));
-                let mut hdrs = BTreeMap::new();
+                let mut hdrs = rate_limit_headers.clone();
                 hdrs.insert("X-Execution-Id".to_string(), exec_id);
                 let body = serde_json::to_string(&last_val).unwrap_or_else(|_| "{}".into());
                 write_tracked_response(
@@ -1621,23 +2045,47 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .metrics
                 .record_workflow_execution("error", &snap.trace);
             let err_str = redact_credential_secrets(&snap.error.to_string(), &credentials);
-            let exec_id = match state.storage.lock() {
-                Ok(guard) => guard
-                    .record_execution(
-                        &wh.workflow_id,
-                        &wh.workflow_name,
-                        "webhook",
-                        &started_at,
-                        &finished_at,
-                        duration_us,
-                        Err(&err_str),
-                    )
-                    .unwrap_or_else(|_| "unpersisted".to_string()),
-                Err(_) => "unpersisted".to_string(),
+            let (exec_id, dlq_id) = match state.storage.lock() {
+                Ok(guard) => {
+                    let eid = guard
+                        .record_execution(
+                            &wh.workflow_id,
+                            &wh.workflow_name,
+                            "webhook",
+                            &started_at,
+                            &finished_at,
+                            duration_us,
+                            Err(&err_str),
+                        )
+                        .unwrap_or_else(|_| "unpersisted".to_string());
+                    let did = guard
+                        .record_dead_letter(
+                            &eid,
+                            &wh.workflow_id,
+                            &wh.workflow_name,
+                            "webhook",
+                            snap.failed_node.as_deref(),
+                            &err_str,
+                            std::slice::from_ref(&webhook_item),
+                            &snap.partial_outputs,
+                            &credentials,
+                        )
+                        .ok();
+                    (eid, did)
+                }
+                Err(_) => ("unpersisted".to_string(), None),
             };
-            let mut hdrs = BTreeMap::new();
+            let mut hdrs = rate_limit_headers.clone();
             hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
-            let body = json!({"error": err_str, "executionId": exec_id}).to_string();
+            if let Some(ref did) = dlq_id {
+                hdrs.insert("X-DLQ-Id".to_string(), did.clone());
+            }
+            let body = json!({
+                "error": err_str,
+                "executionId": exec_id,
+                "dlqId": dlq_id,
+            })
+            .to_string();
             write_tracked_response(
                 &mut stream,
                 state,
@@ -1658,6 +2106,82 @@ pub fn compute_hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> Result<String, 
         .map_err(|e| EngineError::Crypto(format!("HMAC-SHA256 init error: {e}")))?;
     mac.update(payload);
     Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn webhook_rate_limit_key(method: &str, path: &str) -> String {
+    format!("{}:{}", method.to_ascii_uppercase(), path.trim_matches('/'))
+}
+
+fn extract_webhook_rate_limit(params: &Value) -> Option<WebhookRateLimitConfig> {
+    let rl = params
+        .get("rateLimit")
+        .or_else(|| params.get("options").and_then(|o| o.get("rateLimit")))?;
+    let obj = rl.as_object()?;
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let capacity = obj
+        .get("capacity")
+        .or_else(|| obj.get("burst"))
+        .or_else(|| obj.get("maxRequests"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as u32).max(1))?;
+    let refill_per_sec = if let Some(rate) = obj
+        .get("refillPerSec")
+        .or_else(|| obj.get("refill_per_sec"))
+        .or_else(|| obj.get("requestsPerSecond"))
+        .and_then(Value::as_f64)
+    {
+        rate
+    } else if let Some(win) = obj
+        .get("windowSeconds")
+        .or_else(|| obj.get("windowSec"))
+        .and_then(Value::as_f64)
+        .filter(|&w| w > 0.0)
+    {
+        f64::from(capacity) / win
+    } else {
+        1.0
+    };
+    Some(WebhookRateLimitConfig::new(capacity, refill_per_sec))
+}
+
+fn replay_server_dlq(
+    state: &ServerState,
+    dlq_id: &str,
+    from_failed_node: bool,
+    vars_override: BTreeMap<String, Value>,
+) -> Result<DlqReplayOutcome, EngineError> {
+    let credentials = load_server_credentials(state);
+    let opts = ExecutionOptions {
+        sub_workflows: state.sub_workflows.clone(),
+        error_workflows: state.sub_workflows.clone(),
+        credentials,
+        vars: vars_override,
+        execution_mode: "dlq-replay".to_string(),
+        http_security_policy: state.http_security_policy.clone(),
+        ..ExecutionOptions::default()
+    };
+    let guard = state
+        .storage
+        .lock()
+        .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+    let wf_override = guard
+        .get_dead_letter(dlq_id)?
+        .and_then(|rec| state.workflows.get(&rec.workflow_id));
+    state.metrics.inc_active_queue();
+    let res = guard.replay_dead_letter(dlq_id, wf_override, &opts, from_failed_node);
+    state.metrics.dec_active_queue();
+    if let Ok(ref outcome) = res {
+        if let Some(ref exec_res) = outcome.result {
+            state
+                .metrics
+                .record_workflow_execution("success", &exec_res.trace);
+        } else {
+            state.metrics.record_workflow_execution("error", &[]);
+        }
+    }
+    res
 }
 
 fn find_node_credential<'a>(

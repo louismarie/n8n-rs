@@ -1,0 +1,89 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "headers": {
+        "Content-Type": "text/event-stream"
+      },
+      "sequence": [
+        {
+          "status": 200,
+          "raw_body": "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_calc_1\",\"type\":\"function\",\"function\":{\"name\":\"calc\",\"arguments\":\"{\\\"expression\\\":\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"21 * 2\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        },
+        {
+          "status": 200,
+          "raw_body": "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"{\\\"answer\\\":\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"42,\\\"verified\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "name": "AI Agent SSE Streaming Multi-Turn Tool Calls",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "StreamToolAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "structuredOutput": true,
+          "prompt": "Compute 21 * 2 using calc",
+          "tools": [
+            {
+              "name": "calc",
+              "type": "calculator",
+              "description": "Evaluate math expression"
+            }
+          ]
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "StreamToolAgent", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "StreamToolAgent": [[
+        {
+          "output": {"answer": 42, "verified": true},
+          "iterations": 2,
+          "intermediateSteps": [
+            {
+              "iteration": 1,
+              "tool": "calc",
+              "toolCallId": "call_calc_1",
+              "input": {"expression": "21 * 2"},
+              "output": {"expression": "21 * 2", "result": 42}
+            }
+          ],
+          "model": "gpt-4o-mini",
+          "streamed": true,
+          "streamChunks": 2,
+          "streamDone": true,
+          "finishReason": "stop"
+        }
+      ]]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "wire_body_contains": ["\"stream\":true"],
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "wire_body_contains": ["call_calc_1", "42"],
+        "status": 200
+      }
+    ]
+  }
+}

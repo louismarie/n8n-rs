@@ -1,5 +1,6 @@
 use n8n_rs_core::{
-    execute_workflow_with_options, CredentialCipher, ExecutionOptions, Storage, Workflow,
+    execute_workflow_capturing_failure, execute_workflow_with_options, CredentialCipher,
+    ExecutionOptions, Storage, Workflow,
 };
 use serde_json::{json, Value};
 use std::process::Command;
@@ -687,5 +688,150 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
     assert!(
         !dlq_err_text.is_empty() && !dlq_err_text.contains(PG_PASS),
         "DLQ error message must be non-empty and never leak PG password: {dlq_err_text}"
+    );
+
+    // 7. Pass 7 Multi-Workflow Persistent SQLite DLQ Capture -> PG16 Parent Provision -> DLQ Replay
+    let dlq_store = Storage::open_in_memory().unwrap_or_else(|e| panic!("open dlq store: {e}"));
+    let fk_setup = parse_wf(json!({
+        "id": "pg16-test-fk-setup",
+        "name": "PG16 FK Setup",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Init",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "executeQuery",
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS live_dlq_orders",
+                        "DROP TABLE IF EXISTS live_dlq_accounts",
+                        "CREATE TABLE live_dlq_accounts (id TEXT PRIMARY KEY, tier TEXT NOT NULL)",
+                        "CREATE TABLE live_dlq_orders (id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES live_dlq_accounts(id), amount INTEGER NOT NULL)"
+                    ],
+                    "query": "SELECT 1 AS ok"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Init", "type": "main", "index": 0 }]] } }
+    }));
+    let _ = execute_workflow_with_options(&fk_setup, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("fk setup failed: {e}"));
+
+    let order_ingest_wf = parse_wf(json!({
+        "id": "pg16-test-order-ingest",
+        "name": "PG16 Order Ingest",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "PrepareOrder",
+                "type": "n8n-nodes-base.set",
+                "parameters": {
+                    "keepOnlySet": true,
+                    "assignments": {
+                        "assignments": [
+                            { "id": "a1", "name": "orderId", "value": "={{ $json.body.orderId }}", "type": "string" },
+                            { "id": "a2", "name": "accountId", "value": "={{ $json.body.accountId }}", "type": "string" },
+                            { "id": "a3", "name": "amount", "value": "={{ $json.body.amount }}", "type": "number" }
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "3",
+                "name": "SaveOrder",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "insert",
+                    "returning": true,
+                    "table": "live_dlq_orders",
+                    "columns": {
+                        "value": {
+                            "id": "={{ $json.orderId }}",
+                            "account_id": "={{ $json.accountId }}",
+                            "amount": "={{ $json.amount }}"
+                        }
+                    }
+                }
+            }
+        ],
+        "connections": {
+            "Start": { "main": [[{ "node": "PrepareOrder", "type": "main", "index": 0 }]] },
+            "PrepareOrder": { "main": [[{ "node": "SaveOrder", "type": "main", "index": 0 }]] }
+        }
+    }));
+    dlq_store
+        .upsert_workflow(&order_ingest_wf)
+        .unwrap_or_else(|e| panic!("upsert order wf: {e}"));
+
+    let order_payload = vec![json!({
+        "headers": { "authorization": "Bearer live_pg16_dlq_secret_tok" },
+        "body": { "orderId": "LIVE-ORD-9", "accountId": "ACC-MISSING", "amount": 950 }
+    })];
+    let snap =
+        execute_workflow_capturing_failure(&order_ingest_wf, order_payload.clone(), &live_opts)
+            .err()
+            .unwrap_or_else(|| panic!("expected FK failure before account creation"));
+    let dlq_id = dlq_store
+        .record_dead_letter(
+            "exec-live-fk-1",
+            "pg16-test-order-ingest",
+            "PG16 Order Ingest",
+            "webhook",
+            snap.failed_node.as_deref(),
+            &snap.error.to_string(),
+            &order_payload,
+            &snap.partial_outputs,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_or_else(|e| panic!("record_dead_letter: {e}"));
+    let saved_dlq = dlq_store
+        .get_dead_letter(&dlq_id)
+        .unwrap_or_else(|e| panic!("get_dead_letter: {e}"))
+        .unwrap_or_else(|| panic!("missing dlq entry"));
+    let saved_str = serde_json::to_string(&saved_dlq).unwrap_or_default();
+    assert!(!saved_str.contains("live_pg16_dlq_secret_tok"));
+    assert!(!saved_str.contains(PG_PASS));
+
+    // Provision the missing account via a second workflow in live PG16
+    let provision_wf = parse_wf(json!({
+        "id": "pg16-test-provision-acc",
+        "name": "PG16 Provision Account",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "CreateAcc",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "insert",
+                    "returning": true,
+                    "table": "live_dlq_accounts",
+                    "columns": { "value": { "id": "ACC-MISSING", "tier": "enterprise" } }
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "CreateAcc", "type": "main", "index": 0 }]] } }
+    }));
+    let _ = execute_workflow_with_options(&provision_wf, vec![json!({})], &live_opts)
+        .unwrap_or_else(|e| panic!("provision account failed: {e}"));
+
+    // Replay DLQ entry from failed node `SaveOrder` against live PG16
+    let replayed = dlq_store
+        .replay_dead_letter(&dlq_id, None, &live_opts, true)
+        .unwrap_or_else(|e| panic!("replay_dead_letter failed: {e}"));
+    assert_eq!(replayed.status, "replayed");
+    assert_eq!(replayed.replay_count, 1);
+    let res = replayed
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected replay result"));
+    assert_eq!(
+        res.node_outputs["SaveOrder"][0],
+        vec![json!({ "id": "LIVE-ORD-9", "account_id": "ACC-MISSING", "amount": 950 })]
     );
 }

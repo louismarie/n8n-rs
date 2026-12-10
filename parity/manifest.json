@@ -608,6 +608,132 @@
       "category": "security",
       "description": "AES-256-GCM key rotation + zero-leak scrubbing + SSRF guard blocking private 10.0.0.1 target across Stripe/GitHub/Slack integration nodes",
       "fixture": "fixtures/101_integrations_ssrf_and_encrypted_cred_zero_leak.json"
+    },
+    {
+      "id": "102_ai_agent_sse_streaming_assembly",
+      "category": "ai-agent-sse",
+      "description": "OpenAI-compatible SSE text/event-stream (stream:true, delta.content chunks, usage, [DONE]) live streaming assembly",
+      "fixture": "fixtures/102_ai_agent_sse_streaming_assembly.json"
+    },
+    {
+      "id": "103_ai_agent_sse_streaming_tool_calls",
+      "category": "ai-agent-sse",
+      "description": "Multi-turn AI Agent incremental SSE delta.tool_calls assembly executing local tool and streaming final structured JSON output",
+      "fixture": "fixtures/103_ai_agent_sse_streaming_tool_calls.json"
+    },
+    {
+      "id": "104_ai_agent_sse_stream_token_and_byte_caps",
+      "category": "security",
+      "description": "SSE streaming AI Agent DoS caps enforcing maxStreamTokens and maxStreamBytes bounds via continueErrorOutput",
+      "fixture": "fixtures/104_ai_agent_sse_stream_token_and_byte_caps.json"
+    },
+    {
+      "id": "105_webhook_token_bucket_rate_limit_429",
+      "category": "server-rate-limit",
+      "description": "Live WebhookServer per-webhook token-bucket rate limiter returning 429 Too Many Requests + Retry-After header and Prometheus 429 metric",
+      "fixture": "fixtures/105_webhook_token_bucket_rate_limit_429.json"
+    },
+    {
+      "id": "106_webhook_per_route_isolated_rate_limits",
+      "category": "server-rate-limit",
+      "description": "Independent per-webhook token buckets isolating burst exhaustion on route A from route B",
+      "fixture": "fixtures/106_webhook_per_route_isolated_rate_limits.json"
+    },
+    {
+      "id": "107_dlq_capture_secret_redaction_and_http_replay",
+      "category": "dlq",
+      "description": "Persistent SQLite DLQ capturing failed webhook execution with strict secret redaction, REST inspection, and HTTP replay recovery",
+      "fixture": "fixtures/107_dlq_capture_secret_redaction_and_http_replay.json"
+    },
+    {
+      "id": "108_dlq_full_replay_and_failed_replay_tracking",
+      "category": "dlq",
+      "description": "DLQ multi-attempt replay tracking (pending -> replay_failed -> replayed) with replay_count increments and execution lineage",
+      "fixture": "fixtures/108_dlq_full_replay_and_failed_replay_tracking.json"
+    },
+    {
+      "id": "109_rss_feed_read_rss2_live_http_mock",
+      "category": "rss-atom",
+      "description": "n8n-nodes-base.rssFeedRead live HTTP mock RSS 2.0 XML parsing with CDATA, dc:creator, content:encoded, RFC 2822->ISO date, categories, and enclosures",
+      "fixture": "fixtures/109_rss_feed_read_rss2_live_http_mock.json"
+    },
+    {
+      "id": "110_rss_feed_read_atom1_inline_and_namespaces",
+      "category": "rss-atom",
+      "description": "n8n-nodes-base.rssFeedRead Atom 1.0 inline XML parsing with alternate/enclosure links, author name, categories, and item limit",
+      "fixture": "fixtures/110_rss_feed_read_atom1_inline_and_namespaces.json"
+    },
+    {
+      "id": "111_rss_feed_read_malformed_xml_and_xxe_safety",
+      "category": "security",
+      "description": "rssFeedRead rejecting XXE/DOCTYPE ENTITY billion-laughs payloads, malformed XML tags, and cloud metadata SSRF targets",
+      "fixture": "fixtures/111_rss_feed_read_malformed_xml_and_xxe_safety.json"
+    },
+    {
+      "id": "112_spreadsheet_xlsx_write_and_read_roundtrip",
+      "category": "spreadsheet-xlsx",
+      "description": "Pure-Rust OOXML .xlsx workbook write & read roundtrip preserving strings, sharedStrings, ints/floats, booleans, and Excel serial dates",
+      "fixture": "fixtures/112_spreadsheet_xlsx_write_and_read_roundtrip.json"
+    },
+    {
+      "id": "113_spreadsheet_xlsx_multi_sheet_workbook",
+      "category": "spreadsheet-xlsx",
+      "description": "Multi-sheet OOXML .xlsx creation via sheetNameField and selective single-sheet & readAllSheets extraction",
+      "fixture": "fixtures/113_spreadsheet_xlsx_multi_sheet_workbook.json"
+    },
+    {
+      "id": "114_spreadsheet_xlsx_formula_injection_sanitization",
+      "category": "security",
+      "description": "Formula-injection-safe .xlsx and CSV export neutralizing leading =, +, -, @ cell values with quote prefix",
+      "fixture": "fixtures/114_spreadsheet_xlsx_formula_injection_sanitization.json"
+    },
+    {
+      "id": "115_spreadsheet_xlsx_zip_bomb_16mib_rejection",
+      "category": "security",
+      "description": "Compressed 17 MiB OOXML .xlsx zip-bomb deterministically rejected by 16 MiB MAX_DECOMPRESSED_BYTES cap",
+      "fixture": "fixtures/115_spreadsheet_xlsx_zip_bomb_16mib_rejection.json"
+    },
+    {
+      "id": "116_datetime_business_days_and_holidays",
+      "category": "datetime",
+      "description": "n8n-nodes-base.dateTime businessDays add/subtract & getTimeBetweenDates skipping weekends and custom holiday dates",
+      "fixture": "fixtures/116_datetime_business_days_and_holidays.json"
+    },
+    {
+      "id": "117_datetime_round_start_end_and_iana_timezones",
+      "category": "datetime",
+      "description": "dateTime roundToDate startOf/endOf period (leap-year month, quarter, week), IANA timezone conversion, and multi-unit duration diff",
+      "fixture": "fixtures/117_datetime_round_start_end_and_iana_timezones.json"
+    },
+    {
+      "id": "118_split_in_batches_loop_over_items_v3",
+      "category": "flow-control",
+      "description": "n8n-nodes-base.loopOverItems v3 batched loop with batch metadata, inner filter dropping an entire batch, and Done output collection",
+      "fixture": "fixtures/118_split_in_batches_loop_over_items_v3.json"
+    },
+    {
+      "id": "119_respond_to_webhook_binary_xlsx_download",
+      "category": "server-binary",
+      "description": "Live WebhookServer returning raw binary .xlsx workbook via respondToWebhook binary mode with custom 201 status, headers, and PKZIP magic",
+      "fixture": "fixtures/119_respond_to_webhook_binary_xlsx_download.json"
+    },
+    {
+      "id": "120_respond_to_webhook_custom_status_headers_and_redirect",
+      "category": "server-binary",
+      "description": "Live WebhookServer respondToWebhook custom Content-Type text/csv, 204 No Content, and 302 Location redirect",
+      "fixture": "fixtures/120_respond_to_webhook_custom_status_headers_and_redirect.json"
+    },
+    {
+      "id": "121_e2e_rss_to_xlsx_to_sse_ai_agent_pipeline",
+      "category": "e2e-pass7",
+      "description": "End-to-end Pass 7 pipeline: live RSS 2.0 mock -> loopOverItems v3 -> dateTime businessDays SLA -> OOXML .xlsx export/verify -> SSE AI Agent digest",
+      "fixture": "fixtures/121_e2e_rss_to_xlsx_to_sse_ai_agent_pipeline.json"
+    },
+    {
+      "id": "122_e2e_webhook_rate_limit_dlq_recovery_and_metrics",
+      "category": "e2e-pass7",
+      "description": "End-to-end live server operations: per-webhook 429 rate limiting, redacted DLQ capture, HTTP DLQ replay recovery, and Prometheus metrics",
+      "fixture": "fixtures/122_e2e_webhook_rate_limit_dlq_recovery_and_metrics.json"
     }
   ]
 }

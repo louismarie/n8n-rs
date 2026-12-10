@@ -7,10 +7,11 @@ use clap::{Parser, Subcommand};
 use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConfig, MockS3Config};
 use n8n_rs_core::{
     build_multipart_form_data, compute_hmac_sha256_hex, execute_http_request,
-    execute_http_request_bytes_with_policy, execute_workflow_with_options, validate_workflow,
-    CredentialCipher, ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec,
-    HttpSecurityPolicy, MultipartOutPart, QueueConfig, ServerConfig, Storage, WebhookServer,
-    Workflow, DEFAULT_MULTIPART_BOUNDARY,
+    execute_http_request_bytes_with_policy, execute_workflow_capturing_failure,
+    execute_workflow_with_options, validate_workflow, CredentialCipher, ExecutionOptions,
+    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MultipartOutPart,
+    QueueConfig, ServerConfig, Storage, WebhookRateLimitConfig, WebhookServer, Workflow,
+    DEFAULT_MULTIPART_BOUNDARY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,7 +68,12 @@ struct MockHttpStep {
     status: u16,
     #[serde(default = "default_status_text")]
     status_text: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
     body: Value,
+    #[serde(default)]
+    raw_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +88,8 @@ struct MockHttpRoute {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     body: Value,
+    #[serde(default)]
+    raw_body: Option<String>,
     #[serde(default)]
     raw_body_repeat_bytes: Option<usize>,
     #[serde(default)]
@@ -163,6 +171,12 @@ struct LiveWebhookRequestSpec {
     #[serde(default)]
     use_prev_resume_url: bool,
     #[serde(default)]
+    use_prev_dlq_get_url: bool,
+    #[serde(default)]
+    use_prev_dlq_replay_url: bool,
+    #[serde(default)]
+    follow_redirects: Option<bool>,
+    #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default)]
     query: BTreeMap<String, String>,
@@ -179,6 +193,10 @@ struct LiveWebhookRequestSpec {
     expected_status: u16,
     #[serde(default)]
     expected_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    expected_headers_present: Vec<String>,
+    #[serde(default)]
+    expected_binary_magic_hex: Option<String>,
     #[serde(default)]
     expected_body: Option<Value>,
     #[serde(default)]
@@ -382,18 +400,29 @@ fn spawn_mock_http_server(
                     route_hits[ridx] = hit.saturating_add(1);
                     if !r.sequence.is_empty() {
                         let step = &r.sequence[hit.min(r.sequence.len() - 1)];
-                        (
-                            step.status,
-                            step.status_text.as_str(),
-                            r.headers.clone(),
-                            serde_json::to_string(&step.body).unwrap_or_else(|_| "{}".to_string()),
-                        )
+                        let mut hdrs = r.headers.clone();
+                        for (hk, hv) in &step.headers {
+                            hdrs.insert(hk.clone(), hv.clone());
+                        }
+                        let body_s = if let Some(ref raw) = step.raw_body {
+                            raw.clone()
+                        } else {
+                            serde_json::to_string(&step.body).unwrap_or_else(|_| "{}".to_string())
+                        };
+                        (step.status, step.status_text.as_str(), hdrs, body_s)
                     } else if let Some(repeat_n) = r.raw_body_repeat_bytes {
                         (
                             r.status,
                             r.status_text.as_str(),
                             r.headers.clone(),
                             "X".repeat(repeat_n),
+                        )
+                    } else if let Some(ref raw) = r.raw_body {
+                        (
+                            r.status,
+                            r.status_text.as_str(),
+                            r.headers.clone(),
+                            raw.clone(),
                         )
                     } else {
                         (
@@ -412,12 +441,19 @@ fn spawn_mock_http_server(
                 ),
             };
 
+            let content_type = extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("application/json");
             let mut resp = format!(
-                "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
                 body_str.len()
             );
             for (hk, hv) in &extra_headers {
-                resp.push_str(&format!("{hk}: {hv}\r\n"));
+                if !hk.eq_ignore_ascii_case("content-type") {
+                    resp.push_str(&format!("{hk}: {hv}\r\n"));
+                }
             }
             resp.push_str("\r\n");
             resp.push_str(&body_str);
@@ -862,6 +898,11 @@ fn eval_live_server_fixture(
         .map(|n| n as usize)
         .unwrap_or(n8n_rs_core::DEFAULT_MAX_UPLOAD_BYTES);
 
+    let default_webhook_rate_limit: Option<WebhookRateLimitConfig> = fixture
+        .get("server_default_rate_limit")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+
     let enc_creds_opt: Option<FixtureEncryptedCredentials> = fixture
         .get("encrypted_credentials")
         .map(|v| serde_json::from_value(v.clone()))
@@ -877,6 +918,7 @@ fn eval_live_server_fixture(
         encryption_key,
         enable_cron_runner: false,
         max_upload_bytes,
+        default_webhook_rate_limit,
         ..ServerConfig::default()
     })?;
     if let Some(ref creds) = enc_creds_opt {
@@ -887,6 +929,7 @@ fn eval_live_server_fixture(
     let base = server.base_url();
 
     let mut prev_resume_url: Option<String> = None;
+    let mut prev_dlq_id: Option<String> = None;
 
     for (idx, req_spec) in requests.iter().enumerate() {
         let mut headers = req_spec.headers.clone();
@@ -959,6 +1002,30 @@ fn eval_live_server_fixture(
                     ));
                 }
             }
+        } else if req_spec.use_prev_dlq_get_url {
+            match prev_dlq_id.as_deref() {
+                Some(id) => format!("/api/v1/dlq/{id}"),
+                None => {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!("live webhook req {idx} requested prev dlqId GET URL, but none was returned"),
+                    ));
+                }
+            }
+        } else if req_spec.use_prev_dlq_replay_url {
+            match prev_dlq_id.as_deref() {
+                Some(id) => format!("/api/v1/dlq/{id}/replay"),
+                None => {
+                    server.shutdown();
+                    return Ok((
+                        false,
+                        idx,
+                        format!("live webhook req {idx} requested prev dlqId replay URL, but none was returned"),
+                    ));
+                }
+            }
         } else {
             req_spec.path.clone()
         };
@@ -974,8 +1041,11 @@ fn eval_live_server_fixture(
         let raw_ref = raw_bytes_opt
             .as_deref()
             .or_else(|| spec.body.as_deref().map(str::as_bytes));
-        let resp =
-            execute_http_request_bytes_with_policy(&spec, raw_ref, &HttpSecurityPolicy::default())?;
+        let mut client_policy = HttpSecurityPolicy::default();
+        if let Some(follow) = req_spec.follow_redirects {
+            client_policy.follow_redirects = follow;
+        }
+        let resp = execute_http_request_bytes_with_policy(&spec, raw_ref, &client_policy)?;
         if resp.status != req_spec.expected_status {
             server.shutdown();
             return Ok((
@@ -996,6 +1066,36 @@ fn eval_live_server_fixture(
                     idx,
                     format!(
                         "live webhook req {idx} header '{hk}' mismatch: expected '{hv}', got {found:?}"
+                    ),
+                ));
+            }
+        }
+        for hk in &req_spec.expected_headers_present {
+            if !resp.headers.contains_key(&hk.to_ascii_lowercase()) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!("live webhook req {idx} missing expected header '{hk}'"),
+                ));
+            }
+        }
+        if let Some(ref magic_hex) = req_spec.expected_binary_magic_hex {
+            let magic_len = magic_hex.len() / 2;
+            let actual_hex: String = resp
+                .body_bytes
+                .get(..magic_len)
+                .unwrap_or(&[])
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if !actual_hex.eq_ignore_ascii_case(magic_hex) {
+                server.shutdown();
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "live webhook req {idx} binary magic mismatch: expected '{magic_hex}', got '{actual_hex}'"
                     ),
                 ));
             }
@@ -1039,6 +1139,9 @@ fn eval_live_server_fixture(
         if let Some(ru) = resp.body_json.get("resumeUrl").and_then(Value::as_str) {
             prev_resume_url = Some(ru.to_string());
         }
+        if let Some(did) = resp.body_json.get("dlqId").and_then(Value::as_str) {
+            prev_dlq_id = Some(did.to_string());
+        }
     }
 
     if let Some(handle) = mock_server {
@@ -1077,8 +1180,10 @@ fn eval_live_server_fixture(
             requests
                 .iter()
                 .filter(|r| {
-                    !matches!(r.expected_status, 400 | 401 | 404 | 413)
+                    !matches!(r.expected_status, 400 | 401 | 404 | 413 | 429)
                         && !matches!(r.path.as_str(), "/healthz" | "/readyz" | "/metrics")
+                        && !r.path.starts_with("/api/v1/dlq")
+                        && !r.use_prev_dlq_get_url
                 })
                 .count()
         });
@@ -2060,6 +2165,7 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
                 body: json!({
                     "choices": [{"message": {"role": "assistant", "content": "Invoice inv_pg16_9001 ($49.00) persisted to PG16, cached in Redis, and archived to S3."}}]
                 }),
+                raw_body: None,
                 raw_body_repeat_bytes: None,
                 sequence: Vec::new(),
             },
@@ -2070,6 +2176,7 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
                 status_text: "OK".to_string(),
                 headers: BTreeMap::new(),
                 body: json!({"ok": true, "channel": "C-BILLING", "ts": "1770000100.000200"}),
+                raw_body: None,
                 raw_body_repeat_bytes: None,
                 sequence: Vec::new(),
             },
@@ -2202,7 +2309,146 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         .into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack verified, container cleaned up)");
+    // Pass 7 Live PG16 Multi-Workflow Persistent DLQ Recovery Oracle:
+    // 1. Order workflow fails on PG16 FK violation (missing customer row) -> captured in SQLite DLQ with strict secret redaction
+    // 2. Customer provisioning workflow creates the missing parent row in live PG16
+    // 3. Persistent DLQ replay resumes from `InsertOrder` against live PG16 and commits the order!
+    let dlq_storage = Storage::open_in_memory()?;
+    let setup_fk_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-dlq-schema",
+        "name": "PG16 DLQ Schema Setup",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "InitFk", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "executeQuery",
+                "setupQueries": [
+                    "DROP TABLE IF EXISTS dlq_orders",
+                    "DROP TABLE IF EXISTS dlq_customers",
+                    "CREATE TABLE dlq_customers (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+                    "CREATE TABLE dlq_orders (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL REFERENCES dlq_customers(id), total_cents INTEGER NOT NULL)"
+                ],
+                "query": "SELECT 1 AS ready"
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "InitFk", "type": "main", "index": 0}]]}}
+    }))?;
+    let pg_live_opts = ExecutionOptions {
+        live_postgres: true,
+        ..ExecutionOptions::default()
+    };
+    let _ = execute_workflow_with_options(&setup_fk_wf, vec![json!({})], &pg_live_opts)?;
+
+    let order_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-dlq-order-ingest",
+        "name": "PG16 Order Ingest",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "NormalizeOrder", "type": "n8n-nodes-base.set", "parameters": {
+                "keepOnlySet": true,
+                "assignments": {"assignments": [
+                    {"id": "a1", "name": "orderId", "value": "={{ $json.body.orderId }}", "type": "string"},
+                    {"id": "a2", "name": "customerId", "value": "={{ $json.body.customerId }}", "type": "string"},
+                    {"id": "a3", "name": "totalCents", "value": "={{ $json.body.totalCents }}", "type": "number"}
+                ]}
+            }},
+            {"id": "3", "name": "InsertOrder", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "insert",
+                "returning": true,
+                "table": "dlq_orders",
+                "columns": {"value": {
+                    "id": "={{ $json.orderId }}",
+                    "customer_id": "={{ $json.customerId }}",
+                    "total_cents": "={{ $json.totalCents }}"
+                }}
+            }}
+        ],
+        "connections": {
+            "Start": {"main": [[{"node": "NormalizeOrder", "type": "main", "index": 0}]]},
+            "NormalizeOrder": {"main": [[{"node": "InsertOrder", "type": "main", "index": 0}]]}
+        }
+    }))?;
+    dlq_storage.upsert_workflow(&order_wf)?;
+
+    let incoming_order = vec![json!({
+        "headers": {"authorization": "Bearer super_secret_pg16_dlq_token_999"},
+        "body": {"orderId": "ORD-DLQ-77", "customerId": "CUST-MISSING-1", "totalCents": 12500}
+    })];
+    let failed_snap = match execute_workflow_capturing_failure(
+        &order_wf,
+        incoming_order.clone(),
+        &pg_live_opts,
+    ) {
+        Err(snap) => snap,
+        Ok(_) => return Err("expected PG16 FK violation before customer creation".into()),
+    };
+    let dlq_id = dlq_storage.record_dead_letter(
+        "exec-pg16-fk-fail",
+        "pg16-dlq-order-ingest",
+        "PG16 Order Ingest",
+        "webhook",
+        failed_snap.failed_node.as_deref(),
+        &failed_snap.error.to_string(),
+        &incoming_order,
+        &failed_snap.partial_outputs,
+        &BTreeMap::new(),
+    )?;
+    let stored_dlq = dlq_storage
+        .get_dead_letter(&dlq_id)?
+        .ok_or("DLQ entry missing after record_dead_letter")?;
+    let dlq_json_str = serde_json::to_string(&stored_dlq)?;
+    if dlq_json_str.contains("super_secret_pg16_dlq_token_999") || dlq_json_str.contains(pw) {
+        return Err("PG16 DLQ entry leaked secret token or database password".into());
+    }
+    if stored_dlq.failed_node.as_deref() != Some("InsertOrder") {
+        return Err(format!(
+            "PG16 DLQ expected failed_node InsertOrder, got {:?}",
+            stored_dlq.failed_node
+        )
+        .into());
+    }
+
+    // Second workflow provisions the missing parent customer in live PG16
+    let provision_cust_wf: Workflow = serde_json::from_value(json!({
+        "id": "pg16-provision-customer",
+        "name": "PG16 Provision Customer",
+        "nodes": [
+            {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+            {"id": "2", "name": "InsertCust", "type": "n8n-nodes-base.postgres", "parameters": {
+                "connectionString": conn_url,
+                "operation": "insert",
+                "returning": true,
+                "table": "dlq_customers",
+                "columns": {"value": {"id": "CUST-MISSING-1", "name": "Recovered Corp"}}
+            }}
+        ],
+        "connections": {"Start": {"main": [[{"node": "InsertCust", "type": "main", "index": 0}]]}}
+    }))?;
+    let _ = execute_workflow_with_options(&provision_cust_wf, vec![json!({})], &pg_live_opts)?;
+
+    // Replay the persisted DLQ entry strictly from `InsertOrder` against live PG16
+    let replay_out = dlq_storage.replay_dead_letter(&dlq_id, None, &pg_live_opts, true)?;
+    if replay_out.status != "replayed" || replay_out.replay_count != 1 {
+        return Err(format!(
+            "PG16 DLQ replay failed: status={}, err={:?}",
+            replay_out.status, replay_out.error_message
+        )
+        .into());
+    }
+    let committed_id = replay_out
+        .result
+        .as_ref()
+        .and_then(|r| r.node_outputs.get("InsertOrder"))
+        .and_then(|b| b.first())
+        .and_then(|v| v.first())
+        .and_then(|o| o.get("id"))
+        .and_then(Value::as_str);
+    if committed_id != Some("ORD-DLQ-77") {
+        return Err(format!("PG16 DLQ replay row mismatch: got {committed_id:?}").into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Multi-Workflow Persistent DLQ Recovery verified, container cleaned up)");
     Ok(())
 }
 

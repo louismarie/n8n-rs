@@ -24,6 +24,307 @@ pub const DEFAULT_LOCAL_EMBEDDING_DIMS: usize = 32;
 pub const MAX_AGENT_ITERATIONS_CAP: usize = 50;
 /// Default AI agent max iterations matching upstream n8n.
 pub const DEFAULT_AGENT_MAX_ITERATIONS: usize = 10;
+/// Default hard byte cap for assembled OpenAI-compatible SSE streams (4 MiB).
+pub const DEFAULT_MAX_SSE_BYTES: usize = 4 * 1024 * 1024;
+/// Default hard chunk/token event cap for OpenAI-compatible SSE streams.
+pub const DEFAULT_MAX_SSE_CHUNKS: usize = 100_000;
+
+/// Assembled assistant message reconstructed from an OpenAI-compatible SSE stream
+/// (`text/event-stream` with `data: {"choices":[{"delta":{...}}]}` and `data: [DONE]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SseAssembledMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    pub chunk_count: usize,
+    pub done_received: bool,
+    pub assembled_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+}
+
+#[derive(Debug, Default)]
+struct SseToolCallBuilder {
+    id: String,
+    call_type: String,
+    name: String,
+    arguments: String,
+}
+
+/// Parses an OpenAI-compatible Server-Sent Events (`text/event-stream`) payload into a single
+/// assembled assistant message, enforcing hard `max_bytes` and `max_chunks` limits.
+/// Supports incremental `delta.content`, incremental `delta.tool_calls`, `usage`, SSE comments,
+/// multi-line `data:` frames, CRLF/LF line endings, and `data: [DONE]` termination.
+pub fn parse_openai_sse_stream(
+    raw: &str,
+    max_bytes: usize,
+    max_chunks: usize,
+) -> Result<SseAssembledMessage, EngineError> {
+    let byte_cap = max_bytes.max(1);
+    let chunk_cap = max_chunks.max(1);
+    if raw.len() > byte_cap {
+        return Err(EngineError::HttpResponseLimitExceeded {
+            max_bytes: byte_cap,
+        });
+    }
+
+    let mut role = "assistant".to_string();
+    let mut content = String::new();
+    let mut tool_builders: BTreeMap<usize, SseToolCallBuilder> = BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut chunk_count = 0usize;
+    let mut assembled_bytes = 0usize;
+    let mut done_received = false;
+
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    let flush_event = |lines: &mut Vec<&str>,
+                       role: &mut String,
+                       content: &mut String,
+                       tool_builders: &mut BTreeMap<usize, SseToolCallBuilder>,
+                       finish_reason: &mut Option<String>,
+                       model: &mut Option<String>,
+                       usage: &mut Option<Value>,
+                       chunk_count: &mut usize,
+                       assembled_bytes: &mut usize,
+                       done_received: &mut bool|
+     -> Result<bool, EngineError> {
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        let payload = lines.join("\n");
+        lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if trimmed == "[DONE]" {
+            *done_received = true;
+            return Ok(true);
+        }
+
+        let val: Value =
+            serde_json::from_str(trimmed).map_err(|e| EngineError::NodeExecutionFailed {
+                node: "ai_agent_sse".to_string(),
+                message: format!("invalid JSON in SSE data frame: {e}"),
+            })?;
+
+        if let Some(err_obj) = val.get("error") {
+            let err_msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| err_obj.to_string());
+            return Err(EngineError::NodeExecutionFailed {
+                node: "ai_agent_sse".to_string(),
+                message: format!("SSE stream error: {err_msg}"),
+            });
+        }
+
+        if let Some(m) = val.get("model").and_then(Value::as_str) {
+            if !m.is_empty() {
+                *model = Some(m.to_string());
+            }
+        }
+        if let Some(u) = val.get("usage") {
+            if !u.is_null() {
+                *usage = Some(u.clone());
+            }
+        }
+
+        let Some(first_choice) = val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+        else {
+            return Ok(false);
+        };
+
+        if let Some(fr) = first_choice.get("finish_reason").and_then(Value::as_str) {
+            if !fr.is_empty() {
+                *finish_reason = Some(fr.to_string());
+            }
+        }
+
+        let delta = first_choice
+            .get("delta")
+            .or_else(|| first_choice.get("message"));
+        let Some(delta_obj) = delta.and_then(Value::as_object) else {
+            return Ok(false);
+        };
+
+        let mut counted_this_frame = false;
+
+        if let Some(r) = delta_obj.get("role").and_then(Value::as_str) {
+            if !r.is_empty() {
+                *role = r.to_string();
+            }
+        }
+
+        if let Some(piece) = delta_obj.get("content").and_then(Value::as_str) {
+            if !piece.is_empty() {
+                *chunk_count = chunk_count.saturating_add(1);
+                counted_this_frame = true;
+                if *chunk_count > chunk_cap {
+                    return Err(EngineError::NodeExecutionFailed {
+                        node: "ai_agent_sse".to_string(),
+                        message: format!(
+                            "SSE stream exceeded maximum chunk/token limit ({chunk_cap})"
+                        ),
+                    });
+                }
+                *assembled_bytes = assembled_bytes.saturating_add(piece.len());
+                if *assembled_bytes > byte_cap {
+                    return Err(EngineError::HttpResponseLimitExceeded {
+                        max_bytes: byte_cap,
+                    });
+                }
+                content.push_str(piece);
+            }
+        }
+
+        if let Some(tc_arr) = delta_obj.get("tool_calls").and_then(Value::as_array) {
+            if !tc_arr.is_empty() && !counted_this_frame {
+                *chunk_count = chunk_count.saturating_add(1);
+                if *chunk_count > chunk_cap {
+                    return Err(EngineError::NodeExecutionFailed {
+                        node: "ai_agent_sse".to_string(),
+                        message: format!(
+                            "SSE stream exceeded maximum chunk/token limit ({chunk_cap})"
+                        ),
+                    });
+                }
+            }
+            for (fallback_idx, tc) in tc_arr.iter().enumerate() {
+                let idx = tc
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(fallback_idx);
+                let builder = tool_builders.entry(idx).or_default();
+                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                    if !id.is_empty() {
+                        builder.id = id.to_string();
+                    }
+                }
+                if let Some(t) = tc.get("type").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        builder.call_type = t.to_string();
+                    }
+                }
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        *assembled_bytes = assembled_bytes.saturating_add(name.len());
+                        if *assembled_bytes > byte_cap {
+                            return Err(EngineError::HttpResponseLimitExceeded {
+                                max_bytes: byte_cap,
+                            });
+                        }
+                        builder.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        *assembled_bytes = assembled_bytes.saturating_add(args.len());
+                        if *assembled_bytes > byte_cap {
+                            return Err(EngineError::HttpResponseLimitExceeded {
+                                max_bytes: byte_cap,
+                            });
+                        }
+                        builder.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+
+        Ok(false)
+    };
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            let stop = flush_event(
+                &mut data_lines,
+                &mut role,
+                &mut content,
+                &mut tool_builders,
+                &mut finish_reason,
+                &mut model,
+                &mut usage,
+                &mut chunk_count,
+                &mut assembled_bytes,
+                &mut done_received,
+            )?;
+            if stop {
+                break;
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(value);
+        }
+    }
+
+    if !done_received && !data_lines.is_empty() {
+        let _ = flush_event(
+            &mut data_lines,
+            &mut role,
+            &mut content,
+            &mut tool_builders,
+            &mut finish_reason,
+            &mut model,
+            &mut usage,
+            &mut chunk_count,
+            &mut assembled_bytes,
+            &mut done_received,
+        )?;
+    }
+
+    let tool_calls: Vec<Value> = tool_builders
+        .into_iter()
+        .map(|(idx, b)| {
+            let id = if b.id.is_empty() {
+                format!("call_sse_{idx}")
+            } else {
+                b.id
+            };
+            let call_type = if b.call_type.is_empty() {
+                "function".to_string()
+            } else {
+                b.call_type
+            };
+            json!({
+                "id": id,
+                "type": call_type,
+                "function": {
+                    "name": b.name,
+                    "arguments": b.arguments
+                }
+            })
+        })
+        .collect();
+
+    Ok(SseAssembledMessage {
+        role,
+        content,
+        tool_calls,
+        finish_reason,
+        chunk_count,
+        done_received,
+        assembled_bytes,
+        model,
+        usage,
+    })
+}
 
 // ============================================================================
 // 1. Recursive Character Text Splitter
@@ -1468,6 +1769,28 @@ pub fn exec_ai_agent(
         .and_then(Value::as_u64)
         .unwrap_or(30_000);
 
+    let stream_enabled = params
+        .get("stream")
+        .or_else(|| params.get("options").and_then(|o| o.get("stream")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let max_stream_bytes = params
+        .get("maxStreamBytes")
+        .or_else(|| params.get("options").and_then(|o| o.get("maxStreamBytes")))
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).max(1))
+        .unwrap_or(DEFAULT_MAX_SSE_BYTES);
+
+    let max_stream_chunks = params
+        .get("maxStreamTokens")
+        .or_else(|| params.get("maxStreamChunks"))
+        .or_else(|| params.get("options").and_then(|o| o.get("maxStreamTokens")))
+        .or_else(|| params.get("options").and_then(|o| o.get("maxStreamChunks")))
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).max(1))
+        .unwrap_or(DEFAULT_MAX_SSE_CHUNKS);
+
     let tool_specs = params
         .get("tools")
         .and_then(Value::as_array)
@@ -1568,6 +1891,9 @@ pub fn exec_ai_agent(
             {
                 req_payload.insert("max_tokens".to_string(), Value::from(max_toks));
             }
+            if stream_enabled {
+                req_payload.insert("stream".to_string(), Value::Bool(true));
+            }
             if let Some(rf) = params.get("responseFormat") {
                 req_payload.insert("response_format".to_string(), rf.clone());
             } else if structured_output {
@@ -1582,6 +1908,9 @@ pub fn exec_ai_agent(
 
             let mut wire_headers = BTreeMap::new();
             wire_headers.insert("Content-Type".to_string(), "application/json".to_string());
+            if stream_enabled {
+                wire_headers.insert("Accept".to_string(), "text/event-stream".to_string());
+            }
             let mut logged_headers = wire_headers.clone();
             for (hk, hv) in &injected_auth {
                 wire_headers.insert(hk.clone(), hv.clone());
@@ -1598,7 +1927,15 @@ pub fn exec_ai_agent(
                 timeout_ms,
             };
 
-            let resp = match execute_http_request_with_policy(&spec, security_policy) {
+            let effective_policy = if stream_enabled {
+                let mut p = security_policy.clone();
+                p.max_response_bytes = p.max_response_bytes.min(max_stream_bytes);
+                p
+            } else {
+                security_policy.clone()
+            };
+
+            let resp = match execute_http_request_with_policy(&spec, &effective_policy) {
                 Ok(r) if r.status < 400 => {
                     recorded.push(RecordedHttpRequest {
                         node_name: node.name.clone(),
@@ -1656,19 +1993,63 @@ pub fn exec_ai_agent(
                 }
             };
 
-            let Some(message) = resp
-                .body_json
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(|first| first.get("message"))
-            else {
-                loop_error = Some(EngineError::NodeExecutionFailed {
-                    node: node.name.clone(),
-                    message: "OpenAI response missing 'choices[0].message'".into(),
-                });
-                break;
+            let resp_is_sse = stream_enabled
+                && (resp
+                    .headers
+                    .get("content-type")
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                    || resp.body_text.trim_start().starts_with("data:")
+                    || resp.body_text.trim_start().starts_with("event:")
+                    || resp.body_text.trim_start().starts_with(':'));
+
+            let (message_owned, usage_opt, sse_meta) = if resp_is_sse {
+                match parse_openai_sse_stream(&resp.body_text, max_stream_bytes, max_stream_chunks)
+                {
+                    Ok(assembled) => {
+                        let mut msg_map = Map::new();
+                        msg_map.insert("role".to_string(), Value::String(assembled.role.clone()));
+                        msg_map.insert(
+                            "content".to_string(),
+                            Value::String(assembled.content.clone()),
+                        );
+                        if !assembled.tool_calls.is_empty() {
+                            msg_map.insert(
+                                "tool_calls".to_string(),
+                                Value::Array(assembled.tool_calls.clone()),
+                            );
+                        }
+                        (
+                            Value::Object(msg_map),
+                            assembled.usage.clone(),
+                            Some((
+                                assembled.chunk_count,
+                                assembled.done_received,
+                                assembled.finish_reason.clone(),
+                            )),
+                        )
+                    }
+                    Err(err) => {
+                        loop_error = Some(err);
+                        break;
+                    }
+                }
+            } else {
+                let Some(message) = resp
+                    .body_json
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|first| first.get("message"))
+                else {
+                    loop_error = Some(EngineError::NodeExecutionFailed {
+                        node: node.name.clone(),
+                        message: "OpenAI response missing 'choices[0].message'".into(),
+                    });
+                    break;
+                };
+                (message.clone(), resp.body_json.get("usage").cloned(), None)
             };
+            let message = &message_owned;
 
             let tool_calls = message
                 .get("tool_calls")
@@ -1771,8 +2152,16 @@ pub fn exec_ai_agent(
                     Value::Array(intermediate_steps.clone()),
                 );
                 out_obj.insert("model".to_string(), Value::String(model.to_string()));
-                if let Some(usage) = resp.body_json.get("usage") {
-                    out_obj.insert("usage".to_string(), usage.clone());
+                if let Some(usage) = usage_opt {
+                    out_obj.insert("usage".to_string(), usage);
+                }
+                if let Some((chunks, done, finish_reason)) = sse_meta {
+                    out_obj.insert("streamed".to_string(), Value::Bool(true));
+                    out_obj.insert("streamChunks".to_string(), Value::from(chunks));
+                    out_obj.insert("streamDone".to_string(), Value::Bool(done));
+                    if let Some(fr) = finish_reason {
+                        out_obj.insert("finishReason".to_string(), Value::String(fr));
+                    }
                 }
                 final_item = Some(Value::Object(out_obj));
                 break;

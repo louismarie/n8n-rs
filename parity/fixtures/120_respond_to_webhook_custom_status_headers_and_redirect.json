@@ -1,0 +1,95 @@
+{
+  "workflows": [
+    {
+      "id": "wf-resp-csv-custom",
+      "name": "Respond Custom Content-Type CSV",
+      "active": true,
+      "nodes": [
+        {"id": "1", "name": "H1", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "GET", "path": "resp/csv"}},
+        {
+          "id": "2",
+          "name": "R1",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "text",
+            "responseBody": "id,label\n1,alpha",
+            "options": {
+              "responseCode": 200,
+              "responseHeaders": {
+                "entries": [
+                  {"name": "Content-Type", "value": "text/csv; charset=utf-8"},
+                  {"name": "X-Custom-Format", "value": "csv"}
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "connections": {"H1": {"main": [[{"node": "R1", "type": "main", "index": 0}]]}}
+    },
+    {
+      "id": "wf-resp-204",
+      "name": "Respond 204 No Content",
+      "active": true,
+      "nodes": [
+        {"id": "1", "name": "H2", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "POST", "path": "resp/nodata"}},
+        {
+          "id": "2",
+          "name": "R2",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "noData",
+            "options": {"responseCode": 204}
+          }
+        }
+      ],
+      "connections": {"H2": {"main": [[{"node": "R2", "type": "main", "index": 0}]]}}
+    },
+    {
+      "id": "wf-resp-redirect",
+      "name": "Respond 302 Redirect",
+      "active": true,
+      "nodes": [
+        {"id": "1", "name": "H3", "type": "n8n-nodes-base.webhook", "parameters": {"httpMethod": "GET", "path": "resp/go"}},
+        {
+          "id": "2",
+          "name": "R3",
+          "type": "n8n-nodes-base.respondToWebhook",
+          "parameters": {
+            "respondWith": "redirect",
+            "redirectURL": "https://example.org/docs"
+          }
+        }
+      ],
+      "connections": {"H3": {"main": [[{"node": "R3", "type": "main", "index": 0}]]}}
+    }
+  ],
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/webhook/resp/csv",
+      "expected_status": 200,
+      "expected_headers": {
+        "content-type": "text/csv; charset=utf-8",
+        "x-custom-format": "csv"
+      },
+      "expected_body_contains": ["id,label\n1,alpha"]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/resp/nodata",
+      "body": {},
+      "expected_status": 204
+    },
+    {
+      "method": "GET",
+      "path": "/webhook/resp/go",
+      "follow_redirects": false,
+      "expected_status": 302,
+      "expected_headers": {
+        "location": "https://example.org/docs"
+      }
+    }
+  ],
+  "expected_persisted_executions": 3
+}

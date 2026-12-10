@@ -1,0 +1,67 @@
+{
+  "workflow": {
+    "name": "DateTime Business-Day Arithmetic With Holidays",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "Add3BizDays",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "addToDate",
+          "magnitude": "={{ $json.start }}",
+          "duration": 3,
+          "timeUnit": "businessDays",
+          "holidays": ["2026-07-06"],
+          "outputFieldName": "slaDue"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Sub2BizDays",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "subtractFromDate",
+          "magnitude": "={{ $json.slaDue }}",
+          "duration": 2,
+          "timeUnit": "businessDays",
+          "holidays": ["2026-07-06"],
+          "outputFieldName": "reminderAt"
+        }
+      },
+      {
+        "id": "4",
+        "name": "CountBizDays",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "getTimeBetweenDates",
+          "startDate": "={{ $json.start }}",
+          "endDate": "={{ $json.slaDue }}",
+          "units": "businessDays",
+          "holidays": ["2026-07-06"],
+          "outputFieldName": "bizSpan"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "Add3BizDays", "type": "main", "index": 0}]]},
+      "Add3BizDays": {"main": [[{"node": "Sub2BizDays", "type": "main", "index": 0}]]},
+      "Sub2BizDays": {"main": [[{"node": "CountBizDays", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"start": "2026-07-02T09:00:00Z"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "CountBizDays": [[
+        {
+          "start": "2026-07-02T09:00:00Z",
+          "slaDue": "2026-07-08T09:00:00.000Z",
+          "reminderAt": "2026-07-03T09:00:00.000Z",
+          "bizSpan": {"businessDays": 3}
+        }
+      ]]
+    }
+  }
+}

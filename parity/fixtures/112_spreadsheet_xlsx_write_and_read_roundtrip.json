@@ -1,0 +1,47 @@
+{
+  "workflow": {
+    "name": "SpreadsheetFile OOXML XLSX Typed Write & Read Roundtrip",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "WriteXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "fileName": "invoices.xlsx",
+          "sheetName": "Invoices",
+          "binaryPropertyName": "sheet"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ReadXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx",
+          "sheetName": "Invoices",
+          "binaryPropertyName": "sheet"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "WriteXlsx", "type": "main", "index": 0}]]},
+      "WriteXlsx": {"main": [[{"node": "ReadXlsx", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"active": true, "amount": 199.5, "created": "2026-03-15", "id": 101, "name": "Acme & Co"},
+    {"active": false, "amount": 42, "created": "2026-04-01T12:30:00Z", "id": 102, "name": "Beta Labs"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReadXlsx": [[
+        {"active": true, "amount": 199.5, "created": "2026-03-15", "id": 101, "name": "Acme & Co"},
+        {"active": false, "amount": 42, "created": "2026-04-01T12:30:00Z", "id": 102, "name": "Beta Labs"}
+      ]]
+    }
+  }
+}

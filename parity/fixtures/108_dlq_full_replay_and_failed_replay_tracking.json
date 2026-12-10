@@ -1,0 +1,81 @@
+{
+  "workflow": {
+    "id": "wf-dlq-retry-attempts",
+    "name": "DLQ Multi-Attempt Replay Tracking",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {"httpMethod": "POST", "path": "dlq/retry-track"}
+      },
+      {
+        "id": "2",
+        "name": "CheckAllow",
+        "type": "n8n-nodes-base.if",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $vars.allow }}", "rightValue": true, "operator": {"type": "boolean", "operation": "equals"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FailUpstream",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {"errorMessage": "upstream still unavailable"}
+      },
+      {
+        "id": "4",
+        "name": "FinishOk",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {"id": "f1", "name": "item", "value": "={{ $json.body.item }}", "type": "string"},
+              {"id": "f2", "name": "replayedOk", "value": true, "type": "boolean"}
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {"main": [[{"node": "CheckAllow", "type": "main", "index": 0}]]},
+      "CheckAllow": {
+        "main": [
+          [{"node": "FinishOk", "type": "main", "index": 0}],
+          [{"node": "FailUpstream", "type": "main", "index": 0}]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/dlq/retry-track",
+      "body": {"item": "SKU-77"},
+      "expected_status": 500,
+      "expected_body_contains": ["dlqId"]
+    },
+    {
+      "method": "POST",
+      "use_prev_dlq_replay_url": true,
+      "body": {"fromFailedNode": false, "vars": {"allow": false}},
+      "expected_status": 500,
+      "expected_body_contains": ["\"status\":\"replay_failed\"", "\"replay_count\":1"]
+    },
+    {
+      "method": "POST",
+      "use_prev_dlq_replay_url": true,
+      "body": {"fromFailedNode": false, "vars": {"allow": true}},
+      "expected_status": 200,
+      "expected_body_contains": ["\"status\":\"replayed\"", "\"replay_count\":2", "SKU-77", "\"replayedOk\":true"]
+    }
+  ],
+  "expected_persisted_executions": 3
+}

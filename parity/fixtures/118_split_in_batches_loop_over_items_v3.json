@@ -1,0 +1,76 @@
+{
+  "workflow": {
+    "name": "LoopOverItems v3 With Batch Metadata & Inner Filter",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "LoopV3",
+        "type": "n8n-nodes-base.loopOverItems",
+        "typeVersion": 3,
+        "parameters": {
+          "batchSize": 2,
+          "options": {
+            "includeBatchMeta": true
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "KeepEven",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "combinator": "and",
+            "conditions": [
+              {"leftValue": "={{ $json.keep }}", "rightValue": true, "operator": {"type": "boolean", "operation": "equals"}}
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "Tag",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "values": {
+            "doneTag": "={{ 'b' + $json._batchIndex + '/' + $json._totalBatches }}"
+          }
+        }
+      },
+      {"id": "5", "name": "DoneOut", "type": "n8n-nodes-base.noOp", "parameters": {}}
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "LoopV3", "type": "main", "index": 0}]]},
+      "LoopV3": {
+        "main": [
+          [{"node": "DoneOut", "type": "main", "index": 0}],
+          [{"node": "KeepEven", "type": "main", "index": 0}]
+        ]
+      },
+      "KeepEven": {"main": [[{"node": "Tag", "type": "main", "index": 0}]]},
+      "Tag": {"main": [[{"node": "LoopV3", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"id": 1, "keep": false},
+    {"id": 2, "keep": true},
+    {"id": 3, "keep": false},
+    {"id": 4, "keep": false},
+    {"id": 5, "keep": true}
+  ],
+  "expected": {
+    "node_outputs": {
+      "DoneOut": [[
+        {"id": 2, "keep": true, "_batchIndex": 0, "_totalBatches": 3, "_noItemsLeft": false, "doneTag": "b0/3"},
+        {"id": 5, "keep": true, "_batchIndex": 2, "_totalBatches": 3, "_noItemsLeft": true, "doneTag": "b2/3"}
+      ]]
+    },
+    "trace": {
+      "min_runs": {
+        "LoopV3": 4,
+        "KeepEven": 3
+      }
+    }
+  }
+}

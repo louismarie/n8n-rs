@@ -278,6 +278,8 @@ struct BatchLoopState {
     remaining_batches: VecDeque<Vec<Value>>,
     processed_items: Vec<Value>,
     original_items: Vec<Value>,
+    batch_index: usize,
+    total_batches: usize,
     active: bool,
 }
 
@@ -699,8 +701,11 @@ fn execute_workflow_internal(
             continue;
         }
 
-        // 3. SplitInBatches loop state machine
-        if node.node_type == "n8n-nodes-base.splitInBatches" {
+        // 3. SplitInBatches / LoopOverItems v3 loop state machine
+        if matches!(
+            node.node_type.as_str(),
+            "n8n-nodes-base.splitInBatches" | "n8n-nodes-base.loopOverItems"
+        ) {
             let primary = inputs.get(&0).cloned().unwrap_or_default();
             let has_loop = has_loop_back_from_branch(wf, &node.name, 1);
             let produced = match exec_split_in_batches_step(
@@ -1472,6 +1477,52 @@ fn exec_split_in_batches_step(
     state: &mut BatchLoopState,
     max_items: usize,
 ) -> Result<Vec<Vec<Value>>, EngineError> {
+    // Support n8n v3 `options.reset` (boolean or expression) to restart the loop cleanly
+    let reset_requested = if state.active {
+        if let Some(reset_param) = node
+            .parameters
+            .get("options")
+            .and_then(|o| o.get("reset"))
+            .or_else(|| node.parameters.get("reset"))
+        {
+            let empty = Value::Null;
+            let ctx = ExprContext::new(
+                primary_items.first().unwrap_or(&empty),
+                &primary_items,
+                0,
+                node_outputs,
+                meta,
+            );
+            let evaluated = evaluate_value(reset_param, &ctx)?;
+            match evaluated {
+                Value::Bool(b) => b,
+                Value::String(ref s) => s.eq_ignore_ascii_case("true"),
+                Value::Number(ref n) => n.as_f64().is_some_and(|v| v != 0.0),
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if reset_requested {
+        state.active = false;
+        state.remaining_batches.clear();
+        state.processed_items.clear();
+        state.original_items.clear();
+        state.batch_index = 0;
+        state.total_batches = 0;
+    }
+
+    let attach_batch_meta = node
+        .parameters
+        .get("options")
+        .and_then(|o| o.get("includeBatchMeta"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     if !state.active {
         let empty = Value::Null;
         let ctx = ExprContext::new(
@@ -1497,12 +1548,18 @@ fn exec_split_in_batches_step(
             .chunks(batch_size)
             .map(|c| c.to_vec())
             .collect();
-        let first_batch = chunks.pop_front().unwrap_or_default();
+        let total_batches = chunks.len();
+        let mut first_batch = chunks.pop_front().unwrap_or_default();
+        if attach_batch_meta {
+            tag_batch_items(&mut first_batch, 0, total_batches);
+        }
 
         if has_loop {
             state.remaining_batches = chunks;
             state.processed_items.clear();
             state.original_items = primary_items;
+            state.batch_index = 1;
+            state.total_batches = total_batches;
             state.active = true;
             // Output 0 (done) is empty while loop runs; Output 1 (loop) carries first batch
             Ok(vec![Vec::new(), first_batch])
@@ -1524,7 +1581,12 @@ fn exec_split_in_batches_step(
             });
         }
         state.processed_items.extend(primary_items);
-        if let Some(next_batch) = state.remaining_batches.pop_front() {
+        if let Some(mut next_batch) = state.remaining_batches.pop_front() {
+            let current_batch_idx = state.batch_index;
+            state.batch_index = state.batch_index.saturating_add(1);
+            if attach_batch_meta {
+                tag_batch_items(&mut next_batch, current_batch_idx, state.total_batches);
+            }
             Ok(vec![Vec::new(), next_batch])
         } else {
             state.active = false;
@@ -1534,7 +1596,20 @@ fn exec_split_in_batches_step(
                 std::mem::take(&mut state.processed_items)
             };
             state.original_items.clear();
+            state.batch_index = 0;
+            state.total_batches = 0;
             Ok(vec![done_items, Vec::new()])
+        }
+    }
+}
+
+fn tag_batch_items(batch: &mut [Value], batch_index: usize, total_batches: usize) {
+    let no_items_left = batch_index.saturating_add(1) >= total_batches;
+    for item in batch.iter_mut() {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("_batchIndex".to_string(), Value::from(batch_index));
+            obj.insert("_totalBatches".to_string(), Value::from(total_batches));
+            obj.insert("_noItemsLeft".to_string(), Value::Bool(no_items_left));
         }
     }
 }

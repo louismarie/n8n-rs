@@ -1,0 +1,89 @@
+{
+  "workflow": {
+    "name": "DateTime Start/End Period Rounding & IANA Timezone Conversion",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "EndOfFebLeap",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "roundToDate",
+          "date": "={{ $json.ts }}",
+          "mode": "roundUp",
+          "toNearest": "month",
+          "outputFieldName": "monthEnd"
+        }
+      },
+      {
+        "id": "3",
+        "name": "StartOfQuarter",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "startOf",
+          "date": "={{ $json.ts }}",
+          "period": "quarter",
+          "outputFieldName": "quarterStart"
+        }
+      },
+      {
+        "id": "4",
+        "name": "StartOfWeek",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "startOf",
+          "date": "={{ $json.ts }}",
+          "period": "week",
+          "outputFieldName": "weekStart"
+        }
+      },
+      {
+        "id": "5",
+        "name": "ToTokyo",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "convertTimezone",
+          "date": "={{ $json.ts }}",
+          "toTimezone": "Asia/Tokyo",
+          "outputFieldName": "tokyoIso"
+        }
+      },
+      {
+        "id": "6",
+        "name": "MultiDiff",
+        "type": "n8n-nodes-base.dateTime",
+        "parameters": {
+          "operation": "getTimeBetweenDates",
+          "startDate": "={{ $json.quarterStart }}",
+          "endDate": "={{ $json.ts }}",
+          "units": ["days", "hours"],
+          "outputFieldName": "elapsed"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "EndOfFebLeap", "type": "main", "index": 0}]]},
+      "EndOfFebLeap": {"main": [[{"node": "StartOfQuarter", "type": "main", "index": 0}]]},
+      "StartOfQuarter": {"main": [[{"node": "StartOfWeek", "type": "main", "index": 0}]]},
+      "StartOfWeek": {"main": [[{"node": "ToTokyo", "type": "main", "index": 0}]]},
+      "ToTokyo": {"main": [[{"node": "MultiDiff", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"ts": "2024-02-14T15:30:00Z"}
+  ],
+  "expected": {
+    "node_outputs": {
+      "MultiDiff": [[
+        {
+          "ts": "2024-02-14T15:30:00Z",
+          "monthEnd": "2024-02-29T23:59:59.999Z",
+          "quarterStart": "2024-01-01T00:00:00.000Z",
+          "weekStart": "2024-02-12T00:00:00.000Z",
+          "tokyoIso": "2024-02-15T00:30:00.000+09:00",
+          "elapsed": {"days": 44, "hours": 1071}
+        }
+      ]]
+    }
+  }
+}

@@ -89,6 +89,74 @@ enum Command {
         #[command(subcommand)]
         action: CredentialAction,
     },
+
+    /// Inspect and replay failed executions from the persistent SQLite Dead-Letter Queue (DLQ)
+    Dlq {
+        #[command(subcommand)]
+        action: DlqAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DlqAction {
+    /// List Dead-Letter Queue entries (strictly secret-redacted)
+    List {
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Filter by status (pending | replayed | replay_failed)
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Filter by workflow ID
+        #[arg(long)]
+        workflow_id: Option<String>,
+
+        /// Maximum records to return
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a single Dead-Letter Queue entry by ID
+    Show {
+        /// Dead-Letter Queue entry ID (e.g. dlq-...)
+        id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+    },
+
+    /// Replay a failed workflow execution from the Dead-Letter Queue
+    Replay {
+        /// Dead-Letter Queue entry ID to replay (e.g. dlq-...)
+        id: String,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Optional encryption key for loading stored credentials (defaults to N8N_ENCRYPTION_KEY)
+        #[arg(long)]
+        encryption_key: Option<String>,
+
+        /// Resume strictly from the failed node using persisted partial outputs
+        #[arg(long)]
+        from_failed_node: bool,
+
+        /// Enable live PostgreSQL wire protocol during replay
+        #[arg(long)]
+        live_postgres: bool,
+
+        /// Emit full JSON replay outcome
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -329,9 +397,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Dlq { action }) => match run_dlq(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, or `n8n-rs credentials`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, or `n8n-rs dlq`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -400,6 +475,104 @@ fn run_credentials(action: CredentialAction) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("Rotated encryption key for {rotated} credential(s)");
             Ok(())
+        }
+    }
+}
+
+fn run_dlq(action: DlqAction) -> Result<(), String> {
+    match action {
+        DlqAction::List {
+            db,
+            status,
+            workflow_id,
+            limit,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let entries = storage
+                .list_dead_letters(status.as_deref(), workflow_id.as_deref(), limit)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&entries)
+                    .map_err(|e| format!("failed serializing DLQ list: {e}"))?;
+                println!("{out}");
+            } else if entries.is_empty() {
+                println!("No Dead-Letter Queue entries found.");
+            } else {
+                for rec in &entries {
+                    println!(
+                        "{}  status={}  workflow={} ({})  failed_node={}  replays={}  error={}",
+                        rec.id,
+                        rec.status,
+                        rec.workflow_id,
+                        rec.workflow_name,
+                        rec.failed_node.as_deref().unwrap_or("-"),
+                        rec.replay_count,
+                        rec.error_message
+                    );
+                }
+            }
+            Ok(())
+        }
+        DlqAction::Show { id, db } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let rec = storage
+                .get_dead_letter(&id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("dead-letter entry '{id}' not found"))?;
+            let out = serde_json::to_string_pretty(&rec)
+                .map_err(|e| format!("failed serializing DLQ entry: {e}"))?;
+            println!("{out}");
+            Ok(())
+        }
+        DlqAction::Replay {
+            id,
+            db,
+            encryption_key,
+            from_failed_node,
+            live_postgres,
+            json,
+        } => {
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let cipher_opt =
+                match encryption_key.or_else(|| std::env::var("N8N_ENCRYPTION_KEY").ok()) {
+                    Some(k) if !k.is_empty() => {
+                        Some(CredentialCipher::from_passphrase(&k).map_err(|e| e.to_string())?)
+                    }
+                    _ => None,
+                };
+            let credentials = match cipher_opt {
+                Some(ref c) => storage.load_all_credentials(c).map_err(|e| e.to_string())?,
+                None => std::collections::BTreeMap::new(),
+            };
+            let opts = ExecutionOptions {
+                credentials,
+                live_postgres,
+                ..ExecutionOptions::default()
+            };
+            let outcome = storage
+                .replay_dead_letter(&id, None, &opts, from_failed_node)
+                .map_err(|e| e.to_string())?;
+            if json {
+                let out = serde_json::to_string_pretty(&outcome)
+                    .map_err(|e| format!("failed serializing replay outcome: {e}"))?;
+                println!("{out}");
+            } else {
+                println!(
+                    "DLQ '{}' replay status={} execution_id={} replay_count={}",
+                    outcome.dlq_id, outcome.status, outcome.execution_id, outcome.replay_count
+                );
+                if let Some(ref err) = outcome.error_message {
+                    eprintln!("replay error: {err}");
+                }
+            }
+            if outcome.status == "replayed" {
+                Ok(())
+            } else {
+                Err(outcome
+                    .error_message
+                    .unwrap_or_else(|| format!("DLQ replay '{id}' failed")))
+            }
         }
     }
 }

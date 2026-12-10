@@ -1,0 +1,66 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "Content-Type": "text/event-stream; charset=utf-8"
+      },
+      "raw_body": ": keep-alive comment\n\ndata: {\"id\":\"chatcmpl-sse-1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Order \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-sse-1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"#4201 \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-sse-1\",\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"confirmed.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":3,\"total_tokens\":17}}\n\ndata: [DONE]\n\n"
+    }
+  ],
+  "workflow": {
+    "name": "AI Agent SSE Streaming Assembly",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "StreamAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "systemMessage": "Be concise.",
+          "prompt": "={{ 'Confirm order #' + $json.orderId }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "StreamAgent", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {"orderId": 4201}
+  ],
+  "expected": {
+    "node_outputs": {
+      "StreamAgent": [[
+        {
+          "output": "Order #4201 confirmed.",
+          "iterations": 1,
+          "intermediateSteps": [],
+          "model": "gpt-4o-mini",
+          "usage": {"prompt_tokens": 14, "completion_tokens": 3, "total_tokens": 17},
+          "streamed": true,
+          "streamChunks": 3,
+          "streamDone": true,
+          "finishReason": "stop"
+        }
+      ]]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/v1/chat/completions",
+        "headers": {
+          "Accept": "text/event-stream",
+          "Content-Type": "application/json"
+        },
+        "wire_body_contains": ["\"stream\":true", "Confirm order #4201"],
+        "status": 200
+      }
+    ]
+  }
+}

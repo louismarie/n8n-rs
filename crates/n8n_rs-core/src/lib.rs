@@ -15,6 +15,7 @@ pub mod nodes_ai;
 pub mod nodes_ext;
 pub mod nodes_integrations;
 pub mod nodes_pass3;
+pub mod nodes_pass7;
 pub mod postgres_wire;
 pub mod queue;
 pub mod redis_resp;
@@ -54,12 +55,14 @@ pub use multipart::{
     DEFAULT_MULTIPART_BOUNDARY,
 };
 pub use nodes_ai::{
-    cosine_similarity, deterministic_local_embedding, split_text_recursive, InMemoryVectorStore,
-    TextChunk, VectorDocument, VectorSearchHit, DEFAULT_AGENT_MAX_ITERATIONS,
-    DEFAULT_LOCAL_EMBEDDING_DIMS, MAX_AGENT_ITERATIONS_CAP,
+    cosine_similarity, deterministic_local_embedding, parse_openai_sse_stream,
+    split_text_recursive, InMemoryVectorStore, SseAssembledMessage, TextChunk, VectorDocument,
+    VectorSearchHit, DEFAULT_AGENT_MAX_ITERATIONS, DEFAULT_LOCAL_EMBEDDING_DIMS,
+    DEFAULT_MAX_SSE_BYTES, DEFAULT_MAX_SSE_CHUNKS, MAX_AGENT_ITERATIONS_CAP,
 };
 pub use nodes_ext::{
-    compute_wait_resume_token, cron_matches, parse_csv, stringify_csv, WaitResumeToken,
+    business_days_between, compute_wait_resume_token, cron_matches, parse_csv,
+    round_datetime_period, shift_business_days, stringify_csv, WaitResumeToken,
     WebhookResponseSpec,
 };
 pub use nodes_integrations::{
@@ -71,6 +74,11 @@ pub use nodes_pass3::{
     markdown_to_html, parse_postgres_url, rewrite_postgres_placeholders, unzip_bytes, zip_entries,
     PostgresConnectionConfig, RecordedEmail, SqlConnectionPool, MAX_DECOMPRESSED_BYTES,
 };
+pub use nodes_pass7::{
+    col_index_to_excel, excel_serial_to_iso, iso_to_excel_serial, parse_excel_cell_ref,
+    parse_rss_or_atom_feed, read_xlsx_workbook, sanitize_spreadsheet_formula, write_xlsx_workbook,
+    FeedEnclosure, FeedItem, ParsedFeed, XlsxSheet, XlsxWorkbook, MAX_XML_BYTES, MAX_XML_DEPTH,
+};
 pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
 pub use queue::{ExecutionQueue, QueueConfig};
 pub use redis_resp::{
@@ -79,12 +87,13 @@ pub use redis_resp::{
 };
 pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
-    WebhookServer, WebhookServerHandle, DEFAULT_MAX_UPLOAD_BYTES,
+    TokenBucket, WebhookRateLimitConfig, WebhookServer, WebhookServerHandle,
+    DEFAULT_MAX_UPLOAD_BYTES,
 };
 pub use storage::{
-    collect_credential_secrets, redact_credential_secrets, redact_secrets_in_value,
-    CredentialCipher, CredentialRecord, CredentialSummary, ExecutionLogRecord, Storage,
-    StoredWorkflowRecord,
+    collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,
+    redact_secrets_in_value, CredentialCipher, CredentialRecord, CredentialSummary,
+    DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, Storage, StoredWorkflowRecord,
 };
 pub use workflow::{
     parse_workflow, validate_workflow, ConnectionTarget, NodeConnections, OnErrorMode,

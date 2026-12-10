@@ -1,0 +1,69 @@
+{
+  "workflow": {
+    "name": "SpreadsheetFile Multi-Sheet XLSX Workbook",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "BuildMultiSheet",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "fileName": "regional.xlsx",
+          "sheetNameField": "region",
+          "binaryPropertyName": "workbook"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ReadUsOnly",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx",
+          "sheetName": "US",
+          "binaryPropertyName": "workbook"
+        }
+      },
+      {
+        "id": "4",
+        "name": "ReadAllSheets",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "fromFile",
+          "fileFormat": "xlsx",
+          "readAllSheets": true,
+          "binaryPropertyName": "workbook"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "BuildMultiSheet", "type": "main", "index": 0}]]},
+      "BuildMultiSheet": {
+        "main": [[
+          {"node": "ReadUsOnly", "type": "main", "index": 0},
+          {"node": "ReadAllSheets", "type": "main", "index": 0}
+        ]]
+      }
+    }
+  },
+  "input_items": [
+    {"region": "EMEA", "sku": "A-1", "revenue": 1200},
+    {"region": "US", "sku": "B-2", "revenue": 2500},
+    {"region": "US", "sku": "C-3", "revenue": 900}
+  ],
+  "expected": {
+    "node_outputs": {
+      "ReadUsOnly": [[
+        {"revenue": 2500, "sku": "B-2"},
+        {"revenue": 900, "sku": "C-3"}
+      ]],
+      "ReadAllSheets": [[
+        {"_sheet": "EMEA", "revenue": 1200, "sku": "A-1"},
+        {"_sheet": "US", "revenue": 2500, "sku": "B-2"},
+        {"_sheet": "US", "revenue": 900, "sku": "C-3"}
+      ]]
+    }
+  }
+}

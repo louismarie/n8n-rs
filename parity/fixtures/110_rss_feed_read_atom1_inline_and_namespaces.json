@@ -1,0 +1,61 @@
+{
+  "workflow": {
+    "name": "Atom 1.0 Inline Feed Read With Limit",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ParseAtom",
+        "type": "n8n-nodes-base.rssFeedRead",
+        "parameters": {
+          "limit": 2
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ParseAtom", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [
+    {
+      "xml": "<?xml version=\"1.0\" encoding=\"utf-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Release Changelog</title><link rel=\"alternate\" href=\"https://example.org/releases\"/><entry><title>v1.2.0 Released</title><link rel=\"alternate\" href=\"https://example.org/releases/1.2.0\"/><link rel=\"enclosure\" href=\"https://example.org/releases/1.2.0.tar.gz\" length=\"99123\" type=\"application/gzip\"/><id>tag:example.org,2026:1.2.0</id><published>2026-05-01T12:00:00Z</published><author><name>Release Bot</name></author><category term=\"release\"/><summary>Added &lt;b&gt;XLSX&lt;/b&gt; support.</summary></entry><entry><title>v1.1.0 Released</title><link href=\"https://example.org/releases/1.1.0\"/><id>tag:example.org,2026:1.1.0</id><updated>2026-04-01T09:15:00Z</updated><content><![CDATA[SSE streaming enabled.]]></content></entry><entry><title>v1.0.0 Ignored By Limit</title><id>tag:example.org,2026:1.0.0</id></entry></feed>"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "ParseAtom": [[
+        {
+          "title": "v1.2.0 Released",
+          "link": "https://example.org/releases/1.2.0",
+          "pubDate": "2026-05-01T12:00:00Z",
+          "isoDate": "2026-05-01T12:00:00Z",
+          "creator": "Release Bot",
+          "content": "Added <b>XLSX</b> support.",
+          "contentSnippet": "Added XLSX support.",
+          "guid": "tag:example.org,2026:1.2.0",
+          "categories": ["release"],
+          "enclosure": {
+            "url": "https://example.org/releases/1.2.0.tar.gz",
+            "length": "99123",
+            "type": "application/gzip"
+          },
+          "feedFormat": "atom",
+          "feedTitle": "Release Changelog",
+          "feedLink": "https://example.org/releases"
+        },
+        {
+          "title": "v1.1.0 Released",
+          "link": "https://example.org/releases/1.1.0",
+          "pubDate": "2026-04-01T09:15:00Z",
+          "isoDate": "2026-04-01T09:15:00Z",
+          "content": "SSE streaming enabled.",
+          "contentSnippet": "SSE streaming enabled.",
+          "guid": "tag:example.org,2026:1.1.0",
+          "feedFormat": "atom",
+          "feedTitle": "Release Changelog",
+          "feedLink": "https://example.org/releases"
+        }
+      ]]
+    }
+  }
+}

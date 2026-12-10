@@ -1,0 +1,75 @@
+{
+  "workflow": {
+    "id": "wf-xlsx-binary-webhook",
+    "name": "Webhook Binary XLSX Report Download",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "ReportHook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {"httpMethod": "POST", "path": "reports/xlsx"}
+      },
+      {
+        "id": "2",
+        "name": "SplitRows",
+        "type": "n8n-nodes-base.splitOut",
+        "parameters": {"fieldToSplitOut": "body.rows"}
+      },
+      {
+        "id": "3",
+        "name": "BuildXlsx",
+        "type": "n8n-nodes-base.spreadsheetFile",
+        "parameters": {
+          "operation": "toFile",
+          "fileFormat": "xlsx",
+          "fileName": "q1-report.xlsx",
+          "sheetName": "Q1",
+          "binaryPropertyName": "report"
+        }
+      },
+      {
+        "id": "4",
+        "name": "SendXlsx",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "binary",
+          "inputDataFieldName": "report",
+          "options": {
+            "responseCode": 201,
+            "responseHeaders": {
+              "entries": [
+                {"name": "X-Report-Version", "value": "v7"}
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "connections": {
+      "ReportHook": {"main": [[{"node": "SplitRows", "type": "main", "index": 0}]]},
+      "SplitRows": {"main": [[{"node": "BuildXlsx", "type": "main", "index": 0}]]},
+      "BuildXlsx": {"main": [[{"node": "SendXlsx", "type": "main", "index": 0}]]}
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/reports/xlsx",
+      "body": {
+        "rows": [
+          {"sku": "WIDGET-1", "qty": 10, "unitPrice": 25.5},
+          {"sku": "WIDGET-2", "qty": 4, "unitPrice": 99.0}
+        ]
+      },
+      "expected_status": 201,
+      "expected_headers": {
+        "content-type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "content-disposition": "attachment; filename=\"q1-report.xlsx\"",
+        "x-report-version": "v7"
+      },
+      "expected_binary_magic_hex": "504b0304"
+    }
+  ],
+  "expected_persisted_executions": 1
+}

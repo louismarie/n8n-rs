@@ -1,0 +1,75 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/feed.xml",
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/rss+xml; charset=utf-8"
+      },
+      "raw_body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel><title>Rust Weekly</title><link>https://example.org/rust</link><description>Systems engineering updates</description><item><title><![CDATA[Zero-Copy Parsers & Safety]]></title><link>https://example.org/rust/1</link><pubDate>Mon, 09 Mar 2026 14:30:00 GMT</pubDate><dc:creator>Ada Lovelace</dc:creator><guid>urn:post:1</guid><category>rust</category><category>parsers</category><content:encoded><![CDATA[<p>Read <b>fast</b> &amp; safe code.</p>]]></content:encoded><enclosure url=\"https://example.org/audio/ep1.mp3\" length=\"204800\" type=\"audio/mpeg\"/></item><item><title>Deterministic Builds</title><link>https://example.org/rust/2</link><pubDate>Tue, 10 Mar 2026 08:00:00 +0000</pubDate><author>Grace Hopper</author><description>Reproducible artifacts.</description></item></channel></rss>"
+    }
+  ],
+  "workflow": {
+    "name": "RSS 2.0 Feed Read Live HTTP Mock",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "ReadRss",
+        "type": "n8n-nodes-base.rssFeedRead",
+        "parameters": {
+          "url": "{{MOCK_SERVER_URL}}/feed.xml"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {"main": [[{"node": "ReadRss", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "node_outputs": {
+      "ReadRss": [[
+        {
+          "title": "Zero-Copy Parsers & Safety",
+          "link": "https://example.org/rust/1",
+          "pubDate": "Mon, 09 Mar 2026 14:30:00 GMT",
+          "isoDate": "2026-03-09T14:30:00Z",
+          "creator": "Ada Lovelace",
+          "content": "<p>Read <b>fast</b> &amp; safe code.</p>",
+          "contentSnippet": "Read fast & safe code.",
+          "guid": "urn:post:1",
+          "categories": ["rust", "parsers"],
+          "enclosure": {
+            "url": "https://example.org/audio/ep1.mp3",
+            "length": "204800",
+            "type": "audio/mpeg"
+          },
+          "feedFormat": "rss",
+          "feedTitle": "Rust Weekly",
+          "feedLink": "https://example.org/rust"
+        },
+        {
+          "title": "Deterministic Builds",
+          "link": "https://example.org/rust/2",
+          "pubDate": "Tue, 10 Mar 2026 08:00:00 +0000",
+          "isoDate": "2026-03-10T08:00:00Z",
+          "creator": "Grace Hopper",
+          "content": "Reproducible artifacts.",
+          "contentSnippet": "Reproducible artifacts.",
+          "feedFormat": "rss",
+          "feedTitle": "Rust Weekly",
+          "feedLink": "https://example.org/rust"
+        }
+      ]]
+    },
+    "http_requests": [
+      {
+        "method": "GET",
+        "url_contains": "/feed.xml",
+        "status": 200
+      }
+    ]
+  }
+}

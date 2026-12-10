@@ -1,0 +1,66 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/chat/completions",
+      "status": 200,
+      "headers": {
+        "Content-Type": "text/event-stream"
+      },
+      "raw_body": "data: {\"choices\":[{\"delta\":{\"content\":\"tok1 \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tok2 \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tok3 \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tok4\"}}]}\n\ndata: [DONE]\n\n"
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "name": "AI Agent SSE Token & Byte Cap Guards",
+    "nodes": [
+      {"id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {}},
+      {
+        "id": "2",
+        "name": "TokenCapAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "maxStreamTokens": 2,
+          "prompt": "Trigger token cap"
+        }
+      },
+      {
+        "id": "3",
+        "name": "ByteCapAgent",
+        "type": "@n8n/n8n-nodes-langchain.agent",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "baseUrl": "{{MOCK_SERVER_URL}}",
+          "model": "gpt-4o-mini",
+          "stream": true,
+          "maxStreamBytes": 64,
+          "prompt": "Trigger byte cap"
+        }
+      },
+      {"id": "4", "name": "TokenErr", "type": "n8n-nodes-base.noOp", "parameters": {}},
+      {"id": "5", "name": "ByteErr", "type": "n8n-nodes-base.noOp", "parameters": {}}
+    ],
+    "connections": {
+      "Start": {
+        "main": [[
+          {"node": "TokenCapAgent", "type": "main", "index": 0},
+          {"node": "ByteCapAgent", "type": "main", "index": 0}
+        ]]
+      },
+      "TokenCapAgent": {"main": [[], [{"node": "TokenErr", "type": "main", "index": 0}]]},
+      "ByteCapAgent": {"main": [[], [{"node": "ByteErr", "type": "main", "index": 0}]]}
+    }
+  },
+  "input_items": [{}],
+  "expected": {
+    "errors_count": 2,
+    "error_substrings": [
+      "maximum chunk/token limit (2)",
+      "exceeded maximum allowed size (64 bytes)"
+    ]
+  }
+}
