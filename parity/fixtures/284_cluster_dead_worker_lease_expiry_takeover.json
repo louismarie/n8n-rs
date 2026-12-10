@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "dead_worker_takeover"
+  }
+}

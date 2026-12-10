@@ -1,0 +1,72 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/rate",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "ok": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-chaos-302",
+    "name": "Chaos HTTP 429 Retry",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RateLimitedAPI",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/rate"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "RateLimitedAPI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "RateLimitedAPI",
+        "fault": "http_429",
+        "max_injections": 1,
+        "retry_after_secs": 2
+      }
+    ],
+    "runs": 1,
+    "expectations": {
+      "expect_retry_recovery": true,
+      "min_injections": 1
+    },
+    "expected_total_injections": 1,
+    "expected_succeeded_runs": 1
+  }
+}

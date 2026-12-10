@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "idempotent_complete_and_dedupe"
+  }
+}

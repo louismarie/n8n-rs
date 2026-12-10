@@ -1,0 +1,93 @@
+{
+  "workflow": {
+    "id": "wf-otlp-tree",
+    "name": "Orders Span Tree",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Enrich",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "totalCents",
+                "value": "={{ $json.amount * 100 }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FilterValid",
+        "type": "n8n-nodes-base.filter",
+        "parameters": {
+          "conditions": {
+            "conditions": [
+              {
+                "leftValue": "={{ $json.totalCents }}",
+                "rightValue": 0,
+                "operator": {
+                  "type": "number",
+                  "operation": "gt"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Enrich",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Enrich": {
+        "main": [
+          [
+            {
+              "node": "FilterValid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "amount": 12
+    },
+    {
+      "amount": 45
+    }
+  ],
+  "telemetry_scenario": {
+    "mode": "workflow_span_tree",
+    "min_spans": 4,
+    "min_child_links": 3,
+    "expected_span_names_contains": [
+      "workflow.execute Orders Span Tree",
+      "node.execute Start",
+      "node.execute Enrich",
+      "node.execute FilterValid"
+    ]
+  }
+}

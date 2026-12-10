@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "zombie_fencing_rejected"
+  }
+}

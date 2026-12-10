@@ -1,10 +1,15 @@
 use n8n_rs_core::{
     compute_shopify_webhook_signature, debug_workflow, execute_http_request,
     execute_workflow_capturing_failure, execute_workflow_with_options, lint_workflow_json,
-    parse_sse_frames, profile_workflow, ApiKeySpec, CredentialCipher, DebugOptions,
-    EnvSecretsConfig, ExecutionOptions, HttpRequestSpec, LintOptions, ResilienceController,
-    SecretsConfig, SecretsManager, ServerConfig, Storage, TenantApiToken, TenantQuotaConfig,
-    TenantRole, WebhookServer, Workflow,
+    now_unix_ms, parse_sse_frames, profile_workflow, run_chaos_experiment,
+    run_competing_cluster_workers, validate_otlp_span_tree, verify_lock_free_sql_invariants,
+    verify_zero_double_execution, ApiKeySpec, ChaosExpectations, ChaosExperimentConfig,
+    ChaosFaultKind, ChaosFaultRule, ClusterQueueStore, ClusterWorkerConfig, ClusterWorkerRunner,
+    CompleteOutcome, CredentialCipher, DebugOptions, EnqueueClusterJob, EnvSecretsConfig,
+    ExecutionOptions, FailOutcome, HeartbeatOutcome, HttpRequestSpec, LintOptions,
+    PostgresClusterStore, ResilienceController, SecretsConfig, SecretsManager, ServerConfig,
+    Storage, TenantApiToken, TenantQuotaConfig, TenantRole, TraceCollector, TraceContext,
+    WebhookServer, WorkerJobOutcome, Workflow,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2064,4 +2069,316 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
 
     p12_srv.shutdown();
     let _ = gql_thread.join();
+
+    // =========================================================================
+    // Pass 13 Live PG16 Oracle: Lock-Free Optimistic-Lease Multi-Worker Cluster
+    // Queue (8 competing PG16 TCP connections, heartbeat renewal, dead-worker
+    // takeover, zombie fencing, idempotent complete, retry/DLQ/reaper) +
+    // OpenTelemetry OTLP/JSON W3C traceparent tree + Chaos fault injection
+    // =========================================================================
+    verify_lock_free_sql_invariants().expect("lock-free SQL invariants");
+
+    let p13_table = "cluster_jobs_p13_live_test";
+    let p13_seed =
+        PostgresClusterStore::connect_with_table(&url, p13_table).expect("connect p13 pg16 seed");
+    p13_seed.init_schema().expect("init p13 schema");
+
+    // 13a. Live PG16 heartbeat renewal keeps active lease alive beyond initial TTL
+    let p13_hb_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p13-pg16-hb",
+        "name": "Pass 13 PG16 Heartbeat Job",
+        "active": true,
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Mark",
+                "type": "n8n-nodes-base.set",
+                "parameters": { "assignments": { "assignments": [{ "name": "hbOk", "value": true, "type": "boolean" }] } }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Mark", "type": "main", "index": 0 }]] } }
+    }))
+    .expect("p13 hb wf");
+
+    let mut hb_req =
+        EnqueueClusterJob::from_workflow(&p13_hb_wf, vec![json!({"seq": 0})], 3).expect("hb req");
+    hb_req.job_id = Some("pg16-hb-job".to_string());
+    p13_seed.enqueue(hb_req, now_unix_ms()).expect("enqueue hb");
+
+    let hb_worker_store = Arc::new(
+        PostgresClusterStore::connect_with_table(&url, p13_table).expect("hb worker conn"),
+    );
+    let hb_rival_store =
+        PostgresClusterStore::connect_with_table(&url, p13_table).expect("hb rival conn");
+    let hb_runner = ClusterWorkerRunner::new(
+        hb_worker_store,
+        ClusterWorkerConfig {
+            worker_id: "pg16-hb-live".to_string(),
+            lease_ttl_ms: 150,
+            heartbeat_interval_ms: 40,
+            ..ClusterWorkerConfig::default()
+        },
+    );
+    let hb_out = hb_runner
+        .process_one_job_with_hook(move |_| {
+            thread::sleep(Duration::from_millis(180));
+            let stolen = hb_rival_store
+                .claim_next("pg16-hb-rival", now_unix_ms(), 5_000)
+                .expect("rival claim");
+            assert!(
+                stolen.is_none(),
+                "rival MUST NOT steal PG16 lease kept alive by heartbeats"
+            );
+            thread::sleep(Duration::from_millis(50));
+        })
+        .expect("hb process");
+    match hb_out {
+        WorkerJobOutcome::Completed {
+            heartbeats_renewed, ..
+        } => {
+            assert!(
+                heartbeats_renewed >= 2,
+                "expected >=2 PG16 heartbeats renewed, got {heartbeats_renewed}"
+            );
+        }
+        other => panic!("expected PG16 heartbeat job Completed, got {:?}", other),
+    }
+
+    // 13b. 8 competing PG16 TCP worker connections claiming & executing 32 jobs concurrently
+    //      with 4 simulated dead-worker expired leases -> 0 double-executions, >=4 takeovers!
+    let p13_table_conc = "cluster_jobs_p13_conc_live";
+    let conc_seed =
+        PostgresClusterStore::connect_with_table(&url, p13_table_conc).expect("connect conc seed");
+    conc_seed.init_schema().expect("init conc schema");
+
+    let p13_conc_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p13-pg16-conc",
+        "name": "Pass 13 PG16 Concurrent Job",
+        "active": true,
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Compute",
+                "type": "n8n-nodes-base.set",
+                "parameters": {
+                    "assignments": {
+                        "assignments": [
+                            { "name": "seq", "value": "={{ $json.seq }}", "type": "number" },
+                            { "name": "ok", "value": true, "type": "boolean" }
+                        ]
+                    }
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Compute", "type": "main", "index": 0 }]] } }
+    }))
+    .expect("p13 conc wf");
+
+    let t_start = now_unix_ms();
+    let total_pg_jobs = 32usize;
+    for i in 0..total_pg_jobs {
+        let mut req =
+            EnqueueClusterJob::from_workflow(&p13_conc_wf, vec![json!({"seq": i + 1})], 3)
+                .expect("req");
+        req.job_id = Some(format!("pg16-c-{i:03}"));
+        req.dedupe_key = Some(format!("pg16-dk-{i:03}"));
+        req.traceparent = Some(TraceContext::new_root(true).to_traceparent());
+        conc_seed.enqueue(req, t_start).expect("enqueue conc");
+    }
+
+    // Dead worker claims 4 jobs with 80ms lease and crashes
+    let dead_conn =
+        PostgresClusterStore::connect_with_table(&url, p13_table_conc).expect("dead worker conn");
+    let mut zombie_pg_leases = Vec::new();
+    for _ in 0..4 {
+        let c = dead_conn
+            .claim_next("pg16-dead-worker", t_start, 80)
+            .expect("dead claim")
+            .expect("job");
+        zombie_pg_leases.push(c);
+    }
+    thread::sleep(Duration::from_millis(140));
+
+    let p13_collector = Arc::new(TraceCollector::new("n8n-rs-pg16-live-oracle"));
+    let mut pg_workers: Vec<(String, Arc<dyn ClusterQueueStore>)> = Vec::new();
+    for w in 0..8 {
+        let conn = PostgresClusterStore::connect_with_table(&url, p13_table_conc)
+            .expect("worker pg16 conn");
+        pg_workers.push((format!("pg16-worker-{w}"), Arc::new(conn)));
+    }
+    let pg_reports = run_competing_cluster_workers(
+        pg_workers,
+        5_000,
+        500,
+        ExecutionOptions::default(),
+        Some(Arc::clone(&p13_collector)),
+        Duration::from_secs(25),
+    )
+    .expect("8 competing PG16 workers finished");
+    let owners = verify_zero_double_execution(&pg_reports, total_pg_jobs)
+        .expect("ZERO double execution on PG16");
+    assert_eq!(owners.len(), total_pg_jobs);
+
+    // Zombie worker stale-lease heartbeats & completions MUST be rejected on PG16
+    for z in &zombie_pg_leases {
+        let ztok = z.lease_token.as_deref().unwrap_or("");
+        assert_eq!(
+            dead_conn
+                .renew_lease(
+                    &z.job_id,
+                    "pg16-dead-worker",
+                    ztok,
+                    z.lease_version,
+                    now_unix_ms(),
+                    5_000
+                )
+                .expect("z renew"),
+            HeartbeatOutcome::LostLease
+        );
+        let zc = dead_conn
+            .complete_job(
+                &z.job_id,
+                "pg16-dead-worker",
+                ztok,
+                z.lease_version,
+                now_unix_ms(),
+                "exec-z-stale",
+                &json!({"stale": true}),
+            )
+            .expect("z complete");
+        assert!(matches!(zc, CompleteOutcome::StaleLease { .. }));
+    }
+
+    // Idempotent completion replay on an already-completed PG16 row
+    let done0 = conc_seed
+        .get_job("pg16-c-000")
+        .expect("get job 0")
+        .expect("exists");
+    let idem0 = conc_seed
+        .complete_job(
+            &done0.job_id,
+            done0.worker_id.as_deref().unwrap_or(""),
+            done0.lease_token.as_deref().unwrap_or(""),
+            done0.lease_version,
+            now_unix_ms(),
+            done0.execution_id.as_deref().unwrap_or("e0"),
+            &json!({"ok": true}),
+        )
+        .expect("idem complete");
+    assert_eq!(idem0, CompleteOutcome::AlreadyCompletedIdempotent);
+
+    let conc_stats = conc_seed.stats(now_unix_ms()).expect("conc stats");
+    assert_eq!(conc_stats.completed, total_pg_jobs as u64);
+    assert!(
+        conc_stats.total_takeovers >= 4,
+        "expected >=4 PG16 dead-worker takeovers, got {}",
+        conc_stats.total_takeovers
+    );
+
+    // 13c. Live PG16 fail_job retry backoff -> dead_letter & reap_exhausted_leases
+    let mut fail_req = EnqueueClusterJob::from_workflow(&p13_conc_wf, vec![json!({"seq": 999})], 2)
+        .expect("fail req");
+    fail_req.job_id = Some("pg16-fail-dlq".to_string());
+    conc_seed.enqueue(fail_req, 1_000_000).expect("enq fail");
+    let fc1 = conc_seed
+        .claim_next("pg16-fw", 1_000_000, 5_000)
+        .expect("fc1")
+        .expect("job");
+    assert!(matches!(
+        conc_seed
+            .fail_job(
+                &fc1.job_id,
+                "pg16-fw",
+                fc1.lease_token.as_deref().unwrap_or(""),
+                fc1.lease_version,
+                1_000_050,
+                &format!("connection failed to {url}"),
+                200,
+            )
+            .expect("fail 1"),
+        FailOutcome::RequeuedForRetry {
+            attempt: 1,
+            max_attempts: 2,
+            available_at_ms: 1_000_250
+        }
+    ));
+    let fc2 = conc_seed
+        .claim_next("pg16-fw", 1_000_250, 100)
+        .expect("fc2")
+        .expect("requeued job");
+    assert_eq!(fc2.attempt, 2);
+    // Let attempt 2 expire -> reap_exhausted_leases moves it directly to dead_letter!
+    let reaped = conc_seed
+        .reap_exhausted_leases(1_001_000)
+        .expect("reap pg16");
+    assert_eq!(reaped, vec!["pg16-fail-dlq".to_string()]);
+    let dead_rec = conc_seed
+        .get_job("pg16-fail-dlq")
+        .expect("get")
+        .expect("exists");
+    assert_eq!(dead_rec.status, "dead_letter");
+    assert!(
+        !dead_rec
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains(PG_PASS),
+        "PG16 password leaked into cluster_jobs.last_error!"
+    );
+
+    // 13d. Validate OTLP/JSON resourceSpans tree across all 32 PG16 cluster executions + zero PG_PASS leak
+    let p13_otlp = p13_collector.export_otlp_json();
+    let p13_val = validate_otlp_span_tree(&p13_otlp, None);
+    assert!(
+        p13_val.valid,
+        "Pass 13 PG16 OTLP span tree invalid: {:?}",
+        p13_val.errors
+    );
+    assert_eq!(p13_val.distinct_trace_ids.len(), total_pg_jobs);
+    let p13_otlp_str = serde_json::to_string(&p13_otlp).expect("serialize otlp");
+    assert!(!p13_otlp_str.contains(PG_PASS));
+
+    // 13e. Chaos fault injection check (circuit breaker + DLQ + OTLP)
+    let p13_chaos_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p13-chaos-oracle",
+        "name": "Pass 13 Live Chaos",
+        "active": true,
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Upstream",
+                "type": "n8n-nodes-base.httpRequest",
+                "parameters": {
+                    "method": "GET",
+                    "url": "http://127.0.0.1:1/upstream",
+                    "circuitBreaker": { "failureThreshold": 2, "resetTimeoutMs": 60000 }
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Upstream", "type": "main", "index": 0 }]] } }
+    }))
+    .expect("chaos wf");
+    let p13_chaos_rep = run_chaos_experiment(
+        &p13_chaos_wf,
+        vec![json!({})],
+        &ChaosExperimentConfig {
+            rules: vec![ChaosFaultRule::always("Upstream", ChaosFaultKind::Http500)],
+            runs: 3,
+            capture_dlq: true,
+            collect_otlp_traces: true,
+            expectations: ChaosExpectations {
+                expect_circuit_open: true,
+                expect_dlq_capture: true,
+                min_injections: Some(2),
+                ..ChaosExpectations::default()
+            },
+            ..ChaosExperimentConfig::default()
+        },
+    )
+    .expect("chaos oracle");
+    assert!(p13_chaos_rep.verdict.passed);
+    assert_eq!(p13_chaos_rep.circuit_short_circuited_runs, 1);
 }

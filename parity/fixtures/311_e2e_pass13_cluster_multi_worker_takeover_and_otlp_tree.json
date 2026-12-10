@@ -1,0 +1,5 @@
+{
+  "pass13_e2e_scenario": {
+    "mode": "cluster_multi_worker_takeover_and_otlp_tree"
+  }
+}

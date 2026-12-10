@@ -1682,6 +1682,216 @@
       "category": "e2e-pass12",
       "description": "Flagship Pass 12 control-plane suite combining multi-tenant webhooks, GraphQL cursor pagination, pure-Rust Protobuf wire codec (unknown-field preservation + zig-zag), SSE stream, 429 quota/rate limits, /api/v1/usage, and /metrics",
       "fixture": "fixtures/280_e2e_pass12_flagship_control_plane_graphql_protobuf_metering_metrics.json"
+    },
+    {
+      "id": "281_cluster_lock_free_sql_invariants_and_atomic_claim",
+      "category": "cluster-queue",
+      "description": "Verify strictly lock-free cluster SQL invariants (zero FOR UPDATE / advisory locks) and atomic claim/complete cycle",
+      "fixture": "fixtures/281_cluster_lock_free_sql_invariants_and_atomic_claim.json"
+    },
+    {
+      "id": "282_cluster_concurrent_multi_worker_zero_double_execution",
+      "category": "cluster-queue",
+      "description": "8 competing SQLite WAL cluster worker threads claiming & executing 32 workflow jobs with zero double-execution",
+      "fixture": "fixtures/282_cluster_concurrent_multi_worker_zero_double_execution.json"
+    },
+    {
+      "id": "283_cluster_lease_heartbeat_renewal_and_expiry_guard",
+      "category": "cluster-queue",
+      "description": "Periodic lease heartbeat renewal extends lease deadline, blocks premature takeover, and returns LostLease after expiry",
+      "fixture": "fixtures/283_cluster_lease_heartbeat_renewal_and_expiry_guard.json"
+    },
+    {
+      "id": "284_cluster_dead_worker_lease_expiry_takeover",
+      "category": "cluster-queue",
+      "description": "Automatic dead-worker lease-expiry takeover increments takeover_count, attempt, and lease_version atomically",
+      "fixture": "fixtures/284_cluster_dead_worker_lease_expiry_takeover.json"
+    },
+    {
+      "id": "285_cluster_zombie_worker_stale_lease_fencing_rejected",
+      "category": "cluster-queue",
+      "description": "Zombie worker with stale (worker_id, lease_token, lease_version) is rejected on heartbeat and completion without corrupting authoritative output",
+      "fixture": "fixtures/285_cluster_zombie_worker_stale_lease_fencing_rejected.json"
+    },
+    {
+      "id": "286_cluster_idempotent_complete_and_dedupe_enqueue",
+      "category": "cluster-queue",
+      "description": "Idempotent completion returns AlreadyCompletedIdempotent and tenant-scoped dedupe_key prevents duplicate enqueues",
+      "fixture": "fixtures/286_cluster_idempotent_complete_and_dedupe_enqueue.json"
+    },
+    {
+      "id": "287_cluster_priority_ordering_and_delayed_available_at",
+      "category": "cluster-queue",
+      "description": "Higher-priority cluster jobs claim first while future available_at_ms jobs wait until due",
+      "fixture": "fixtures/287_cluster_priority_ordering_and_delayed_available_at.json"
+    },
+    {
+      "id": "288_cluster_retry_backoff_and_max_attempts_dead_letter",
+      "category": "cluster-queue",
+      "description": "Failed cluster jobs requeue with retry backoff below max_attempts and transition to dead_letter when exhausted",
+      "fixture": "fixtures/288_cluster_retry_backoff_and_max_attempts_dead_letter.json"
+    },
+    {
+      "id": "289_cluster_reap_exhausted_leases_and_cancel_queued",
+      "category": "cluster-queue",
+      "description": "Lock-free exhausted-lease reaper moves expired max-attempt jobs to dead_letter and cancel_job only cancels queued rows",
+      "fixture": "fixtures/289_cluster_reap_exhausted_leases_and_cancel_queued.json"
+    },
+    {
+      "id": "290_cluster_worker_pool_heartbeat_and_otlp_consumer_trace",
+      "category": "cluster-queue",
+      "description": "Live background lease-heartbeat renewal thread keeps lease alive during execution while propagating W3C traceparent into OTLP Consumer span tree",
+      "fixture": "fixtures/290_cluster_worker_pool_heartbeat_and_otlp_consumer_trace.json"
+    },
+    {
+      "id": "291_otlp_w3c_traceparent_strict_parse_and_rejection",
+      "category": "opentelemetry-otlp",
+      "description": "Strict W3C Trace Context Level 1 traceparent parser accepts valid headers (including future version extensions) and rejects ff, all-zero IDs, uppercase hex, and malformed lengths",
+      "fixture": "fixtures/291_otlp_w3c_traceparent_strict_parse_and_rejection.json"
+    },
+    {
+      "id": "292_otlp_workflow_and_node_span_tree_timings",
+      "category": "opentelemetry-otlp",
+      "description": "Multi-node workflow emits valid OTLP/JSON resourceSpans tree with parent-child workflow->node links, monotonic timestamps, and status codes",
+      "fixture": "fixtures/292_otlp_workflow_and_node_span_tree_timings.json"
+    },
+    {
+      "id": "293_otlp_http_request_w3c_traceparent_propagation",
+      "category": "opentelemetry-otlp",
+      "description": "Incoming W3C traceparent and tracestate propagate to outgoing httpRequest with exact client spanId and verified 3-level OTLP tree",
+      "fixture": "fixtures/293_otlp_http_request_w3c_traceparent_propagation.json"
+    },
+    {
+      "id": "294_otlp_graphql_w3c_traceparent_and_operation_span",
+      "category": "opentelemetry-otlp",
+      "description": "GraphQL cursor-paginated queries propagate W3C traceparent on every page and emit GraphQL client spans with operation name",
+      "fixture": "fixtures/294_otlp_graphql_w3c_traceparent_and_operation_span.json"
+    },
+    {
+      "id": "295_otlp_subworkflow_nested_parent_child_span_links",
+      "category": "opentelemetry-otlp",
+      "description": "Nested executeWorkflow sub-workflows preserve shared traceId and chain parentSpanId from executeWorkflow node to child workflow and HTTP client",
+      "fixture": "fixtures/295_otlp_subworkflow_nested_parent_child_span_links.json"
+    },
+    {
+      "id": "296_otlp_error_status_and_error_workflow_span_link",
+      "category": "opentelemetry-otlp",
+      "description": "Failing node emits STATUS_CODE_ERROR span and links dispatched errorWorkflow root span directly to failing node spanId",
+      "fixture": "fixtures/296_otlp_error_status_and_error_workflow_span_link.json"
+    },
+    {
+      "id": "297_otlp_strict_secret_redaction_zero_leak",
+      "category": "opentelemetry-otlp",
+      "description": "OTLP/JSON resourceSpans strictly redacts credentials, external SecretsManager values, Bearer tokens, URL userinfo, and sensitive query parameters",
+      "fixture": "fixtures/297_otlp_strict_secret_redaction_zero_leak.json"
+    },
+    {
+      "id": "298_otlp_webhook_server_ingress_egress_and_api_v1_traces",
+      "category": "opentelemetry-otlp",
+      "description": "Live WebhookServer propagates incoming W3C traceparent through webhook -> workflow -> HTTP egress, returns traceparent header, and serves tenant-isolated OTLP/JSON via GET /api/v1/traces/{trace_id}",
+      "fixture": "fixtures/298_otlp_webhook_server_ingress_egress_and_api_v1_traces.json"
+    },
+    {
+      "id": "299_otlp_http_collector_flush_and_ssrf_guard",
+      "category": "opentelemetry-otlp",
+      "description": "TraceCollector flushes valid OTLP/JSON resourceSpans via HTTP POST /v1/traces while SSRF policy blocks cloud metadata collector targets",
+      "fixture": "fixtures/299_otlp_http_collector_flush_and_ssrf_guard.json"
+    },
+    {
+      "id": "300_otlp_malformed_incoming_webhook_traceparent_recovery",
+      "category": "opentelemetry-otlp",
+      "description": "WebhookServer gracefully ignores malformed incoming traceparent (version ff / all-zero) and mints a fresh valid root W3C trace",
+      "fixture": "fixtures/300_otlp_malformed_incoming_webhook_traceparent_recovery.json"
+    },
+    {
+      "id": "301_chaos_http_500_retry_recovery_proven",
+      "category": "chaos-fault-injection",
+      "description": "Chaos http_500 on first 2 attempts proves httpRequest retryOnFail (maxTries=3) recovers cleanly on attempt 3",
+      "fixture": "fixtures/301_chaos_http_500_retry_recovery_proven.json"
+    },
+    {
+      "id": "302_chaos_http_429_rate_limit_retry_and_headers",
+      "category": "chaos-fault-injection",
+      "description": "Chaos http_429 with Retry-After proves rate-limited HTTP node retries and recovers on attempt 2",
+      "fixture": "fixtures/302_chaos_http_429_rate_limit_retry_and_headers.json"
+    },
+    {
+      "id": "303_chaos_timeout_triggers_retry_and_exhaustion_dlq",
+      "category": "chaos-fault-injection",
+      "description": "Unbounded chaos timeout exhausts httpRequest maxTries=2 and captures failed execution into SQLite DLQ",
+      "fixture": "fixtures/303_chaos_timeout_triggers_retry_and_exhaustion_dlq.json"
+    },
+    {
+      "id": "304_chaos_corrupt_json_fails_cleanly_no_panic",
+      "category": "chaos-fault-injection",
+      "description": "Chaos corrupt_json triggers typed parse failure and routes cleanly to continueErrorOutput fallback branch without panic",
+      "fixture": "fixtures/304_chaos_corrupt_json_fails_cleanly_no_panic.json"
+    },
+    {
+      "id": "305_chaos_circuit_breaker_trips_open_across_runs",
+      "category": "chaos-fault-injection",
+      "description": "4 consecutive runs under chaos http_500 trip Circuit Breaker Open after 2 failures and short-circuit runs 3 and 4",
+      "fixture": "fixtures/305_chaos_circuit_breaker_trips_open_across_runs.json"
+    },
+    {
+      "id": "306_chaos_error_workflow_routing_under_timeout",
+      "category": "chaos-fault-injection",
+      "description": "Chaos timeout dispatches configured settings.errorWorkflow and marks run error_workflow_handled",
+      "fixture": "fixtures/306_chaos_error_workflow_routing_under_timeout.json"
+    },
+    {
+      "id": "307_chaos_graphql_http_500_and_429_resilience",
+      "category": "chaos-fault-injection",
+      "description": "GraphQL node recovers under chaos http_429 retry injection and emits valid OTLP span tree marking n8n.chaos.injected",
+      "fixture": "fixtures/307_chaos_graphql_http_500_and_429_resilience.json"
+    },
+    {
+      "id": "308_chaos_non_http_node_and_warmup_skip",
+      "category": "chaos-fault-injection",
+      "description": "Chaos fault injection targets non-HTTP nodes with after_calls warmup skip and proves retry recovery on non-HTTP steps",
+      "fixture": "fixtures/308_chaos_non_http_node_and_warmup_skip.json"
+    },
+    {
+      "id": "309_chaos_dlq_capture_secret_zero_leak",
+      "category": "chaos-fault-injection",
+      "description": "Chaos http_500 failure on credentialed workflow captures DLQ record with zero secret leakage in report or SQLite DLQ",
+      "fixture": "fixtures/309_chaos_dlq_capture_secret_zero_leak.json"
+    },
+    {
+      "id": "310_chaos_multi_fault_experiment_with_otlp_trace",
+      "category": "chaos-fault-injection",
+      "description": "Multi-rule chaos experiment injects http_429 on node A (retry recovery) and corrupt_json on node B (continueErrorOutput fallback) with OTLP trace validation",
+      "fixture": "fixtures/310_chaos_multi_fault_experiment_with_otlp_trace.json"
+    },
+    {
+      "id": "311_e2e_pass13_cluster_multi_worker_takeover_and_otlp_tree",
+      "category": "e2e-pass13",
+      "description": "End-to-end 4 competing cluster workers + dead-worker lease-expiry takeover over 12 traced jobs proving 0 double-execution and 12 valid OTLP span trees",
+      "fixture": "fixtures/311_e2e_pass13_cluster_multi_worker_takeover_and_otlp_tree.json"
+    },
+    {
+      "id": "312_e2e_pass13_webhook_subworkflow_graphql_otlp_collector_flush",
+      "category": "e2e-pass13",
+      "description": "End-to-end live WebhookServer W3C traceparent -> GraphQL -> executeWorkflow sub-workflow -> HTTP -> OTLP/JSON collector HTTP flush with zero secret leak",
+      "fixture": "fixtures/312_e2e_pass13_webhook_subworkflow_graphql_otlp_collector_flush.json"
+    },
+    {
+      "id": "313_e2e_pass13_chaos_resilience_matrix_retry_cb_errwf_dlq",
+      "category": "e2e-pass13",
+      "description": "End-to-end 4-way chaos resilience verification matrix proving retry recovery, circuit-breaker open short-circuit, error-workflow dispatch, and SQLite DLQ capture",
+      "fixture": "fixtures/313_e2e_pass13_chaos_resilience_matrix_retry_cb_errwf_dlq.json"
+    },
+    {
+      "id": "314_e2e_pass13_cluster_worker_chaos_retry_dead_letter_recovery",
+      "category": "e2e-pass13",
+      "description": "End-to-end cluster workers running under chaos fault injection proving transient retry requeue recovery and permanent dead-letter exhaustion",
+      "fixture": "fixtures/314_e2e_pass13_cluster_worker_chaos_retry_dead_letter_recovery.json"
+    },
+    {
+      "id": "315_e2e_pass13_flagship_distributed_cluster_otlp_chaos_control_plane",
+      "category": "e2e-pass13",
+      "description": "Flagship Pass 13 distributed control plane combining 6 competing cluster workers + dead-worker takeover + zombie fencing + live webhook W3C OTLP /api/v1/traces + chaos CB/DLQ verification",
+      "fixture": "fixtures/315_e2e_pass13_flagship_distributed_cluster_otlp_chaos_control_plane.json"
     }
   ]
 }

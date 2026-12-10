@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "priority_and_delayed_available_at"
+  }
+}

@@ -31,6 +31,10 @@ use crate::storage::{
     DeadLetterRecord, DlqReplayOutcome, Storage, WebhookIdempotencyRecord, WebhookReplayOutcome,
     DEFAULT_TENANT_ID,
 };
+use crate::telemetry::{
+    now_unix_nanos, OtlpAnyValue, OtlpSpan, OtlpSpanKind, OtlpStatusCode, TraceCollector,
+    TraceContext,
+};
 use crate::workflow::{parse_workflow, validate_workflow, Workflow, WorkflowNode};
 use base64::Engine as _;
 use chrono::{DateTime, Timelike, Utc};
@@ -229,6 +233,8 @@ pub struct ServerConfig {
     pub tenant_quotas: BTreeMap<String, TenantQuotaConfig>,
     /// Optional shared multi-tenant metering & quota controller.
     pub metering: Option<Arc<TenantMeteringController>>,
+    /// Optional shared OpenTelemetry OTLP/JSON distributed trace collector.
+    pub trace_collector: Option<Arc<TraceCollector>>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
     pub enable_cron_runner: bool,
@@ -261,6 +267,7 @@ impl Default for ServerConfig {
             default_tenant_quota: None,
             tenant_quotas: BTreeMap::new(),
             metering: None,
+            trace_collector: None,
             db_path: None,
             encryption_key: None,
             enable_cron_runner: true,
@@ -363,6 +370,7 @@ struct ServerState {
     secrets: Option<Arc<SecretsManager>>,
     event_bus: Arc<ExecutionEventBus>,
     metering: Arc<TenantMeteringController>,
+    trace_collector: Arc<TraceCollector>,
     storage: Mutex<Storage>,
     db_path: Option<String>,
     cipher: RwLock<Option<CredentialCipher>>,
@@ -396,6 +404,10 @@ impl WebhookServerHandle {
 
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub fn trace_collector(&self) -> Arc<TraceCollector> {
+        Arc::clone(&self.state.trace_collector)
     }
 
     pub fn registered_webhooks(&self) -> Vec<RegisteredWebhook> {
@@ -909,6 +921,9 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
             .event_bus
             .unwrap_or_else(|| Arc::new(ExecutionEventBus::new())),
         metering,
+        trace_collector: config
+            .trace_collector
+            .unwrap_or_else(|| Arc::new(TraceCollector::new("n8n-rs-server"))),
         storage: Mutex::new(storage),
         db_path: db_path_str,
         cipher: RwLock::new(cipher),
@@ -2022,6 +2037,59 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
             }
+            return;
+        }
+
+        // 1b-3. REST API: GET /api/v1/traces & GET /api/v1/traces/{trace_id} (OTLP/JSON resourceSpans)
+        if req.method == "GET"
+            && (req.path == "/api/v1/traces" || req.path.starts_with("/api/v1/traces/"))
+        {
+            if let Err((st, msg)) =
+                authorize_scope(caller.role, &caller.scopes, SCOPE_EXECUTION_READ)
+            {
+                send_api_error(&mut stream, state, &req, st, &msg);
+                return;
+            }
+            let all = state.trace_collector.all_spans();
+            let enforce_tenant = !state.tenant_tokens.is_empty() || !state.api_keys.is_empty();
+            let allowed_trace_ids: BTreeSet<String> = if enforce_tenant {
+                all.iter()
+                    .filter(|s| {
+                        matches!(
+                            s.attributes.get("n8n.tenant.id"),
+                            Some(OtlpAnyValue::String(tid)) if tid == &caller.tenant_id
+                        )
+                    })
+                    .map(|s| s.trace_id.clone())
+                    .collect()
+            } else {
+                all.iter().map(|s| s.trace_id.clone()).collect()
+            };
+            let filter_tid = req
+                .path
+                .strip_prefix("/api/v1/traces/")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(target_tid) = filter_tid {
+                if !allowed_trace_ids.contains(target_tid) {
+                    send_api_error(&mut stream, state, &req, 404, "trace not found");
+                    return;
+                }
+                let payload = state.trace_collector.export_otlp_for_trace(target_tid);
+                let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                send_api_json(&mut stream, state, &req, 200, &body);
+                return;
+            }
+            let filtered_collector = TraceCollector::new("n8n-rs-server");
+            let empty_creds = BTreeMap::new();
+            for sp in all {
+                if allowed_trace_ids.contains(&sp.trace_id) {
+                    filtered_collector.record_span(sp, &empty_creds, None);
+                }
+            }
+            let payload = filtered_collector.export_otlp_json();
+            let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+            send_api_json(&mut stream, state, &req, 200, &body);
             return;
         }
 
@@ -4769,6 +4837,14 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         .and_then(|g| g.get(&wh.tenant_id).cloned())
         .unwrap_or_default();
     let pre_exec_id = Storage::generate_execution_id();
+    let incoming_trace_ctx = TraceContext::from_headers(&req.headers);
+    let webhook_span_ctx = incoming_trace_ctx
+        .as_ref()
+        .map(TraceContext::new_child)
+        .unwrap_or_else(|| TraceContext::new_root(true));
+    let webhook_span_start_ns = now_unix_nanos();
+    let webhook_traceparent_hdr = webhook_span_ctx.to_traceparent();
+
     let opts = ExecutionOptions {
         sub_workflows: tenant_subs.clone(),
         error_workflows: tenant_subs,
@@ -4783,6 +4859,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         resilience: Some(Arc::clone(&state.resilience)),
         secrets: state.secrets.clone(),
         event_bus: Some(Arc::clone(&state.event_bus)),
+        trace_context: Some(webhook_span_ctx.clone()),
+        trace_collector: Some(Arc::clone(&state.trace_collector)),
         ..ExecutionOptions::default()
     };
 
@@ -4989,6 +5067,60 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 resp_hdrs.insert("Idempotency-Key".to_string(), idem_key);
                 resp_hdrs.insert("X-Idempotent-Replayed".to_string(), "false".to_string());
             }
+            resp_hdrs.insert("traceparent".to_string(), webhook_traceparent_hdr.clone());
+
+            {
+                let mut wh_attrs = BTreeMap::new();
+                wh_attrs.insert(
+                    "http.request.method".to_string(),
+                    OtlpAnyValue::String(req.method.clone()),
+                );
+                wh_attrs.insert(
+                    "url.path".to_string(),
+                    OtlpAnyValue::String(req.path.clone()),
+                );
+                wh_attrs.insert(
+                    "http.response.status_code".to_string(),
+                    OtlpAnyValue::Int(i64::from(resp_status)),
+                );
+                wh_attrs.insert(
+                    "n8n.tenant.id".to_string(),
+                    OtlpAnyValue::String(wh.tenant_id.clone()),
+                );
+                wh_attrs.insert(
+                    "n8n.workflow.id".to_string(),
+                    OtlpAnyValue::String(wh.workflow_id.clone()),
+                );
+                wh_attrs.insert(
+                    "n8n.execution.id".to_string(),
+                    OtlpAnyValue::String(exec_id.clone()),
+                );
+                state.trace_collector.record_span(
+                    OtlpSpan {
+                        trace_id: webhook_span_ctx.trace_id.clone(),
+                        span_id: webhook_span_ctx.span_id.clone(),
+                        parent_span_id: incoming_trace_ctx.as_ref().map(|t| t.span_id.clone()),
+                        name: format!("webhook {} {}", req.method, wh.path),
+                        kind: OtlpSpanKind::Server,
+                        start_time_unix_nano: webhook_span_start_ns,
+                        end_time_unix_nano: now_unix_nanos().max(webhook_span_start_ns),
+                        attributes: wh_attrs,
+                        events: Vec::new(),
+                        status_code: if resp_status < 500 {
+                            OtlpStatusCode::Ok
+                        } else {
+                            OtlpStatusCode::Error
+                        },
+                        status_message: if resp_status < 500 {
+                            String::new()
+                        } else {
+                            format!("HTTP {resp_status}")
+                        },
+                    },
+                    &credentials,
+                    state.secrets.as_deref(),
+                );
+            }
 
             write_tracked_response_bytes(
                 &mut stream,
@@ -5078,11 +5210,56 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             };
             let mut hdrs = rate_limit_headers.clone();
             hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
+            hdrs.insert("traceparent".to_string(), webhook_traceparent_hdr.clone());
             if let Some(ref did) = dlq_id {
                 hdrs.insert("X-DLQ-Id".to_string(), did.clone());
             }
             if let Some(ref cid) = cap_id {
                 hdrs.insert("X-Webhook-Capture-Id".to_string(), cid.clone());
+            }
+            {
+                let mut wh_attrs = BTreeMap::new();
+                wh_attrs.insert(
+                    "http.request.method".to_string(),
+                    OtlpAnyValue::String(req.method.clone()),
+                );
+                wh_attrs.insert(
+                    "url.path".to_string(),
+                    OtlpAnyValue::String(req.path.clone()),
+                );
+                wh_attrs.insert(
+                    "http.response.status_code".to_string(),
+                    OtlpAnyValue::Int(500),
+                );
+                wh_attrs.insert(
+                    "n8n.tenant.id".to_string(),
+                    OtlpAnyValue::String(wh.tenant_id.clone()),
+                );
+                wh_attrs.insert(
+                    "n8n.workflow.id".to_string(),
+                    OtlpAnyValue::String(wh.workflow_id.clone()),
+                );
+                wh_attrs.insert(
+                    "n8n.execution.id".to_string(),
+                    OtlpAnyValue::String(exec_id.clone()),
+                );
+                state.trace_collector.record_span(
+                    OtlpSpan {
+                        trace_id: webhook_span_ctx.trace_id.clone(),
+                        span_id: webhook_span_ctx.span_id.clone(),
+                        parent_span_id: incoming_trace_ctx.as_ref().map(|t| t.span_id.clone()),
+                        name: format!("webhook {} {}", req.method, wh.path),
+                        kind: OtlpSpanKind::Server,
+                        start_time_unix_nano: webhook_span_start_ns,
+                        end_time_unix_nano: now_unix_nanos().max(webhook_span_start_ns),
+                        attributes: wh_attrs,
+                        events: Vec::new(),
+                        status_code: OtlpStatusCode::Error,
+                        status_message: err_str.clone(),
+                    },
+                    &credentials,
+                    state.secrets.as_deref(),
+                );
             }
             let body = json!({
                 "error": err_str,

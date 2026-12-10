@@ -1,0 +1,83 @@
+{
+  "workflow": {
+    "id": "wf-chaos-304",
+    "name": "Chaos Corrupt JSON Fallback",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "JsonAPI",
+        "type": "n8n-nodes-base.httpRequest",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "method": "GET",
+          "url": "http://127.0.0.1:1/corrupt"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Fallback",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "fallbackUsed",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "JsonAPI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "JsonAPI": {
+        "main": [
+          [],
+          [
+            {
+              "node": "Fallback",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "JsonAPI",
+        "fault": "corrupt_json"
+      }
+    ],
+    "runs": 1,
+    "expectations": {
+      "min_injections": 1
+    },
+    "expected_total_injections": 1,
+    "expected_succeeded_runs": 1
+  }
+}

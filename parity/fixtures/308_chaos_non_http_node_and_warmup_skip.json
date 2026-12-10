@@ -1,0 +1,67 @@
+{
+  "workflow": {
+    "id": "wf-chaos-308",
+    "name": "Chaos Non-HTTP Node",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "TransformStep",
+        "type": "n8n-nodes-base.set",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "ok",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "TransformStep",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "TransformStep",
+        "fault": "timeout",
+        "after_calls": 1,
+        "max_injections": 1
+      }
+    ],
+    "runs": 2,
+    "expectations": {
+      "expect_retry_recovery": true,
+      "min_injections": 1
+    },
+    "expected_total_injections": 1,
+    "expected_succeeded_runs": 2
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "pass13_e2e_scenario": {
+    "mode": "chaos_resilience_matrix_retry_cb_errwf_dlq"
+  }
+}

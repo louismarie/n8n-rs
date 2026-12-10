@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "retry_backoff_and_dead_letter"
+  }
+}

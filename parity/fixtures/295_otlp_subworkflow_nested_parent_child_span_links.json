@@ -1,0 +1,103 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/child-api",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "childOk": true
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "sub_workflows": {
+    "child-wf-295": {
+      "id": "child-wf-295",
+      "name": "Child Subworkflow",
+      "active": true,
+      "nodes": [
+        {
+          "id": "c1",
+          "name": "SubTrigger",
+          "type": "n8n-nodes-base.executeWorkflowTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "c2",
+          "name": "ChildHTTP",
+          "type": "n8n-nodes-base.httpRequest",
+          "parameters": {
+            "method": "GET",
+            "url": "{{MOCK_SERVER_URL}}/child-api"
+          }
+        }
+      ],
+      "connections": {
+        "SubTrigger": {
+          "main": [
+            [
+              {
+                "node": "ChildHTTP",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "workflow": {
+    "id": "parent-wf-295",
+    "name": "Parent Orchestrator",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "RunChild",
+        "type": "n8n-nodes-base.executeWorkflow",
+        "parameters": {
+          "workflowId": "child-wf-295"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "RunChild",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 295
+    }
+  ],
+  "telemetry_scenario": {
+    "mode": "workflow_span_tree",
+    "incoming_traceparent": "00-aaaabbbbccccddddeeeeffff00001111-2222333344445555-01",
+    "expected_trace_id": "aaaabbbbccccddddeeeeffff00001111",
+    "min_spans": 7,
+    "min_child_links": 6,
+    "verify_mock_http_traceparent": true,
+    "expected_span_names_contains": [
+      "workflow.execute Parent Orchestrator",
+      "workflow.execute Child Subworkflow",
+      "HTTP GET"
+    ]
+  }
+}

@@ -4,15 +4,17 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
     compute_workflow_diff, debug_workflow, execute_workflow_with_options, lint_workflow_json,
-    parse_workflow, profile_workflow, validate_workflow, CredentialCipher, CronSchedule,
-    DebugOptions, ExecutionOptions, LintOptions, MisfirePolicy, ScheduleTimezone, ServerConfig,
-    Storage, WebhookServer, DEFAULT_TENANT_ID,
+    parse_traceparent, parse_workflow, profile_workflow, run_chaos_experiment, validate_workflow,
+    ChaosExpectations, ChaosExperimentConfig, ChaosFaultKind, ChaosFaultRule, CredentialCipher,
+    CronSchedule, DebugOptions, ExecutionOptions, LintOptions, MisfirePolicy, ScheduleTimezone,
+    ServerConfig, Storage, TraceCollector, WebhookServer, DEFAULT_CHAOS_SEED, DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,6 +54,14 @@ enum Command {
         /// Maximum items processed/buffered across execution (fan-out guard)
         #[arg(long, default_value_t = 100_000)]
         max_items: usize,
+
+        /// Optional incoming W3C traceparent (`00-<32hex>-<16hex>-01`) to propagate across nodes & HTTP/GraphQL calls
+        #[arg(long)]
+        traceparent: Option<String>,
+
+        /// Optional file path to write the OpenTelemetry OTLP/JSON `resourceSpans` trace export
+        #[arg(long)]
+        otlp_out: Option<PathBuf>,
     },
 
     /// Validate an n8n workflow JSON file without executing it
@@ -230,6 +240,84 @@ enum Command {
         /// Optional output file path (writes to stdout if omitted)
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+
+    /// Deterministic chaos fault-injection tester proving retries, circuit breakers, error workflows, and DLQ capture
+    Chaos {
+        /// Path to the n8n workflow JSON file
+        workflow: PathBuf,
+
+        /// Fault kind to inject: http_500 | http_429 | timeout | corrupt_json (repeatable)
+        #[arg(long = "inject", required = true)]
+        inject: Vec<String>,
+
+        /// Target node name(s) (or "*" wildcard; repeatable, paired with --inject)
+        #[arg(long = "node", required = true)]
+        node: Vec<String>,
+
+        /// Optional path to a JSON file containing input items
+        #[arg(long)]
+        input: Option<PathBuf>,
+
+        /// Number of consecutive runs (useful for tripping Circuit Breakers across runs)
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+
+        /// Optional cap on injections per rule (e.g. 2 with maxTries=3 proves retry recovery)
+        #[arg(long)]
+        max_injections: Option<usize>,
+
+        /// Skip first N calls before injecting faults
+        #[arg(long, default_value_t = 0)]
+        after_calls: usize,
+
+        /// Retry-After seconds header for http_429 faults
+        #[arg(long, default_value_t = 1)]
+        retry_after: u64,
+
+        /// Optional error workflow JSON file(s) registered for `settings.errorWorkflow` routing (repeatable)
+        #[arg(long = "error-workflow")]
+        error_workflows: Vec<PathBuf>,
+
+        /// Optional SQLite database path for capturing unhandled failures into the Dead-Letter Queue
+        #[arg(long)]
+        dlq_db: Option<PathBuf>,
+
+        /// Capture unhandled fatal failures into an ephemeral SQLite DLQ even if --dlq-db is omitted
+        #[arg(long)]
+        capture_dlq: bool,
+
+        /// Assert at least one run recovered to success after fault injection (exits non-zero if false)
+        #[arg(long)]
+        expect_retry_recovery: bool,
+
+        /// Assert circuit breaker opened / short-circuited under failure (exits non-zero if false)
+        #[arg(long)]
+        expect_circuit_open: bool,
+
+        /// Assert error workflow was triggered and handled the failure (exits non-zero if false)
+        #[arg(long)]
+        expect_error_workflow: bool,
+
+        /// Assert failure was captured in the persistent SQLite DLQ (exits non-zero if false)
+        #[arg(long)]
+        expect_dlq: bool,
+
+        /// Optional file path to emit the OpenTelemetry OTLP/JSON `resourceSpans` trace of the chaos run
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
+
+        /// Emit deterministic JSON chaos experiment report
+        #[arg(long)]
+        json: bool,
+
+        /// Maximum execution steps (cycle guard)
+        #[arg(long, default_value_t = 10_000)]
+        max_steps: usize,
+
+        /// Maximum items processed/buffered across execution
+        #[arg(long, default_value_t = 100_000)]
+        max_items: usize,
     },
 }
 
@@ -739,20 +827,41 @@ fn run_execute(
     as_json: bool,
     max_steps: usize,
     max_items: usize,
+    traceparent: Option<&str>,
+    otlp_out: Option<&PathBuf>,
 ) -> Result<(), String> {
     let raw = fs::read_to_string(file)
         .map_err(|e| format!("failed to read workflow '{}': {e}", file.display()))?;
     let wf = parse_workflow(&raw)
         .map_err(|e| format!("failed to parse workflow '{}': {e}", file.display()))?;
     let items = load_input_items(input)?;
+    let trace_ctx = match traceparent {
+        Some(tp) => Some(parse_traceparent(tp).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let collector = if otlp_out.is_some() || trace_ctx.is_some() {
+        Some(Arc::new(TraceCollector::new("n8n-rs-cli")))
+    } else {
+        None
+    };
     let opts = ExecutionOptions {
         max_steps,
         max_items,
+        trace_context: trace_ctx,
+        trace_collector: collector.clone(),
         ..ExecutionOptions::default()
     };
 
     let result = execute_workflow_with_options(&wf, items, &opts)
         .map_err(|e| format!("workflow execution failed: {e}"))?;
+
+    if let (Some(path), Some(tc)) = (otlp_out, collector) {
+        let otlp_json = tc.export_otlp_json();
+        let pretty = serde_json::to_string_pretty(&otlp_json)
+            .map_err(|e| format!("failed serializing OTLP/JSON trace: {e}"))?;
+        fs::write(path, format!("{pretty}\n"))
+            .map_err(|e| format!("failed writing OTLP/JSON trace '{}': {e}", path.display()))?;
+    }
 
     if as_json {
         let out = serde_json::to_string_pretty(&result)
@@ -859,7 +968,17 @@ fn main() -> ExitCode {
             json,
             max_steps,
             max_items,
-        }) => match run_execute(&file, input.as_ref(), json, max_steps, max_items) {
+            traceparent,
+            otlp_out,
+        }) => match run_execute(
+            &file,
+            input.as_ref(),
+            json,
+            max_steps,
+            max_items,
+            traceparent.as_deref(),
+            otlp_out.as_ref(),
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1021,9 +1140,62 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Chaos {
+            workflow,
+            inject,
+            node,
+            input,
+            runs,
+            max_injections,
+            after_calls,
+            retry_after,
+            error_workflows,
+            dlq_db,
+            capture_dlq,
+            expect_retry_recovery,
+            expect_circuit_open,
+            expect_error_workflow,
+            expect_dlq,
+            trace_out,
+            json,
+            max_steps,
+            max_items,
+        }) => match run_chaos_cmd(
+            workflow,
+            inject,
+            node,
+            input,
+            runs,
+            max_injections,
+            after_calls,
+            retry_after,
+            error_workflows,
+            dlq_db,
+            capture_dlq,
+            expect_retry_recovery,
+            expect_circuit_open,
+            expect_error_workflow,
+            expect_dlq,
+            trace_out,
+            json,
+            max_steps,
+            max_items,
+        ) {
+            Ok(passed) => {
+                if passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs lint`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs webhooks`, `n8n-rs secrets`, `n8n-rs schedule`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs chaos`, `n8n-rs lint`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs webhooks`, `n8n-rs secrets`, `n8n-rs schedule`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -2084,4 +2256,136 @@ fn run_lint_cmd(
         }
     };
     Ok(passed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chaos_cmd(
+    workflow: PathBuf,
+    inject: Vec<String>,
+    node: Vec<String>,
+    input: Option<PathBuf>,
+    runs: usize,
+    max_injections: Option<usize>,
+    after_calls: usize,
+    retry_after: u64,
+    error_workflow_paths: Vec<PathBuf>,
+    dlq_db: Option<PathBuf>,
+    capture_dlq: bool,
+    expect_retry_recovery: bool,
+    expect_circuit_open: bool,
+    expect_error_workflow: bool,
+    expect_dlq: bool,
+    trace_out: Option<PathBuf>,
+    as_json: bool,
+    max_steps: usize,
+    max_items: usize,
+) -> Result<bool, String> {
+    let raw = fs::read_to_string(&workflow)
+        .map_err(|e| format!("failed reading workflow '{}': {e}", workflow.display()))?;
+    let wf = parse_workflow(&raw)
+        .map_err(|e| format!("failed parsing workflow '{}': {e}", workflow.display()))?;
+    let items = load_input_items(input.as_ref())?;
+
+    let rule_count = inject.len().max(node.len());
+    let mut rules = Vec::with_capacity(rule_count);
+    for idx in 0..rule_count {
+        let fault_raw = inject
+            .get(idx)
+            .or_else(|| inject.last())
+            .map(String::as_str)
+            .unwrap_or("http_500");
+        let node_name = node
+            .get(idx)
+            .or_else(|| node.last())
+            .cloned()
+            .unwrap_or_else(|| "*".to_string());
+        let fault = ChaosFaultKind::parse(fault_raw).map_err(|e| e.to_string())?;
+        rules.push(ChaosFaultRule {
+            node_name,
+            fault,
+            after_calls,
+            max_injections,
+            retry_after_secs: retry_after.max(1),
+            rate_percent: 100,
+            seed: DEFAULT_CHAOS_SEED,
+        });
+    }
+
+    let mut error_workflows = BTreeMap::new();
+    for ew_path in error_workflow_paths {
+        let ew_raw = fs::read_to_string(&ew_path)
+            .map_err(|e| format!("failed reading error workflow '{}': {e}", ew_path.display()))?;
+        let ew = parse_workflow(&ew_raw)
+            .map_err(|e| format!("failed parsing error workflow '{}': {e}", ew_path.display()))?;
+        if let Some(ref id) = ew.id {
+            if !id.is_empty() {
+                error_workflows.insert(id.clone(), ew.clone());
+            }
+        }
+        if !ew.name.is_empty() {
+            error_workflows.insert(ew.name.clone(), ew);
+        }
+    }
+
+    let cfg = ChaosExperimentConfig {
+        rules,
+        runs: runs.max(1),
+        error_workflows,
+        sub_workflows: BTreeMap::new(),
+        dlq_db_path: dlq_db,
+        capture_dlq: capture_dlq || expect_dlq,
+        tenant_id: DEFAULT_TENANT_ID.to_string(),
+        collect_otlp_traces: trace_out.is_some(),
+        resilience: None,
+        base_options: ExecutionOptions {
+            max_steps,
+            max_items,
+            ..ExecutionOptions::default()
+        },
+        expectations: ChaosExpectations {
+            expect_retry_recovery,
+            expect_circuit_open,
+            expect_error_workflow,
+            expect_dlq_capture: expect_dlq,
+            min_injections: Some(1),
+        },
+    };
+
+    let report = run_chaos_experiment(&wf, items, &cfg).map_err(|e| e.to_string())?;
+
+    if let (Some(ref path), Some(ref otlp)) = (trace_out, &report.otlp_trace) {
+        let pretty = serde_json::to_string_pretty(otlp)
+            .map_err(|e| format!("failed serializing OTLP trace: {e}"))?;
+        fs::write(path, format!("{pretty}\n"))
+            .map_err(|e| format!("failed writing OTLP trace '{}': {e}", path.display()))?;
+    }
+
+    if as_json {
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing chaos report JSON: {e}"))?;
+        println!("{out}");
+    } else {
+        println!(
+            "Chaos '{}' ({} run(s), {} injection(s)): ok={}, retry_recovered={}, error_wf={}, circuit_open={}, dlq={}, failed={}",
+            report.workflow_name,
+            report.total_runs,
+            report.total_injections,
+            report.succeeded_runs,
+            report.recovered_via_retry_runs,
+            report.error_workflow_handled_runs,
+            report.circuit_short_circuited_runs,
+            report.dlq_captured_runs,
+            report.unhandled_failed_runs,
+        );
+        for check in &report.verdict.checks {
+            println!(
+                "  [{}] {}: {}",
+                if check.passed { "PASS" } else { "FAIL" },
+                check.name,
+                check.detail
+            );
+        }
+    }
+
+    Ok(report.verdict.passed)
 }

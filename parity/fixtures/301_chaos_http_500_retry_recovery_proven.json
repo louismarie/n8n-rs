@@ -1,0 +1,71 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/orders",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "status": "created"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-chaos-301",
+    "name": "Chaos HTTP 500 Retry",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FetchAPI",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/orders"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FetchAPI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "FetchAPI",
+        "fault": "http_500",
+        "max_injections": 2
+      }
+    ],
+    "runs": 1,
+    "expectations": {
+      "expect_retry_recovery": true,
+      "min_injections": 2
+    },
+    "expected_total_injections": 2,
+    "expected_succeeded_runs": 1
+  }
+}

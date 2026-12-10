@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "worker_heartbeat_and_otlp_consumer"
+  }
+}

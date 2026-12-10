@@ -1,0 +1,5 @@
+{
+  "cluster_scenario": {
+    "mode": "sql_invariants_and_atomic_claim"
+  }
+}

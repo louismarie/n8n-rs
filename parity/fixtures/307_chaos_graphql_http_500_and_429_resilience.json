@@ -1,0 +1,75 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "data": {
+          "ping": "pong"
+        }
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-chaos-307",
+    "name": "Chaos GraphQL Retry",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "GqlPing",
+        "type": "n8n-nodes-base.graphql",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "operationName": "PingQuery",
+          "query": "query PingQuery { ping }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "GqlPing",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "GqlPing",
+        "fault": "http_429",
+        "max_injections": 2
+      }
+    ],
+    "runs": 1,
+    "collect_otlp_traces": true,
+    "expectations": {
+      "expect_retry_recovery": true,
+      "min_injections": 2
+    },
+    "expected_total_injections": 2,
+    "expected_succeeded_runs": 1
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/v1/orders",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "accepted": true,
+        "orderId": "ord-293"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-otlp-http",
+    "name": "HTTP Trace Propagation",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "PostOrder",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "{{MOCK_SERVER_URL}}/v1/orders",
+          "jsonBody": "={{ $json }}"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "PostOrder",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "sku": "SKU-293"
+    }
+  ],
+  "telemetry_scenario": {
+    "mode": "workflow_span_tree",
+    "incoming_traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "incoming_tracestate": "vendor=alpha13",
+    "expected_trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "min_spans": 4,
+    "min_child_links": 3,
+    "verify_mock_http_traceparent": true,
+    "expected_span_names_contains": [
+      "HTTP POST",
+      "node.execute PostOrder"
+    ]
+  }
+}

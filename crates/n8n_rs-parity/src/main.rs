@@ -8,13 +8,19 @@ use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConf
 use n8n_rs_core::{
     build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
     debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
-    execute_workflow_capturing_failure, execute_workflow_with_options, lint_workflow_json,
-    parse_sse_frames, profile_workflow, validate_workflow, verify_aws_v4_authorization, ApiKeySpec,
-    CredentialCipher, CredentialRecord, CronSchedule, DebugOptions, EnvSecretsConfig,
-    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
-    LintOptions, MisfirePolicy, MultipartOutPart, QueueConfig, ResilienceController,
-    ScheduleTimezone, SecretsConfig, SecretsManager, ServerConfig, Storage, TenantApiToken,
-    TenantQuotaConfig, TenantRole, WebhookRateLimitConfig, WebhookServer, Workflow,
+    execute_workflow_capturing_failure, execute_workflow_with_options, format_traceparent,
+    lint_workflow_json, now_unix_ms, parse_sse_frames, parse_traceparent, profile_workflow,
+    run_chaos_experiment, run_competing_cluster_workers, validate_otlp_span_tree,
+    validate_workflow, verify_aws_v4_authorization, verify_lock_free_sql_invariants,
+    verify_zero_double_execution, ApiKeySpec, ChaosController, ChaosExpectations,
+    ChaosExperimentConfig, ChaosFaultKind, ChaosFaultRule, ClusterQueueStore, ClusterWorkerConfig,
+    ClusterWorkerRunner, CompleteOutcome, CredentialCipher, CredentialRecord, CronSchedule,
+    DebugOptions, EnqueueClusterJob, EnvSecretsConfig, ExecutionOptions, ExecutionQueue,
+    ExecutionResult, FailOutcome, HeartbeatOutcome, HttpRequestSpec, HttpSecurityPolicy,
+    LintOptions, MisfirePolicy, MultipartOutPart, PostgresClusterStore, QueueConfig,
+    ResilienceController, ScheduleTimezone, SecretsConfig, SecretsManager, ServerConfig,
+    SqliteClusterStore, Storage, TenantApiToken, TenantQuotaConfig, TenantRole, TraceCollector,
+    TraceContext, WebhookRateLimitConfig, WebhookServer, WorkerJobOutcome, Workflow,
     DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS, SARIF_2_1_0_SCHEMA,
     SARIF_2_1_0_VERSION,
 };
@@ -341,9 +347,28 @@ struct ParityReport {
     cases: Vec<CaseReport>,
 }
 
+#[derive(Clone)]
 struct CapturedServerRequest {
     raw_head: String,
     raw_body: String,
+}
+
+fn mock_json_route(method: &str, path_prefix: &str, status: u16, body: Value) -> MockHttpRoute {
+    MockHttpRoute {
+        method: method.to_string(),
+        path_prefix: path_prefix.to_string(),
+        status,
+        status_text: if status == 200 {
+            "OK".to_string()
+        } else {
+            "Error".to_string()
+        },
+        headers: BTreeMap::new(),
+        body,
+        raw_body: None,
+        raw_body_repeat_bytes: None,
+        sequence: Vec::new(),
+    }
 }
 
 struct MockServerHandle {
@@ -4074,7 +4099,2091 @@ fn eval_lint_scenario_fixture(
     ))
 }
 
+struct TempDbGuard {
+    path: PathBuf,
+}
+
+impl TempDbGuard {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("n8n_rs_{prefix}_{pid}_{nanos}.db"));
+        Self { path }
+    }
+}
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
+        let shm = PathBuf::from(format!("{}-shm", self.path.display()));
+        let _ = fs::remove_file(wal);
+        let _ = fs::remove_file(shm);
+    }
+}
+
+fn eval_cluster_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let scen = fixture
+        .get("cluster_scenario")
+        .ok_or("missing cluster_scenario")?;
+    let mode = scen
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or("missing cluster_scenario.mode")?;
+    let wf: Workflow = if let Some(wf_val) = fixture.get("workflow") {
+        serde_json::from_value(wf_val.clone())?
+    } else {
+        serde_json::from_value(json!({
+            "id": "wf-cluster-default",
+            "name": "Cluster Worker Workflow",
+            "active": true,
+            "nodes": [
+                { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                {
+                    "id": "2",
+                    "name": "Enrich",
+                    "type": "n8n-nodes-base.set",
+                    "parameters": {
+                        "assignments": {
+                            "assignments": [
+                                { "name": "processed", "value": true, "type": "boolean" },
+                                { "name": "jobSeq", "value": "={{ $json.seq }}", "type": "number" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "connections": { "Start": { "main": [[{ "node": "Enrich", "type": "main", "index": 0 }]] } }
+        }))?
+    };
+
+    match mode {
+        "sql_invariants_and_atomic_claim" => {
+            verify_lock_free_sql_invariants()?;
+            let store = SqliteClusterStore::open_in_memory()?;
+            let mut req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 1})], 3)?;
+            req.job_id = Some("job-atomic-1".to_string());
+            let queued = store.enqueue(req, 1_000)?;
+            if queued.status != "queued" || queued.lease_version != 0 {
+                return Ok((
+                    false,
+                    1,
+                    format!("unexpected queued state: {:?}", queued.status),
+                ));
+            }
+            let claimed = store
+                .claim_next("worker-alpha", 1_010, 5_000)?
+                .ok_or("expected atomic claim to return job")?;
+            if claimed.status != "leased"
+                || claimed.worker_id.as_deref() != Some("worker-alpha")
+                || claimed.lease_version != 1
+                || claimed.attempt != 1
+                || claimed.lease_expires_at_ms != 6_010
+            {
+                return Ok((
+                    false,
+                    1,
+                    format!("unexpected claimed record: {:?}", claimed),
+                ));
+            }
+            // Second competing worker sees empty queue (zero double claim!)
+            if store.claim_next("worker-beta", 1_020, 5_000)?.is_some() {
+                return Ok((
+                    false,
+                    2,
+                    "competing worker double-claimed an active lease".into(),
+                ));
+            }
+            let done = store.complete_job(
+                &claimed.job_id,
+                "worker-alpha",
+                claimed.lease_token.as_deref().unwrap_or(""),
+                claimed.lease_version,
+                1_050,
+                "exec-1",
+                &json!({"ok": true}),
+            )?;
+            if done != CompleteOutcome::Completed {
+                return Ok((false, 3, format!("expected Completed, got {:?}", done)));
+            }
+            let stats = store.stats(1_060)?;
+            if stats.completed != 1 || stats.queued != 0 || stats.leased_active != 0 {
+                return Ok((false, 4, format!("unexpected stats: {:?}", stats)));
+            }
+            Ok((
+                true,
+                4,
+                "lock-free SQL invariants & atomic claim/complete verified".into(),
+            ))
+        }
+        "concurrent_multi_worker" => {
+            let worker_count = scen
+                .get("worker_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(6) as usize;
+            let job_count = scen.get("job_count").and_then(Value::as_u64).unwrap_or(24) as usize;
+            let db_guard = TempDbGuard::new("cluster_multi");
+            let seed_store = SqliteClusterStore::open(&db_guard.path)?;
+            let now = now_unix_ms();
+            for i in 0..job_count {
+                let mut req =
+                    EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": i + 1})], 3)?;
+                req.job_id = Some(format!("job-conc-{i:03}"));
+                seed_store.enqueue(req, now)?;
+            }
+            let mut stores: Vec<(String, Arc<dyn ClusterQueueStore>)> =
+                Vec::with_capacity(worker_count);
+            for w in 0..worker_count {
+                let st = Arc::new(SqliteClusterStore::open(&db_guard.path)?);
+                stores.push((format!("worker-{w}"), st));
+            }
+            let reports = run_competing_cluster_workers(
+                stores,
+                10_000,
+                2_000,
+                ExecutionOptions::default(),
+                None,
+                Duration::from_secs(15),
+            )?;
+            let owners = verify_zero_double_execution(&reports, job_count)?;
+            let stats = seed_store.stats(now_unix_ms())?;
+            if stats.completed != job_count as u64 || owners.len() != job_count {
+                return Ok((
+                    false,
+                    job_count,
+                    format!(
+                        "stats mismatch: completed={} expected={job_count}",
+                        stats.completed
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                job_count,
+                format!(
+                    "{worker_count} competing workers completed {job_count} jobs with 0 double-executions"
+                ),
+            ))
+        }
+        "heartbeat_renewal_and_expiry" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 1})], 3)?;
+            let queued = store.enqueue(req, 10_000)?;
+            let claimed = store
+                .claim_next("worker-hb", 10_000, 1_000)?
+                .ok_or("claim failed")?;
+            let tok = claimed.lease_token.as_deref().unwrap_or("");
+            // Renew at t=10_500 -> extends to 11_500
+            let r1 = store.renew_lease(
+                &queued.job_id,
+                "worker-hb",
+                tok,
+                claimed.lease_version,
+                10_500,
+                1_000,
+            )?;
+            if r1
+                != (HeartbeatOutcome::Renewed {
+                    lease_expires_at_ms: 11_500,
+                })
+            {
+                return Ok((false, 1, format!("unexpected r1: {:?}", r1)));
+            }
+            // At t=11_200 (past original 11_000, before renewed 11_500), rival cannot steal
+            if store.claim_next("worker-rival", 11_200, 1_000)?.is_some() {
+                return Ok((false, 2, "rival stole renewed lease prematurely".into()));
+            }
+            // After expiry at t=11_600, stale renewal MUST return LostLease
+            let r2 = store.renew_lease(
+                &queued.job_id,
+                "worker-hb",
+                tok,
+                claimed.lease_version,
+                11_600,
+                1_000,
+            )?;
+            if r2 != HeartbeatOutcome::LostLease {
+                return Ok((
+                    false,
+                    3,
+                    format!("expected LostLease after expiry, got {:?}", r2),
+                ));
+            }
+            Ok((
+                true,
+                3,
+                "lease heartbeat renewal & expiry fencing verified".into(),
+            ))
+        }
+        "dead_worker_takeover" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 42})], 3)?;
+            let queued = store.enqueue(req, 20_000)?;
+            // Dead worker claims with 500ms TTL and crashes
+            let dead = store
+                .claim_next("worker-dead", 20_000, 500)?
+                .ok_or("dead claim failed")?;
+            // Before expiry: healthy worker gets None
+            if store.claim_next("worker-live", 20_499, 5_000)?.is_some() {
+                return Ok((false, 1, "premature takeover before lease expiry".into()));
+            }
+            // After expiry (t=20_501 > 20_500): healthy worker atomically takes over
+            let taken = store
+                .claim_next("worker-live", 20_501, 5_000)?
+                .ok_or("expected takeover after lease expiry")?;
+            if taken.job_id != dead.job_id
+                || taken.worker_id.as_deref() != Some("worker-live")
+                || taken.takeover_count != 1
+                || taken.attempt != 2
+                || taken.lease_version != 2
+                || taken.lease_token == dead.lease_token
+            {
+                return Ok((false, 2, format!("invalid takeover metadata: {:?}", taken)));
+            }
+            let done = store.complete_job(
+                &queued.job_id,
+                "worker-live",
+                taken.lease_token.as_deref().unwrap_or(""),
+                taken.lease_version,
+                20_600,
+                "exec-takeover-1",
+                &json!({"recoveredBy": "worker-live"}),
+            )?;
+            if done != CompleteOutcome::Completed {
+                return Ok((false, 3, format!("takeover complete failed: {:?}", done)));
+            }
+            let stats = store.stats(20_700)?;
+            if stats.total_takeovers != 1 || stats.completed != 1 {
+                return Ok((false, 4, format!("stats mismatch: {:?}", stats)));
+            }
+            Ok((true, 4, "dead-worker lease-expiry takeover verified".into()))
+        }
+        "zombie_fencing_rejected" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 7})], 3)?;
+            let queued = store.enqueue(req, 30_000)?;
+            let zombie = store
+                .claim_next("worker-zombie", 30_000, 200)?
+                .ok_or("zombie claim failed")?;
+            let zombie_tok = zombie.lease_token.clone().unwrap_or_default();
+            // Worker B takes over after expiry
+            let live = store
+                .claim_next("worker-healthy", 30_300, 5_000)?
+                .ok_or("healthy takeover failed")?;
+            let live_tok = live.lease_token.clone().unwrap_or_default();
+            // Zombie wakes up & attempts heartbeat + completion -> both MUST be rejected!
+            let z_hb = store.renew_lease(
+                &queued.job_id,
+                "worker-zombie",
+                &zombie_tok,
+                zombie.lease_version,
+                30_350,
+                5_000,
+            )?;
+            if z_hb != HeartbeatOutcome::LostLease {
+                return Ok((false, 1, "zombie heartbeat unexpectedly succeeded".into()));
+            }
+            let z_done = store.complete_job(
+                &queued.job_id,
+                "worker-zombie",
+                &zombie_tok,
+                zombie.lease_version,
+                30_360,
+                "exec-zombie",
+                &json!({"corrupted": true}),
+            )?;
+            if !matches!(z_done, CompleteOutcome::StaleLease { .. }) {
+                return Ok((
+                    false,
+                    2,
+                    format!("zombie completion not fenced: {:?}", z_done),
+                ));
+            }
+            // Healthy worker completes cleanly
+            let l_done = store.complete_job(
+                &queued.job_id,
+                "worker-healthy",
+                &live_tok,
+                live.lease_version,
+                30_400,
+                "exec-healthy",
+                &json!({"authoritative": true}),
+            )?;
+            if l_done != CompleteOutcome::Completed {
+                return Ok((false, 3, format!("healthy completion failed: {:?}", l_done)));
+            }
+            // Late zombie complete AFTER healthy completion is also StaleLease
+            let z_late = store.complete_job(
+                &queued.job_id,
+                "worker-zombie",
+                &zombie_tok,
+                zombie.lease_version,
+                30_450,
+                "exec-zombie-late",
+                &json!({"corrupted": true}),
+            )?;
+            if !matches!(z_late, CompleteOutcome::StaleLease { .. }) {
+                return Ok((false, 4, "late zombie completion not rejected".into()));
+            }
+            let final_job = store.get_job(&queued.job_id)?.ok_or("job missing")?;
+            if final_job.execution_id.as_deref() != Some("exec-healthy")
+                || final_job.result_json != Some(json!({"authoritative": true}))
+            {
+                return Ok((
+                    false,
+                    5,
+                    format!("authoritative result overwritten: {:?}", final_job),
+                ));
+            }
+            Ok((
+                true,
+                5,
+                "zombie worker stale-lease fencing strictly verified".into(),
+            ))
+        }
+        "idempotent_complete_and_dedupe" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let mut req1 = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 1})], 3)?;
+            req1.tenant_id = "tenant-a".to_string();
+            req1.dedupe_key = Some("order-999".to_string());
+            let j1 = store.enqueue(req1.clone(), 40_000)?;
+            let j2 = store.enqueue(req1, 40_010)?;
+            if j1.job_id != j2.job_id {
+                return Ok((false, 1, "dedupe_key created duplicate job".into()));
+            }
+            // Different tenant with same dedupe_key creates distinct job
+            let mut req_b = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 2})], 3)?;
+            req_b.tenant_id = "tenant-b".to_string();
+            req_b.dedupe_key = Some("order-999".to_string());
+            let jb = store.enqueue(req_b, 40_020)?;
+            if jb.job_id == j1.job_id {
+                return Ok((false, 2, "dedupe_key collided across tenants".into()));
+            }
+            let claimed = store
+                .claim_next("worker-idem", 40_030, 5_000)?
+                .ok_or("claim failed")?;
+            let tok = claimed.lease_token.as_deref().unwrap_or("");
+            let c1 = store.complete_job(
+                &claimed.job_id,
+                "worker-idem",
+                tok,
+                claimed.lease_version,
+                40_040,
+                "exec-idem-1",
+                &json!({"ok": 1}),
+            )?;
+            let c2 = store.complete_job(
+                &claimed.job_id,
+                "worker-idem",
+                tok,
+                claimed.lease_version,
+                40_050,
+                "exec-idem-1",
+                &json!({"ok": 1}),
+            )?;
+            if c1 != CompleteOutcome::Completed || c2 != CompleteOutcome::AlreadyCompletedIdempotent
+            {
+                return Ok((
+                    false,
+                    3,
+                    format!("idempotent complete mismatch: c1={:?} c2={:?}", c1, c2),
+                ));
+            }
+            Ok((
+                true,
+                3,
+                "idempotent completion & tenant-scoped dedupe enqueue verified".into(),
+            ))
+        }
+        "priority_and_delayed_available_at" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let mut low = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 1})], 3)?;
+            low.job_id = Some("job-low".into());
+            low.priority = 1;
+            let mut high = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 2})], 3)?;
+            high.job_id = Some("job-high".into());
+            high.priority = 10;
+            let mut delayed = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 3})], 3)?;
+            delayed.job_id = Some("job-delayed".into());
+            delayed.priority = 100;
+            delayed.available_at_ms = Some(55_000);
+
+            store.enqueue(low, 50_000)?;
+            store.enqueue(high, 50_001)?;
+            store.enqueue(delayed, 50_002)?;
+
+            // At t=50_100: high claims first (delayed isn't available yet), then low, then None
+            let first = store
+                .claim_next("w1", 50_100, 5_000)?
+                .ok_or("first claim failed")?;
+            let second = store
+                .claim_next("w1", 50_101, 5_000)?
+                .ok_or("second claim failed")?;
+            let third_early = store.claim_next("w1", 50_102, 5_000)?;
+            let third_due = store
+                .claim_next("w1", 55_000, 5_000)?
+                .ok_or("delayed claim failed")?;
+
+            if first.job_id != "job-high"
+                || second.job_id != "job-low"
+                || third_early.is_some()
+                || third_due.job_id != "job-delayed"
+            {
+                return Ok((
+                    false,
+                    4,
+                    format!(
+                        "priority/delay order mismatch: {}, {}, {:?}, {}",
+                        first.job_id, second.job_id, third_early, third_due.job_id
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                4,
+                "priority ordering & delayed available_at scheduling verified".into(),
+            ))
+        }
+        "retry_backoff_and_dead_letter" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let mut req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 1})], 2)?;
+            req.job_id = Some("job-flaky".into());
+            store.enqueue(req, 60_000)?;
+
+            let c1 = store.claim_next("w1", 60_000, 5_000)?.ok_or("c1 failed")?;
+            let f1 = store.fail_job(
+                &c1.job_id,
+                "w1",
+                c1.lease_token.as_deref().unwrap_or(""),
+                c1.lease_version,
+                60_100,
+                "transient error",
+                500,
+            )?;
+            if !matches!(
+                f1,
+                FailOutcome::RequeuedForRetry {
+                    attempt: 1,
+                    max_attempts: 2,
+                    available_at_ms: 60_600
+                }
+            ) {
+                return Ok((
+                    false,
+                    1,
+                    format!("expected requeue with backoff, got {:?}", f1),
+                ));
+            }
+            // Too early before backoff
+            if store.claim_next("w2", 60_500, 5_000)?.is_some() {
+                return Ok((false, 2, "claimed job before retry backoff elapsed".into()));
+            }
+            let c2 = store.claim_next("w2", 60_600, 5_000)?.ok_or("c2 failed")?;
+            let f2 = store.fail_job(
+                &c2.job_id,
+                "w2",
+                c2.lease_token.as_deref().unwrap_or(""),
+                c2.lease_version,
+                60_700,
+                "permanent error",
+                500,
+            )?;
+            if f2
+                != (FailOutcome::DeadLettered {
+                    attempt: 2,
+                    max_attempts: 2,
+                })
+            {
+                return Ok((false, 3, format!("expected DeadLettered, got {:?}", f2)));
+            }
+            if store.claim_next("w3", 70_000, 5_000)?.is_some() {
+                return Ok((false, 4, "dead-lettered job was re-claimed".into()));
+            }
+            Ok((
+                true,
+                4,
+                "cluster retry backoff & max_attempts dead-letter verified".into(),
+            ))
+        }
+        "reap_and_cancel" => {
+            let store = SqliteClusterStore::open_in_memory()?;
+            let mut j_exhaust = EnqueueClusterJob::from_workflow(&wf, vec![json!({})], 1)?;
+            j_exhaust.job_id = Some("job-exhaust".into());
+            let mut j_cancel = EnqueueClusterJob::from_workflow(&wf, vec![json!({})], 3)?;
+            j_cancel.job_id = Some("job-cancel".into());
+            store.enqueue(j_exhaust, 70_000)?;
+            store.enqueue(j_cancel, 70_001)?;
+
+            let claimed = store
+                .claim_next("w-crash", 70_010, 100)?
+                .ok_or("claim failed")?;
+            if claimed.job_id != "job-exhaust" {
+                return Ok((
+                    false,
+                    1,
+                    format!("expected job-exhaust, got {}", claimed.job_id),
+                ));
+            }
+            // Cannot cancel leased job
+            if store.cancel_job("job-exhaust", 70_020)? {
+                return Ok((false, 2, "leased job was unexpectedly canceled".into()));
+            }
+            // Can cancel queued job
+            if !store.cancel_job("job-cancel", 70_020)? {
+                return Ok((false, 3, "queued job cancel returned false".into()));
+            }
+            // Reap expired lease that already hit max_attempts=1
+            let reaped = store.reap_exhausted_leases(70_500)?;
+            if reaped != vec!["job-exhaust".to_string()] {
+                return Ok((false, 4, format!("unexpected reaped list: {:?}", reaped)));
+            }
+            let stats = store.stats(70_600)?;
+            if stats.dead_letter != 1 || stats.canceled != 1 {
+                return Ok((false, 5, format!("unexpected stats: {:?}", stats)));
+            }
+            Ok((
+                true,
+                5,
+                "exhausted-lease reaper & atomic queued cancel verified".into(),
+            ))
+        }
+        "worker_heartbeat_and_otlp_consumer" => {
+            let store = Arc::new(SqliteClusterStore::open_in_memory()?);
+            let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+            let mut req = EnqueueClusterJob::from_workflow(&wf, vec![json!({"seq": 99})], 3)?;
+            req.job_id = Some("job-hb-otlp".into());
+            req.traceparent = Some(parent_tp.to_string());
+            store.enqueue(req, now_unix_ms())?;
+
+            let collector = Arc::new(TraceCollector::new("n8n-rs-cluster-worker"));
+            let runner = ClusterWorkerRunner::new(
+                store.clone(),
+                ClusterWorkerConfig {
+                    worker_id: "worker-hb-live".to_string(),
+                    lease_ttl_ms: 250,
+                    heartbeat_interval_ms: 40,
+                    poll_interval_ms: 10,
+                    retry_backoff_ms: 0,
+                    disable_heartbeat: false,
+                    base_options: ExecutionOptions::default(),
+                    trace_collector: Some(Arc::clone(&collector)),
+                },
+            );
+            let outcome = runner.process_one_job_with_hook(|_| {
+                thread::sleep(Duration::from_millis(130));
+            })?;
+            match outcome {
+                WorkerJobOutcome::Completed {
+                    heartbeats_renewed, ..
+                } if heartbeats_renewed >= 1 => {}
+                other => {
+                    return Ok((
+                        false,
+                        1,
+                        format!(
+                            "expected Completed with >=1 heartbeat renewal, got {:?}",
+                            other
+                        ),
+                    ));
+                }
+            }
+            let otlp = collector.export_otlp_json();
+            let val = validate_otlp_span_tree(&otlp, Some("00f067aa0ba902b7"));
+            if !val.valid || val.distinct_trace_ids != vec!["4bf92f3577b34da6a3ce929d0e0e4736"] {
+                return Ok((false, 2, format!("invalid cluster OTLP tree: {:?}", val)));
+            }
+            Ok((
+                true,
+                val.total_spans,
+                format!(
+                    "worker background heartbeat & OTLP consumer trace ({} spans) verified",
+                    val.total_spans
+                ),
+            ))
+        }
+        other => Err(format!("unsupported cluster_scenario.mode '{other}'").into()),
+    }
+}
+
+fn eval_telemetry_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mode = fixture
+        .get("telemetry_scenario")
+        .and_then(|s| s.get("mode"))
+        .and_then(Value::as_str)
+        .ok_or("missing telemetry_scenario.mode")?
+        .to_string();
+
+    match mode.as_str() {
+        "w3c_traceparent_parse" => {
+            let scen = fixture
+                .get("telemetry_scenario")
+                .ok_or("missing telemetry_scenario")?;
+            let valid_cases = scen
+                .get("valid_cases")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let invalid_cases = scen
+                .get("invalid_cases")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut checked = 0usize;
+            for c in &valid_cases {
+                let raw = c.get("header").and_then(Value::as_str).unwrap_or("");
+                let parsed = parse_traceparent(raw)?;
+                if let Some(exp_tid) = c.get("trace_id").and_then(Value::as_str) {
+                    if parsed.trace_id != exp_tid {
+                        return Ok((false, checked, format!("trace_id mismatch for '{raw}'")));
+                    }
+                }
+                if let Some(exp_sid) = c.get("span_id").and_then(Value::as_str) {
+                    if parsed.span_id != exp_sid {
+                        return Ok((false, checked, format!("span_id mismatch for '{raw}'")));
+                    }
+                }
+                if let Some(exp_sampled) = c.get("sampled").and_then(Value::as_bool) {
+                    if parsed.is_sampled() != exp_sampled {
+                        return Ok((false, checked, format!("sampled flag mismatch for '{raw}'")));
+                    }
+                }
+                let formatted = format_traceparent(&parsed);
+                let reparsed = parse_traceparent(&formatted)?;
+                if reparsed.trace_id != parsed.trace_id || reparsed.span_id != parsed.span_id {
+                    return Ok((false, checked, "traceparent round-trip mismatch".into()));
+                }
+                checked += 1;
+            }
+            for raw_val in &invalid_cases {
+                let raw = raw_val.as_str().unwrap_or("");
+                if parse_traceparent(raw).is_ok() {
+                    return Ok((
+                        false,
+                        checked,
+                        format!("invalid traceparent unexpectedly accepted: '{raw}'"),
+                    ));
+                }
+                checked += 1;
+            }
+            Ok((
+                true,
+                checked,
+                format!("{checked} W3C traceparent parse/reject case(s) verified"),
+            ))
+        }
+        "workflow_span_tree" => {
+            let mock_srv = if let Some(routes_val) = fixture.get("mock_http") {
+                let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+                let expected_n = fixture
+                    .get("mock_http_expected_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(routes.len());
+                let srv = spawn_mock_http_server(routes, expected_n)?;
+                for key in [
+                    "workflow",
+                    "sub_workflows",
+                    "error_workflows",
+                    "secrets_config",
+                    "telemetry_scenario",
+                ] {
+                    if let Some(v) = fixture.get_mut(key) {
+                        replace_placeholder(v, "{{MOCK_SERVER_URL}}", &srv.base_url);
+                    }
+                }
+                Some((srv.captured, srv.handle))
+            } else {
+                None
+            };
+
+            let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+            let items: Vec<Value> = fixture
+                .get("input_items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| vec![json!({})]);
+            let collector = Arc::new(TraceCollector::new("n8n-rs-parity"));
+            let mut opts = ExecutionOptions {
+                trace_collector: Some(Arc::clone(&collector)),
+                ..ExecutionOptions::default()
+            };
+
+            if let Some(subs) = fixture.get("sub_workflows").and_then(Value::as_object) {
+                for (k, v) in subs {
+                    let sw: Workflow = serde_json::from_value(v.clone())?;
+                    opts.sub_workflows.insert(k.clone(), sw);
+                }
+            }
+            if let Some(errs) = fixture.get("error_workflows").and_then(Value::as_object) {
+                for (k, v) in errs {
+                    let ew: Workflow = serde_json::from_value(v.clone())?;
+                    opts.error_workflows.insert(k.clone(), ew);
+                }
+            }
+            let mut zero_leak_secrets: Vec<String> = Vec::new();
+            if let Some(cred_val) = fixture.get("encrypted_credentials") {
+                let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
+                let cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
+                let st = Storage::open_in_memory()?;
+                for item in &spec.items {
+                    st.save_credential(&cipher, &item.id, &item.name, &item.cred_type, &item.data)?;
+                }
+                opts.credentials = st.load_all_credentials(&cipher)?;
+                zero_leak_secrets.extend(spec.assert_zero_leak_secrets);
+            }
+            if let Some(sec_val) = fixture.get("secrets_config") {
+                let cfg: SecretsConfig = serde_json::from_value(sec_val.clone())?;
+                opts.secrets = Some(Arc::new(SecretsManager::new(cfg)));
+            }
+
+            let scen = fixture
+                .get("telemetry_scenario")
+                .ok_or("missing telemetry_scenario")?;
+            let incoming_tp = scen
+                .get("incoming_traceparent")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let incoming_ts = scen
+                .get("incoming_tracestate")
+                .and_then(Value::as_str)
+                .map(String::from);
+            let expected_ext_parent = if let Some(ref tp) = incoming_tp {
+                let mut ctx = parse_traceparent(tp)?;
+                ctx.tracestate = incoming_ts;
+                let pid = ctx.span_id.clone();
+                opts.trace_context = Some(ctx);
+                Some(pid)
+            } else {
+                None
+            };
+            if let Some(extra_leaks) = scen
+                .get("assert_zero_leak_secrets")
+                .and_then(Value::as_array)
+            {
+                for v in extra_leaks {
+                    if let Some(s) = v.as_str() {
+                        zero_leak_secrets.push(s.to_string());
+                    }
+                }
+            }
+
+            let expect_exec_error = scen
+                .get("expect_exec_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exec_res = execute_workflow_with_options(&wf, items, &opts);
+            if expect_exec_error && exec_res.is_ok() {
+                return Ok((
+                    false,
+                    0,
+                    "expected workflow execution error, but succeeded".into(),
+                ));
+            }
+            if !expect_exec_error {
+                let _ = exec_res?;
+            }
+
+            let captured_reqs = if let Some((cap, h)) = mock_srv {
+                let _ = h.join();
+                let g = cap.lock().map_err(|_| "mock lock poisoned")?;
+                g.clone()
+            } else {
+                Vec::new()
+            };
+
+            let otlp = collector.export_otlp_json();
+            let validation = validate_otlp_span_tree(&otlp, expected_ext_parent.as_deref());
+            if !validation.valid {
+                return Ok((
+                    false,
+                    validation.total_spans,
+                    format!("OTLP span tree validation failed: {:?}", validation.errors),
+                ));
+            }
+            if let Some(min_spans) = scen.get("min_spans").and_then(Value::as_u64) {
+                if validation.total_spans < min_spans as usize {
+                    return Ok((
+                        false,
+                        validation.total_spans,
+                        format!(
+                            "expected >= {min_spans} spans, got {}",
+                            validation.total_spans
+                        ),
+                    ));
+                }
+            }
+            if let Some(min_links) = scen.get("min_child_links").and_then(Value::as_u64) {
+                if validation.child_links_verified < min_links as usize {
+                    return Ok((
+                        false,
+                        validation.total_spans,
+                        format!(
+                            "expected >= {min_links} parent-child links, got {}",
+                            validation.child_links_verified
+                        ),
+                    ));
+                }
+            }
+            if validation.distinct_trace_ids.len() != 1 {
+                return Ok((
+                    false,
+                    validation.total_spans,
+                    format!(
+                        "expected exactly 1 shared traceId, got {:?}",
+                        validation.distinct_trace_ids
+                    ),
+                ));
+            }
+            let shared_trace_id = validation
+                .distinct_trace_ids
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(exp_tid) = scen.get("expected_trace_id").and_then(Value::as_str) {
+                if shared_trace_id != exp_tid {
+                    return Ok((
+                        false,
+                        validation.total_spans,
+                        format!("traceId mismatch: expected {exp_tid}, got {shared_trace_id}"),
+                    ));
+                }
+            }
+
+            let spans_list = collector.all_spans();
+            if let Some(req_names) = scen
+                .get("expected_span_names_contains")
+                .and_then(Value::as_array)
+            {
+                for rn in req_names {
+                    let needle = rn.as_str().unwrap_or("");
+                    if !spans_list.iter().any(|s| s.name.contains(needle)) {
+                        return Ok((
+                            false,
+                            validation.total_spans,
+                            format!("missing expected span name containing '{needle}'"),
+                        ));
+                    }
+                }
+            }
+            if scen
+                .get("require_error_span")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !spans_list
+                    .iter()
+                    .any(|s| s.status_code == n8n_rs_core::OtlpStatusCode::Error)
+            {
+                return Ok((
+                    false,
+                    validation.total_spans,
+                    "expected at least one STATUS_CODE_ERROR span".into(),
+                ));
+            }
+            if scen
+                .get("verify_mock_http_traceparent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                if captured_reqs.is_empty() {
+                    return Ok((false, 0, "expected mock HTTP server requests".into()));
+                }
+                for req in &captured_reqs {
+                    let tp_line = req
+                        .raw_head
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("traceparent:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim());
+                    let Some(tp_val) = tp_line else {
+                        return Ok((
+                            false,
+                            validation.total_spans,
+                            "outgoing HTTP request missing traceparent header".into(),
+                        ));
+                    };
+                    let parsed_out = parse_traceparent(tp_val)?;
+                    if parsed_out.trace_id != shared_trace_id {
+                        return Ok((
+                            false,
+                            validation.total_spans,
+                            format!(
+                                "outgoing HTTP traceId {} != workflow traceId {}",
+                                parsed_out.trace_id, shared_trace_id
+                            ),
+                        ));
+                    }
+                    if !spans_list.iter().any(|s| s.span_id == parsed_out.span_id) {
+                        return Ok((
+                            false,
+                            validation.total_spans,
+                            format!(
+                                "outgoing HTTP spanId '{}' not found in OTLP client spans",
+                                parsed_out.span_id
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let otlp_str = serde_json::to_string(&otlp)?;
+            for sec in &zero_leak_secrets {
+                if !sec.is_empty() && otlp_str.contains(sec.as_str()) {
+                    return Ok((
+                        false,
+                        validation.total_spans,
+                        "secret material leaked into OTLP/JSON span export!".into(),
+                    ));
+                }
+            }
+            Ok((
+                true,
+                validation.total_spans,
+                format!(
+                    "OTLP/JSON resourceSpans ({} spans, {} parent-child links) verified",
+                    validation.total_spans, validation.child_links_verified
+                ),
+            ))
+        }
+        "webhook_server_traces" => {
+            let mock_srv = if let Some(routes_val) = fixture.get("mock_http") {
+                let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+                let expected_n = fixture
+                    .get("mock_http_expected_count")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(routes.len());
+                let srv = spawn_mock_http_server(routes, expected_n)?;
+                if let Some(v) = fixture.get_mut("workflow") {
+                    replace_placeholder(v, "{{MOCK_SERVER_URL}}", &srv.base_url);
+                }
+                Some((srv.captured, srv.handle))
+            } else {
+                None
+            };
+            let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+            let scen = fixture
+                .get("telemetry_scenario")
+                .ok_or("missing telemetry_scenario")?;
+            let webhook_path = scen
+                .get("webhook_path")
+                .and_then(Value::as_str)
+                .unwrap_or("/webhook/traced");
+            let incoming_tp = scen.get("incoming_traceparent").and_then(Value::as_str);
+            let malformed_tp = scen
+                .get("expect_malformed_recovery")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let mut tenant_wfs = BTreeMap::new();
+            tenant_wfs.insert("tenant-alpha".to_string(), vec![wf]);
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                tenant_workflows: tenant_wfs,
+                api_keys: vec![
+                    ApiKeySpec {
+                        key: "k-alpha-trace".to_string(),
+                        tenant_id: "tenant-alpha".to_string(),
+                        role: TenantRole::Admin,
+                        subject: "alpha".to_string(),
+                        scopes: vec![],
+                    },
+                    ApiKeySpec {
+                        key: "k-beta-trace".to_string(),
+                        tenant_id: "tenant-beta".to_string(),
+                        role: TenantRole::Admin,
+                        subject: "beta".to_string(),
+                        scopes: vec![],
+                    },
+                ],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+            if let Some(tp) = incoming_tp {
+                hdrs.insert("traceparent".to_string(), tp.to_string());
+            }
+            let resp = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}{webhook_path}", srv.base_url()),
+                headers: hdrs,
+                query: BTreeMap::new(),
+                body: Some(r#"{"orderId":"ord-13"}"#.into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            if resp.status != 200 {
+                srv.shutdown();
+                return Ok((
+                    false,
+                    0,
+                    format!("webhook failed with status {}", resp.status),
+                ));
+            }
+            let resp_tp = resp
+                .headers
+                .get("traceparent")
+                .ok_or("webhook response missing traceparent header")?;
+            let resp_ctx = parse_traceparent(resp_tp)?;
+
+            if !malformed_tp {
+                if let Some(tp) = incoming_tp {
+                    let in_ctx = parse_traceparent(tp)?;
+                    if resp_ctx.trace_id != in_ctx.trace_id {
+                        srv.shutdown();
+                        return Ok((
+                            false,
+                            1,
+                            "webhook response trace_id did not match incoming".into(),
+                        ));
+                    }
+                }
+            }
+
+            let mut alpha_hdrs = BTreeMap::new();
+            alpha_hdrs.insert("X-N8N-API-KEY".to_string(), "k-alpha-trace".to_string());
+            let trace_resp = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/traces/{}", srv.base_url(), resp_ctx.trace_id),
+                headers: alpha_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            // Cross-tenant isolation check: tenant-beta MUST get 404
+            let mut beta_hdrs = BTreeMap::new();
+            beta_hdrs.insert("X-N8N-API-KEY".to_string(), "k-beta-trace".to_string());
+            let cross_resp = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/traces/{}", srv.base_url(), resp_ctx.trace_id),
+                headers: beta_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            if let Some((_, h)) = mock_srv {
+                let _ = h.join();
+            }
+
+            if trace_resp.status != 200 || cross_resp.status != 404 {
+                return Ok((
+                    false,
+                    1,
+                    format!(
+                        "trace API / tenant isolation mismatch: alpha={} beta={}",
+                        trace_resp.status, cross_resp.status
+                    ),
+                ));
+            }
+            let expected_ext = if !malformed_tp {
+                incoming_tp
+                    .and_then(|tp| parse_traceparent(tp).ok())
+                    .map(|c| c.span_id)
+            } else {
+                None
+            };
+            let val = validate_otlp_span_tree(&trace_resp.body_json, expected_ext.as_deref());
+            if !val.valid || val.total_spans < 3 {
+                return Ok((
+                    false,
+                    val.total_spans,
+                    format!("invalid webhook OTLP tree: {:?}", val),
+                ));
+            }
+            Ok((
+                true,
+                val.total_spans,
+                format!(
+                    "live webhook W3C traceparent + /api/v1/traces ({} spans, tenant isolated) verified",
+                    val.total_spans
+                ),
+            ))
+        }
+        "otlp_collector_flush_and_ssrf" => {
+            let otlp_receiver = spawn_mock_http_server(
+                vec![mock_json_route(
+                    "POST",
+                    "/v1/traces",
+                    200,
+                    json!({"partialSuccess": {}}),
+                )],
+                1,
+            )?;
+            let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+            let collector = Arc::new(TraceCollector::new("n8n-rs-exporter"));
+            let opts = ExecutionOptions {
+                trace_collector: Some(Arc::clone(&collector)),
+                ..ExecutionOptions::default()
+            };
+            let _ = execute_workflow_with_options(&wf, vec![json!({"x": 1})], &opts)?;
+
+            // SSRF check: metadata endpoint MUST be blocked under strict_with_localhost
+            let ssrf_err = collector.flush_to_otlp_endpoint(
+                "http://169.254.169.254/v1/traces",
+                &BTreeMap::new(),
+                &HttpSecurityPolicy::strict_with_localhost(),
+            );
+            if ssrf_err.is_ok() {
+                let _ = otlp_receiver.handle.join();
+                return Ok((
+                    false,
+                    0,
+                    "SSRF guard failed to block metadata OTLP endpoint".into(),
+                ));
+            }
+
+            let out = collector.flush_to_otlp_endpoint(
+                &format!("{}/v1/traces", otlp_receiver.base_url),
+                &BTreeMap::new(),
+                &HttpSecurityPolicy::strict_with_localhost(),
+            )?;
+            let _ = otlp_receiver.handle.join();
+            let reqs = otlp_receiver
+                .captured
+                .lock()
+                .map_err(|_| "receiver lock poisoned")?;
+            let raw_body = reqs.first().map(|r| r.raw_body.as_str()).unwrap_or("");
+            let received_json: Value = serde_json::from_str(raw_body)?;
+            let val = validate_otlp_span_tree(&received_json, None);
+            if out.status != 200 || !val.valid || val.total_spans != out.spans_exported {
+                return Ok((
+                    false,
+                    val.total_spans,
+                    format!("OTLP collector flush mismatch: {:?}", val),
+                ));
+            }
+            Ok((
+                true,
+                val.total_spans,
+                format!(
+                    "OTLP/JSON HTTP collector flush ({} spans) + SSRF metadata block verified",
+                    val.total_spans
+                ),
+            ))
+        }
+        other => Err(format!("unsupported telemetry_scenario.mode '{other}'").into()),
+    }
+}
+
+fn eval_chaos_scenario_fixture(
+    mut fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mock_srv = if let Some(routes_val) = fixture.get("mock_http") {
+        let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+        let expected_n = fixture
+            .get("mock_http_expected_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(routes.len());
+        let srv = spawn_mock_http_server(routes, expected_n)?;
+        for key in [
+            "workflow",
+            "error_workflows",
+            "sub_workflows",
+            "secrets_config",
+        ] {
+            if let Some(v) = fixture.get_mut(key) {
+                replace_placeholder(v, "{{MOCK_SERVER_URL}}", &srv.base_url);
+            }
+        }
+        Some(srv.handle)
+    } else {
+        None
+    };
+
+    let wf: Workflow = serde_json::from_value(fixture["workflow"].clone())?;
+    let items: Vec<Value> = fixture
+        .get("input_items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![json!({})]);
+    let scen = fixture
+        .get("chaos_scenario")
+        .ok_or("missing chaos_scenario")?;
+    let rules: Vec<ChaosFaultRule> = serde_json::from_value(scen["rules"].clone())?;
+    let runs = scen.get("runs").and_then(Value::as_u64).unwrap_or(1) as usize;
+    let capture_dlq = scen
+        .get("capture_dlq")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let collect_otlp_traces = scen
+        .get("collect_otlp_traces")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let expectations: ChaosExpectations = scen
+        .get("expectations")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let mut error_workflows = BTreeMap::new();
+    if let Some(errs) = fixture.get("error_workflows").and_then(Value::as_object) {
+        for (k, v) in errs {
+            error_workflows.insert(k.clone(), serde_json::from_value(v.clone())?);
+        }
+    }
+    let mut base_options = ExecutionOptions::default();
+    let mut zero_leak_secrets: Vec<String> = Vec::new();
+    if let Some(cred_val) = fixture.get("encrypted_credentials") {
+        let spec: FixtureEncryptedCredentials = serde_json::from_value(cred_val.clone())?;
+        let cipher = CredentialCipher::from_passphrase(&spec.encryption_key)?;
+        let st = Storage::open_in_memory()?;
+        for item in &spec.items {
+            st.save_credential(&cipher, &item.id, &item.name, &item.cred_type, &item.data)?;
+        }
+        base_options.credentials = st.load_all_credentials(&cipher)?;
+        zero_leak_secrets.extend(spec.assert_zero_leak_secrets);
+    }
+    if let Some(sec_val) = fixture.get("secrets_config") {
+        let cfg: SecretsConfig = serde_json::from_value(sec_val.clone())?;
+        base_options.secrets = Some(Arc::new(SecretsManager::new(cfg)));
+    }
+    if let Some(extra) = scen
+        .get("assert_zero_leak_secrets")
+        .and_then(Value::as_array)
+    {
+        for v in extra {
+            if let Some(s) = v.as_str() {
+                zero_leak_secrets.push(s.to_string());
+            }
+        }
+    }
+
+    let cfg = ChaosExperimentConfig {
+        rules,
+        runs,
+        error_workflows,
+        sub_workflows: BTreeMap::new(),
+        dlq_db_path: None,
+        capture_dlq,
+        tenant_id: "default".to_string(),
+        collect_otlp_traces,
+        resilience: None,
+        base_options,
+        expectations,
+    };
+    let report = run_chaos_experiment(&wf, items, &cfg)?;
+    if let Some(h) = mock_srv {
+        let _ = h.join();
+    }
+
+    if !report.verdict.passed {
+        return Ok((
+            false,
+            report.total_injections,
+            format!("chaos verdict failed: {:?}", report.verdict.checks),
+        ));
+    }
+    if let Some(exp_inj) = scen
+        .get("expected_total_injections")
+        .and_then(Value::as_u64)
+    {
+        if report.total_injections != exp_inj as usize {
+            return Ok((
+                false,
+                report.total_injections,
+                format!(
+                    "expected {} total injections, got {}",
+                    exp_inj, report.total_injections
+                ),
+            ));
+        }
+    }
+    if let Some(exp_ok) = scen.get("expected_succeeded_runs").and_then(Value::as_u64) {
+        if report.succeeded_runs != exp_ok as usize {
+            return Ok((
+                false,
+                report.total_injections,
+                format!(
+                    "expected {} succeeded runs, got {}",
+                    exp_ok, report.succeeded_runs
+                ),
+            ));
+        }
+    }
+    if let Some(exp_cb) = scen
+        .get("expected_circuit_short_circuited_runs")
+        .and_then(Value::as_u64)
+    {
+        if report.circuit_short_circuited_runs != exp_cb as usize {
+            return Ok((
+                false,
+                report.total_injections,
+                format!(
+                    "expected {} circuit-short-circuited runs, got {}",
+                    exp_cb, report.circuit_short_circuited_runs
+                ),
+            ));
+        }
+    }
+    if let Some(exp_dlq) = scen.get("expected_dlq_records").and_then(Value::as_u64) {
+        if report.dlq_records.len() != exp_dlq as usize {
+            return Ok((
+                false,
+                report.total_injections,
+                format!(
+                    "expected {} DLQ records, got {}",
+                    exp_dlq,
+                    report.dlq_records.len()
+                ),
+            ));
+        }
+    }
+    if collect_otlp_traces {
+        let Some(ref otlp) = report.otlp_trace else {
+            return Ok((false, 0, "expected OTLP trace in chaos report".into()));
+        };
+        let val = validate_otlp_span_tree(otlp, None);
+        if !val.valid {
+            return Ok((
+                false,
+                val.total_spans,
+                format!("invalid chaos OTLP trace: {:?}", val),
+            ));
+        }
+    }
+    if !zero_leak_secrets.is_empty() {
+        let rep_str = serde_json::to_string(&report)?;
+        for sec in &zero_leak_secrets {
+            if !sec.is_empty() && rep_str.contains(sec.as_str()) {
+                return Ok((
+                    false,
+                    report.total_injections,
+                    "secret leaked into ChaosExperimentReport / DLQ".into(),
+                ));
+            }
+        }
+    }
+
+    Ok((
+        true,
+        report.total_injections.max(1),
+        format!(
+            "chaos experiment verified ({} run(s), {} injection(s), verdict PASS)",
+            report.total_runs, report.total_injections
+        ),
+    ))
+}
+
+fn eval_pass13_e2e_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let scen = fixture
+        .get("pass13_e2e_scenario")
+        .ok_or("missing pass13_e2e_scenario")?;
+    let mode = scen
+        .get("mode")
+        .and_then(Value::as_str)
+        .ok_or("missing pass13_e2e_scenario.mode")?;
+
+    let simple_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-e2e-p13",
+        "name": "Pass 13 E2E Pipeline",
+        "active": true,
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Compute",
+                "type": "n8n-nodes-base.set",
+                "parameters": {
+                    "assignments": {
+                        "assignments": [
+                            { "name": "jobSeq", "value": "={{ $json.seq }}", "type": "number" },
+                            { "name": "ok", "value": true, "type": "boolean" }
+                        ]
+                    }
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Compute", "type": "main", "index": 0 }]] } }
+    }))?;
+
+    match mode {
+        "cluster_multi_worker_takeover_and_otlp_tree" => {
+            let db_guard = TempDbGuard::new("p13_e2e_cluster_otlp");
+            let seed = SqliteClusterStore::open(&db_guard.path)?;
+            let now = now_unix_ms();
+            let job_count = 12usize;
+            for i in 0..job_count {
+                let tc = TraceContext::new_root(true);
+                let mut req =
+                    EnqueueClusterJob::from_workflow(&simple_wf, vec![json!({"seq": i + 1})], 3)?;
+                req.job_id = Some(format!("p13-job-{i:02}"));
+                req.traceparent = Some(tc.to_traceparent());
+                seed.enqueue(req, now)?;
+            }
+            // Simulate a dead worker claiming 2 jobs with a short 80ms lease and crashing
+            let dead_store = SqliteClusterStore::open(&db_guard.path)?;
+            let _c1 = dead_store
+                .claim_next("worker-dead-0", now, 80)?
+                .ok_or("dead c1")?;
+            let _c2 = dead_store
+                .claim_next("worker-dead-0", now, 80)?
+                .ok_or("dead c2")?;
+            thread::sleep(Duration::from_millis(120));
+
+            let collector = Arc::new(TraceCollector::new("n8n-rs-p13-cluster"));
+            let mut workers: Vec<(String, Arc<dyn ClusterQueueStore>)> = Vec::new();
+            for w in 0..4 {
+                workers.push((
+                    format!("worker-live-{w}"),
+                    Arc::new(SqliteClusterStore::open(&db_guard.path)?),
+                ));
+            }
+            let reports = run_competing_cluster_workers(
+                workers,
+                5_000,
+                500,
+                ExecutionOptions::default(),
+                Some(Arc::clone(&collector)),
+                Duration::from_secs(15),
+            )?;
+            let owners = verify_zero_double_execution(&reports, job_count)?;
+            let stats = seed.stats(now_unix_ms())?;
+            let otlp = collector.export_otlp_json();
+            let val = validate_otlp_span_tree(&otlp, None);
+            if stats.completed != job_count as u64
+                || stats.total_takeovers < 2
+                || !val.valid
+                || val.distinct_trace_ids.len() != job_count
+                || owners.len() != job_count
+            {
+                return Ok((
+                    false,
+                    job_count,
+                    format!(
+                        "e2e cluster+otlp check failed: stats={:?} val={:?}",
+                        stats, val
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                val.total_spans,
+                format!(
+                    "12 jobs, {} takeovers, 0 double-execs, {} OTLP spans verified",
+                    stats.total_takeovers, val.total_spans
+                ),
+            ))
+        }
+        "webhook_subworkflow_graphql_otlp_collector_flush" => {
+            let api_mock = spawn_mock_http_server(
+                vec![
+                    mock_json_route(
+                        "POST",
+                        "/graphql",
+                        200,
+                        json!({"data": {"user": {"id": "u-13", "tier": "pro"}}}),
+                    ),
+                    mock_json_route("POST", "/notify", 200, json!({"notified": true})),
+                ],
+                2,
+            )?;
+            let otlp_mock = spawn_mock_http_server(
+                vec![mock_json_route(
+                    "POST",
+                    "/v1/traces",
+                    200,
+                    json!({"ok": true}),
+                )],
+                1,
+            )?;
+
+            let child_wf: Workflow = serde_json::from_value(json!({
+                "id": "sub-notify-p13",
+                "name": "Child Notify Subworkflow",
+                "active": true,
+                "nodes": [
+                    { "id": "c1", "name": "SubStart", "type": "n8n-nodes-base.executeWorkflowTrigger", "parameters": {} },
+                    {
+                        "id": "c2",
+                        "name": "Notify API",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "parameters": {
+                            "method": "POST",
+                            "url": format!("{}/notify?api_key=leak_secret_sub_999", api_mock.base_url),
+                            "jsonBody": "={{ $json }}"
+                        }
+                    }
+                ],
+                "connections": { "SubStart": { "main": [[{ "node": "Notify API", "type": "main", "index": 0 }]] } }
+            }))?;
+
+            let parent_wf: Workflow = serde_json::from_value(json!({
+                "id": "parent-p13-traced",
+                "name": "Parent GraphQL + Subworkflow",
+                "active": true,
+                "nodes": [
+                    {
+                        "id": "p1",
+                        "name": "Webhook",
+                        "type": "n8n-nodes-base.webhook",
+                        "parameters": { "path": "p13-trace-flow", "httpMethod": "POST", "responseMode": "lastNode" }
+                    },
+                    {
+                        "id": "p2",
+                        "name": "Fetch User",
+                        "type": "n8n-nodes-base.graphql",
+                        "parameters": {
+                            "endpoint": format!("{}/graphql", api_mock.base_url),
+                            "operationName": "GetUser",
+                            "query": "query GetUser { user { id tier } }"
+                        }
+                    },
+                    {
+                        "id": "p3",
+                        "name": "Call Child",
+                        "type": "n8n-nodes-base.executeWorkflow",
+                        "parameters": { "workflowId": "sub-notify-p13" }
+                    }
+                ],
+                "connections": {
+                    "Webhook": { "main": [[{ "node": "Fetch User", "type": "main", "index": 0 }]] },
+                    "Fetch User": { "main": [[{ "node": "Call Child", "type": "main", "index": 0 }]] }
+                }
+            }))?;
+
+            let collector = Arc::new(TraceCollector::new("n8n-rs-p13-e2e"));
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                inline_workflows: vec![parent_wf, child_wf],
+                trace_collector: Some(Arc::clone(&collector)),
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+
+            let root_tid = "0af7651916cd43dd8448eb211c80319c";
+            let root_sid = "b7ad6b7169203331";
+            let incoming_tp = format!("00-{root_tid}-{root_sid}-01");
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+            hdrs.insert("traceparent".to_string(), incoming_tp);
+            let resp = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/p13-trace-flow", srv.base_url()),
+                headers: hdrs,
+                query: BTreeMap::new(),
+                body: Some(r#"{"trigger":"e2e"}"#.into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let _ = api_mock.handle.join();
+
+            let flush_out = collector.flush_to_otlp_endpoint(
+                &format!("{}/v1/traces", otlp_mock.base_url),
+                &BTreeMap::new(),
+                &HttpSecurityPolicy::strict_with_localhost(),
+            )?;
+            let _ = otlp_mock.handle.join();
+
+            let received_otlp_str = otlp_mock
+                .captured
+                .lock()
+                .map_err(|_| "otlp lock poisoned")?
+                .first()
+                .map(|r| r.raw_body.clone())
+                .unwrap_or_default();
+            if received_otlp_str.contains("leak_secret_sub_999") {
+                return Ok((
+                    false,
+                    0,
+                    "query secret leaked into flushed OTLP collector payload!".into(),
+                ));
+            }
+            let otlp_val: Value = serde_json::from_str(&received_otlp_str)?;
+            let val = validate_otlp_span_tree(&otlp_val, Some(root_sid));
+            let api_reqs = api_mock.captured.lock().map_err(|_| "api lock poisoned")?;
+            let all_carried_tid = api_reqs.iter().all(|r| r.raw_head.contains(root_tid));
+            if resp.status != 200
+                || flush_out.status != 200
+                || !val.valid
+                || !all_carried_tid
+                || val.distinct_trace_ids != vec![root_tid]
+                || val.child_links_verified < 6
+            {
+                return Ok((
+                    false,
+                    val.total_spans,
+                    format!(
+                        "e2e webhook->subwf->gql->otlp failed: val={:?} carried={all_carried_tid}",
+                        val
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                val.total_spans,
+                format!(
+                    "webhook -> GraphQL -> sub-workflow -> HTTP -> OTLP collector flush ({} spans, 0 leaks) verified",
+                    val.total_spans
+                ),
+            ))
+        }
+        "chaos_resilience_matrix_retry_cb_errwf_dlq" => {
+            // (a) http_500 retry recovery
+            let ok_srv = spawn_mock_http_server(
+                vec![mock_json_route(
+                    "GET",
+                    "/recover",
+                    200,
+                    json!({"recovered": true}),
+                )],
+                1,
+            )?;
+            let retry_wf: Workflow = serde_json::from_value(json!({
+                "id": "wf-chaos-retry",
+                "name": "Retry Recovery WF",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                    {
+                        "id": "2",
+                        "name": "CallAPI",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "retryOnFail": true,
+                        "maxTries": 3,
+                        "waitBetweenTries": 1,
+                        "parameters": { "method": "GET", "url": format!("{}/recover", ok_srv.base_url) }
+                    }
+                ],
+                "connections": { "Start": { "main": [[{ "node": "CallAPI", "type": "main", "index": 0 }]] } }
+            }))?;
+            let rep_a = run_chaos_experiment(
+                &retry_wf,
+                vec![json!({})],
+                &ChaosExperimentConfig {
+                    rules: vec![ChaosFaultRule::first_n(
+                        "CallAPI",
+                        ChaosFaultKind::Http500,
+                        2,
+                    )],
+                    runs: 1,
+                    expectations: ChaosExpectations {
+                        expect_retry_recovery: true,
+                        min_injections: Some(2),
+                        ..ChaosExpectations::default()
+                    },
+                    ..ChaosExperimentConfig::default()
+                },
+            )?;
+            let _ = ok_srv.handle.join();
+
+            // (b) http_429 circuit breaker trips open across runs
+            let cb_wf: Workflow = serde_json::from_value(json!({
+                "id": "wf-chaos-cb",
+                "name": "Circuit Breaker WF",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                    {
+                        "id": "2",
+                        "name": "ProtectedAPI",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "parameters": {
+                            "method": "GET",
+                            "url": "http://127.0.0.1:1/never",
+                            "circuitBreaker": { "failureThreshold": 2, "resetTimeoutMs": 60000 }
+                        }
+                    }
+                ],
+                "connections": { "Start": { "main": [[{ "node": "ProtectedAPI", "type": "main", "index": 0 }]] } }
+            }))?;
+            let rep_b = run_chaos_experiment(
+                &cb_wf,
+                vec![json!({})],
+                &ChaosExperimentConfig {
+                    rules: vec![ChaosFaultRule::always(
+                        "ProtectedAPI",
+                        ChaosFaultKind::Http429,
+                    )],
+                    runs: 4,
+                    expectations: ChaosExpectations {
+                        expect_circuit_open: true,
+                        min_injections: Some(2),
+                        ..ChaosExpectations::default()
+                    },
+                    ..ChaosExperimentConfig::default()
+                },
+            )?;
+
+            // (c) timeout error-workflow routing
+            let err_handler: Workflow = serde_json::from_value(json!({
+                "id": "err-handler-p13",
+                "name": "Error Handler",
+                "active": true,
+                "nodes": [
+                    { "id": "e1", "name": "OnError", "type": "n8n-nodes-base.errorTrigger", "parameters": {} },
+                    {
+                        "id": "e2",
+                        "name": "Tag",
+                        "type": "n8n-nodes-base.set",
+                        "parameters": {
+                            "assignments": { "assignments": [{ "name": "handled", "value": true, "type": "boolean" }] }
+                        }
+                    }
+                ],
+                "connections": { "OnError": { "main": [[{ "node": "Tag", "type": "main", "index": 0 }]] } }
+            }))?;
+            let err_wf_src: Workflow = serde_json::from_value(json!({
+                "id": "wf-chaos-errwf",
+                "name": "Timeout ErrorWF",
+                "active": true,
+                "settings": { "errorWorkflow": "err-handler-p13" },
+                "nodes": [
+                    { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                    {
+                        "id": "2",
+                        "name": "SlowAPI",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "parameters": { "method": "GET", "url": "http://127.0.0.1:1/slow" }
+                    }
+                ],
+                "connections": { "Start": { "main": [[{ "node": "SlowAPI", "type": "main", "index": 0 }]] } }
+            }))?;
+            let mut ew_map = BTreeMap::new();
+            ew_map.insert("err-handler-p13".to_string(), err_handler);
+            let rep_c = run_chaos_experiment(
+                &err_wf_src,
+                vec![json!({})],
+                &ChaosExperimentConfig {
+                    rules: vec![ChaosFaultRule::always("SlowAPI", ChaosFaultKind::Timeout)],
+                    runs: 1,
+                    error_workflows: ew_map,
+                    expectations: ChaosExpectations {
+                        expect_error_workflow: true,
+                        min_injections: Some(1),
+                        ..ChaosExpectations::default()
+                    },
+                    ..ChaosExperimentConfig::default()
+                },
+            )?;
+
+            // (d) corrupt_json DLQ capture
+            let dlq_wf: Workflow = serde_json::from_value(json!({
+                "id": "wf-chaos-dlq",
+                "name": "CorruptJson DLQ WF",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                    {
+                        "id": "2",
+                        "name": "ParseAPI",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "parameters": { "method": "GET", "url": "http://127.0.0.1:1/bad" }
+                    }
+                ],
+                "connections": { "Start": { "main": [[{ "node": "ParseAPI", "type": "main", "index": 0 }]] } }
+            }))?;
+            let rep_d = run_chaos_experiment(
+                &dlq_wf,
+                vec![json!({"orderId": "o-dlq"})],
+                &ChaosExperimentConfig {
+                    rules: vec![ChaosFaultRule::always(
+                        "ParseAPI",
+                        ChaosFaultKind::CorruptJson,
+                    )],
+                    runs: 1,
+                    capture_dlq: true,
+                    expectations: ChaosExpectations {
+                        expect_dlq_capture: true,
+                        min_injections: Some(1),
+                        ..ChaosExpectations::default()
+                    },
+                    ..ChaosExperimentConfig::default()
+                },
+            )?;
+
+            if !rep_a.verdict.passed
+                || !rep_b.verdict.passed
+                || !rep_c.verdict.passed
+                || !rep_d.verdict.passed
+                || rep_b.circuit_short_circuited_runs != 2
+                || rep_d.dlq_records.len() != 1
+            {
+                return Ok((false, 4, "chaos resilience matrix had failing check".into()));
+            }
+            Ok((
+                true,
+                4,
+                "4-way chaos resilience matrix (retry, circuit-breaker, error-workflow, DLQ) verified"
+                    .into(),
+            ))
+        }
+        "cluster_worker_chaos_retry_dead_letter" => {
+            let store = Arc::new(SqliteClusterStore::open_in_memory()?);
+            let mut j_retry =
+                EnqueueClusterJob::from_workflow(&simple_wf, vec![json!({"seq": 1})], 3)?;
+            j_retry.job_id = Some("job-chaos-retry".into());
+            j_retry.priority = 10;
+            let mut j_dlq =
+                EnqueueClusterJob::from_workflow(&simple_wf, vec![json!({"seq": 2})], 2)?;
+            j_dlq.job_id = Some("job-chaos-dlq".into());
+            j_dlq.priority = 1;
+            let now = now_unix_ms();
+            store.enqueue(j_retry, now)?;
+            store.enqueue(j_dlq, now)?;
+
+            // Transient chaos on Compute for first job (1 timeout then clean recovery on attempt 2)
+            let chaos_transient = Arc::new(ChaosController::new(vec![ChaosFaultRule::first_n(
+                "Compute",
+                ChaosFaultKind::Timeout,
+                1,
+            )]));
+            let runner_a = ClusterWorkerRunner::new(
+                store.clone(),
+                ClusterWorkerConfig {
+                    worker_id: "worker-chaos-a".into(),
+                    lease_ttl_ms: 5_000,
+                    heartbeat_interval_ms: 1_000,
+                    base_options: ExecutionOptions {
+                        chaos: Some(chaos_transient),
+                        ..ExecutionOptions::default()
+                    },
+                    ..ClusterWorkerConfig::default()
+                },
+            );
+            let o1 = runner_a.process_one_job()?; // job-chaos-retry attempt 1 -> requeued
+            let o2 = runner_a.process_one_job()?; // job-chaos-retry attempt 2 -> completed!
+                                                  // Permanent chaos on Compute for second job (2 attempts -> dead_letter)
+            let perm_chaos = Arc::new(ChaosController::new(vec![ChaosFaultRule::always(
+                "Compute",
+                ChaosFaultKind::CorruptJson,
+            )]));
+            let runner_perm = ClusterWorkerRunner::new(
+                store.clone(),
+                ClusterWorkerConfig {
+                    worker_id: "worker-chaos-perm".into(),
+                    lease_ttl_ms: 5_000,
+                    heartbeat_interval_ms: 1_000,
+                    base_options: ExecutionOptions {
+                        chaos: Some(perm_chaos),
+                        ..ExecutionOptions::default()
+                    },
+                    ..ClusterWorkerConfig::default()
+                },
+            );
+            let o3 = runner_perm.process_one_job()?; // job-chaos-dlq attempt 1 -> requeued
+            let o_dlq = runner_perm.process_one_job()?; // job-chaos-dlq attempt 2 -> dead_lettered
+            let st = store.stats(now_unix_ms())?;
+            if !matches!(o1, WorkerJobOutcome::Requeued { attempt: 1, .. })
+                || !matches!(o2, WorkerJobOutcome::Completed { .. })
+                || !matches!(o3, WorkerJobOutcome::Requeued { attempt: 1, .. })
+                || !matches!(o_dlq, WorkerJobOutcome::DeadLettered { attempt: 2, .. })
+                || st.completed != 1
+                || st.dead_letter != 1
+            {
+                return Ok((
+                    false,
+                    3,
+                    format!(
+                        "cluster+chaos lifecycle mismatch: o1={:?} o2={:?} o3={:?} o_dlq={:?} stats={:?}",
+                        o1, o2, o3, o_dlq, st
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                3,
+                "cluster worker chaos transient-retry & permanent dead-letter verified".into(),
+            ))
+        }
+        "flagship_cluster_otlp_chaos_control_plane" => {
+            verify_lock_free_sql_invariants()?;
+            let db_guard = TempDbGuard::new("p13_flagship");
+            let seed = SqliteClusterStore::open(&db_guard.path)?;
+            let now = now_unix_ms();
+            let collector = Arc::new(TraceCollector::new("n8n-rs-flagship-p13"));
+
+            // 1. Enqueue 18 jobs across 2 tenants with W3C traceparents, simulate 2 dead-worker crashes, drain with 6 workers
+            for i in 0..18usize {
+                let mut req =
+                    EnqueueClusterJob::from_workflow(&simple_wf, vec![json!({"seq": i + 1})], 3)?;
+                req.job_id = Some(format!("flagship-job-{i:02}"));
+                req.tenant_id = if i % 2 == 0 { "tenant-a" } else { "tenant-b" }.to_string();
+                req.traceparent = Some(TraceContext::new_root(true).to_traceparent());
+                seed.enqueue(req, now)?;
+            }
+            let zombie_store = SqliteClusterStore::open(&db_guard.path)?;
+            let z1 = zombie_store.claim_next("zombie-w", now, 60)?.ok_or("z1")?;
+            let z2 = zombie_store.claim_next("zombie-w", now, 60)?.ok_or("z2")?;
+            thread::sleep(Duration::from_millis(90));
+
+            let mut workers: Vec<(String, Arc<dyn ClusterQueueStore>)> = Vec::new();
+            for w in 0..6 {
+                workers.push((
+                    format!("flagship-w-{w}"),
+                    Arc::new(SqliteClusterStore::open(&db_guard.path)?),
+                ));
+            }
+            let reports = run_competing_cluster_workers(
+                workers,
+                5_000,
+                500,
+                ExecutionOptions::default(),
+                Some(Arc::clone(&collector)),
+                Duration::from_secs(15),
+            )?;
+            let _owners = verify_zero_double_execution(&reports, 18)?;
+
+            // Late zombie completions MUST be fenced
+            let z_res = zombie_store.complete_job(
+                &z1.job_id,
+                "zombie-w",
+                z1.lease_token.as_deref().unwrap_or(""),
+                z1.lease_version,
+                now_unix_ms(),
+                "exec-z1",
+                &json!({"stale": true}),
+            )?;
+            if !matches!(z_res, CompleteOutcome::StaleLease { .. }) {
+                return Ok((false, 1, "flagship zombie completion was not fenced".into()));
+            }
+            let _ = z2;
+
+            // 2. Live WebhookServer with W3C traceparent -> /api/v1/traces
+            let wh_wf: Workflow = serde_json::from_value(json!({
+                "id": "wf-flagship-wh",
+                "name": "Flagship Webhook",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "WH", "type": "n8n-nodes-base.webhook", "parameters": { "path": "flagship", "httpMethod": "POST", "responseMode": "lastNode" } },
+                    { "id": "2", "name": "Tag", "type": "n8n-nodes-base.set", "parameters": { "assignments": { "assignments": [{ "name": "ok", "value": true, "type": "boolean" }] } } }
+                ],
+                "connections": { "WH": { "main": [[{ "node": "Tag", "type": "main", "index": 0 }]] } }
+            }))?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                inline_workflows: vec![wh_wf],
+                trace_collector: Some(Arc::clone(&collector)),
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let ext_tid = "11223344556677889900aabbccddeeff";
+            let ext_sid = "1020304050607080";
+            let mut wh_hdrs = BTreeMap::new();
+            wh_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+            wh_hdrs.insert(
+                "traceparent".to_string(),
+                format!("00-{ext_tid}-{ext_sid}-01"),
+            );
+            let wh_r = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/flagship", srv.base_url()),
+                headers: wh_hdrs,
+                query: BTreeMap::new(),
+                body: Some(r#"{"v":13}"#.into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let tr_r = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/traces/{ext_tid}", srv.base_url()),
+                headers: BTreeMap::new(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+
+            // 3. Chaos fault-injection verification
+            let chaos_wf: Workflow = serde_json::from_value(json!({
+                "id": "wf-flagship-chaos",
+                "name": "Flagship Chaos",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+                    {
+                        "id": "2",
+                        "name": "FlakyCall",
+                        "type": "n8n-nodes-base.httpRequest",
+                        "parameters": {
+                            "method": "GET",
+                            "url": "http://127.0.0.1:1/chaos",
+                            "circuitBreaker": { "failureThreshold": 1, "resetTimeoutMs": 60000 }
+                        }
+                    }
+                ],
+                "connections": { "Start": { "main": [[{ "node": "FlakyCall", "type": "main", "index": 0 }]] } }
+            }))?;
+            let chaos_rep = run_chaos_experiment(
+                &chaos_wf,
+                vec![json!({})],
+                &ChaosExperimentConfig {
+                    rules: vec![ChaosFaultRule::always("FlakyCall", ChaosFaultKind::Http500)],
+                    runs: 2,
+                    capture_dlq: true,
+                    collect_otlp_traces: true,
+                    expectations: ChaosExpectations {
+                        expect_circuit_open: true,
+                        expect_dlq_capture: true,
+                        min_injections: Some(1),
+                        ..ChaosExpectations::default()
+                    },
+                    ..ChaosExperimentConfig::default()
+                },
+            )?;
+
+            let cstats = seed.stats(now_unix_ms())?;
+            let tr_val = validate_otlp_span_tree(&tr_r.body_json, Some(ext_sid));
+            if wh_r.status != 200
+                || tr_r.status != 200
+                || !tr_val.valid
+                || !chaos_rep.verdict.passed
+                || cstats.completed != 18
+                || cstats.total_takeovers < 2
+            {
+                return Ok((
+                    false,
+                    18,
+                    format!(
+                        "flagship Pass 13 check failed: stats={:?} tr_val={:?} chaos={:?}",
+                        cstats, tr_val, chaos_rep.verdict
+                    ),
+                ));
+            }
+            Ok((
+                true,
+                18 + tr_val.total_spans,
+                format!(
+                    "Pass 13 flagship control plane (18 cluster jobs, {} takeovers, {} webhook OTLP spans, chaos CB+DLQ) verified",
+                    cstats.total_takeovers, tr_val.total_spans
+                ),
+            ))
+        }
+        other => Err(format!("unsupported pass13_e2e_scenario.mode '{other}'").into()),
+    }
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("cluster_scenario").is_some() {
+        return eval_cluster_scenario_fixture(fixture);
+    }
+    if fixture.get("telemetry_scenario").is_some() {
+        return eval_telemetry_scenario_fixture(fixture);
+    }
+    if fixture.get("chaos_scenario").is_some() {
+        return eval_chaos_scenario_fixture(fixture);
+    }
+    if fixture.get("pass13_e2e_scenario").is_some() {
+        return eval_pass13_e2e_scenario_fixture(fixture);
+    }
     if fixture.get("lint_scenario").is_some() {
         return eval_lint_scenario_fixture(fixture);
     }
@@ -6123,7 +8232,152 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         .into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay + Pass 12 GraphQL OAuth2/Pagination -> Protobuf Wire Codec -> Metered PG16 -> 429 Quota + /api/v1/usage + SARIF 2.1.0 Lint verified, container cleaned up)");
+    // Pass 13 live PG16 verification:
+    // Lock-free optimistic-lease multi-worker cluster queue LIVE on PostgreSQL 16 (6 independent TCP
+    // connections competing over 24 jobs, dead-worker lease-expiry takeover, zombie fencing rejection,
+    // idempotent completion, W3C traceparent OTLP/JSON span tree, and chaos fault injection)
+    verify_lock_free_sql_invariants()?;
+    let p13_seed = PostgresClusterStore::connect_with_table(&conn_url, "cluster_jobs_p13_oracle")?;
+    p13_seed.init_schema()?;
+    let p13_wf: Workflow = serde_json::from_value(json!({
+        "id": "wf-p13-pg16-cluster",
+        "name": "Pass 13 PG16 Cluster Job",
+        "active": true,
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "Compute",
+                "type": "n8n-nodes-base.set",
+                "parameters": {
+                    "assignments": {
+                        "assignments": [
+                            { "name": "jobNum", "value": "={{ $json.seq }}", "type": "number" },
+                            { "name": "engine", "value": "pg16-lock-free", "type": "string" }
+                        ]
+                    }
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "Compute", "type": "main", "index": 0 }]] } }
+    }))?;
+
+    let p13_now = now_unix_ms();
+    let p13_total_jobs = 24usize;
+    for i in 0..p13_total_jobs {
+        let mut req = EnqueueClusterJob::from_workflow(&p13_wf, vec![json!({"seq": i + 1})], 3)?;
+        req.job_id = Some(format!("pg16-job-{i:02}"));
+        req.dedupe_key = Some(format!("pg16-dedupe-{i:02}"));
+        req.traceparent = Some(TraceContext::new_root(true).to_traceparent());
+        p13_seed.enqueue(req, p13_now)?;
+    }
+    // Idempotent dedupe enqueue check on live PG16
+    let mut dup_req = EnqueueClusterJob::from_workflow(&p13_wf, vec![json!({"seq": 1})], 3)?;
+    dup_req.dedupe_key = Some("pg16-dedupe-00".to_string());
+    let dup_res = p13_seed.enqueue(dup_req, p13_now + 1)?;
+    if dup_res.job_id != "pg16-job-00" {
+        return Err(format!(
+            "Pass 13 PG16 dedupe enqueue failed: expected pg16-job-00, got {}",
+            dup_res.job_id
+        )
+        .into());
+    }
+
+    // Dead worker claims 3 jobs with short 80ms lease and crashes
+    let p13_dead = PostgresClusterStore::connect_with_table(&conn_url, "cluster_jobs_p13_oracle")?;
+    let mut zombie_claims = Vec::new();
+    for _ in 0..3 {
+        let c = p13_dead
+            .claim_next("pg16-dead-worker", p13_now, 80)?
+            .ok_or("PG16 dead worker claim failed")?;
+        zombie_claims.push(c);
+    }
+    thread::sleep(Duration::from_millis(130));
+
+    // Spawn 6 competing worker threads each with its OWN independent TCP connection to PG16!
+    let p13_collector = Arc::new(TraceCollector::new("n8n-rs-pg16-cluster"));
+    let mut p13_workers: Vec<(String, Arc<dyn ClusterQueueStore>)> = Vec::new();
+    for w in 0..6 {
+        let store = PostgresClusterStore::connect_with_table(&conn_url, "cluster_jobs_p13_oracle")?;
+        p13_workers.push((format!("pg16-worker-{w}"), Arc::new(store)));
+    }
+    let p13_reports = run_competing_cluster_workers(
+        p13_workers,
+        5_000,
+        500,
+        ExecutionOptions::default(),
+        Some(Arc::clone(&p13_collector)),
+        Duration::from_secs(20),
+    )?;
+    let _p13_owners = verify_zero_double_execution(&p13_reports, p13_total_jobs)?;
+
+    // Zombie worker stale-lease heartbeat & completion MUST be rejected on PG16
+    for z in &zombie_claims {
+        let ztok = z.lease_token.as_deref().unwrap_or("");
+        let zhb = p13_dead.renew_lease(
+            &z.job_id,
+            "pg16-dead-worker",
+            ztok,
+            z.lease_version,
+            now_unix_ms(),
+            5_000,
+        )?;
+        let zcomp = p13_dead.complete_job(
+            &z.job_id,
+            "pg16-dead-worker",
+            ztok,
+            z.lease_version,
+            now_unix_ms(),
+            "exec-zombie",
+            &json!({"stale": true}),
+        )?;
+        if zhb != HeartbeatOutcome::LostLease
+            || !matches!(zcomp, CompleteOutcome::StaleLease { .. })
+        {
+            return Err(format!(
+                "Pass 13 PG16 zombie fencing failed for {}: hb={:?} comp={:?}",
+                z.job_id, zhb, zcomp
+            )
+            .into());
+        }
+    }
+    // Verify idempotent completion replay on an already-completed PG16 job
+    let finished_0 = p13_seed
+        .get_job("pg16-job-00")?
+        .ok_or("pg16-job-00 missing")?;
+    let idem_again = p13_seed.complete_job(
+        &finished_0.job_id,
+        finished_0.worker_id.as_deref().unwrap_or(""),
+        finished_0.lease_token.as_deref().unwrap_or(""),
+        finished_0.lease_version,
+        now_unix_ms(),
+        finished_0.execution_id.as_deref().unwrap_or("exec-0"),
+        &json!({"ok": true}),
+    )?;
+    if idem_again != CompleteOutcome::AlreadyCompletedIdempotent {
+        return Err(format!(
+            "Pass 13 PG16 idempotent completion failed: {:?}",
+            idem_again
+        )
+        .into());
+    }
+
+    let p13_stats = p13_seed.stats(now_unix_ms())?;
+    let p13_otlp = p13_collector.export_otlp_json();
+    let p13_otlp_val = validate_otlp_span_tree(&p13_otlp, None);
+    if p13_stats.completed != p13_total_jobs as u64
+        || p13_stats.total_takeovers < 3
+        || !p13_otlp_val.valid
+        || p13_otlp_val.distinct_trace_ids.len() != p13_total_jobs
+    {
+        return Err(format!(
+            "Pass 13 live PG16 cluster/OTLP check failed: stats={:?} otlp={:?}",
+            p13_stats, p13_otlp_val
+        )
+        .into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay + Pass 12 GraphQL OAuth2/Pagination -> Protobuf Wire Codec -> Metered PG16 -> 429 Quota + /api/v1/usage + SARIF 2.1.0 Lint + Pass 13 Lock-Free PG16 Multi-Worker Cluster Queue (6 workers / 24 jobs / 0 double-exec / 3 dead-worker takeovers / zombie fencing / idempotent complete) + W3C OTLP/JSON Trace Tree verified, container cleaned up)");
     Ok(())
 }
 

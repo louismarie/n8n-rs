@@ -1,0 +1,97 @@
+{
+  "error_workflows": {
+    "err-wf-296": {
+      "id": "err-wf-296",
+      "name": "Alert Error Workflow",
+      "active": true,
+      "nodes": [
+        {
+          "id": "e1",
+          "name": "ErrTrig",
+          "type": "n8n-nodes-base.errorTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "e2",
+          "name": "FormatAlert",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "assignments": {
+              "assignments": [
+                {
+                  "name": "alerted",
+                  "value": true,
+                  "type": "boolean"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "ErrTrig": {
+          "main": [
+            [
+              {
+                "node": "FormatAlert",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-296",
+    "name": "Failing Pipeline",
+    "active": true,
+    "settings": {
+      "errorWorkflow": "err-wf-296"
+    },
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Boom",
+        "type": "n8n-nodes-base.stopAndError",
+        "parameters": {
+          "errorMessage": "downstream checkout failed"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Boom",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "telemetry_scenario": {
+    "mode": "workflow_span_tree",
+    "min_spans": 6,
+    "min_child_links": 5,
+    "require_error_span": true,
+    "expected_span_names_contains": [
+      "workflow.execute Failing Pipeline",
+      "node.execute Boom",
+      "workflow.execute Alert Error Workflow"
+    ]
+  }
+}

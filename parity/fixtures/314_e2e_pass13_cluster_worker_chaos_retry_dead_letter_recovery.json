@@ -1,0 +1,5 @@
+{
+  "pass13_e2e_scenario": {
+    "mode": "cluster_worker_chaos_retry_dead_letter"
+  }
+}

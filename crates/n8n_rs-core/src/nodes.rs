@@ -1,3 +1,4 @@
+use crate::chaos::ChaosController;
 use crate::code_node::{execute_code_node, DEFAULT_CODE_MAX_INSTRUCTIONS};
 use crate::conditions::{eval_single_op, evaluate_condition_block, evaluate_node_conditions};
 use crate::engine::ExecutionOptions;
@@ -32,7 +33,12 @@ use crate::nodes_pass8::{
 };
 use crate::oauth2::{is_oauth2_cred_type, OAuth2RuntimeState};
 use crate::protobuf::exec_protobuf_node;
+use crate::secrets::SecretsManager;
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
+use crate::telemetry::{
+    now_unix_nanos, OtlpAnyValue, OtlpSpan, OtlpSpanKind, OtlpStatusCode, TraceCollector,
+    TraceContext,
+};
 use crate::webhooks_verify::exec_webhook_verify_node;
 use crate::workflow::{OnErrorMode, WorkflowNode};
 use base64::Engine as _;
@@ -119,10 +125,11 @@ pub fn execute_builtin_node_with_options(
         &sql_pool,
         &vector_store,
         None,
+        None,
     )
 }
 
-/// Executes a built-in node with execution-scoped runtime metadata, SQL pool, vector store, and OAuth2 state.
+/// Executes a built-in node with execution-scoped runtime metadata, SQL pool, vector store, OAuth2 state, and trace context.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_builtin_node_with_runtime(
     node: &WorkflowNode,
@@ -133,6 +140,7 @@ pub(crate) fn execute_builtin_node_with_runtime(
     sql_pool: &SqlConnectionPool,
     vector_store: &InMemoryVectorStore,
     oauth2_state: Option<&OAuth2RuntimeState>,
+    node_trace_ctx: Option<&TraceContext>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let primary_items = inputs.get(&0).cloned().unwrap_or_default();
     let max_items = options.max_items;
@@ -244,6 +252,10 @@ pub(crate) fn execute_builtin_node_with_runtime(
             &options.http_security_policy,
             oauth2_state,
             max_items,
+            node_trace_ctx,
+            options.trace_collector.as_deref(),
+            options.chaos.as_deref(),
+            options.secrets.as_deref(),
         ),
         "n8n-nodes-base.protobuf" | "n8n-nodes-base.proto" => {
             exec_protobuf_node(node, &primary_items)
@@ -285,6 +297,10 @@ pub(crate) fn execute_builtin_node_with_runtime(
             active_creds,
             &options.http_security_policy,
             oauth2_state,
+            node_trace_ctx,
+            options.trace_collector.as_deref(),
+            options.chaos.as_deref(),
+            options.secrets.as_deref(),
         ),
         "n8n-nodes-base.stopAndError" => {
             exec_stop_and_error(node, &primary_items, node_outputs, meta)
@@ -1462,6 +1478,86 @@ fn is_retryable_http_status(status: u16) -> bool {
     matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_http_client_span(
+    collector: Option<&TraceCollector>,
+    parent_ctx: Option<&TraceContext>,
+    client_ctx: Option<&TraceContext>,
+    span_name: &str,
+    node_name: &str,
+    method: &str,
+    url: &str,
+    attempt: u32,
+    graphql_operation: Option<&str>,
+    chaos_injected: bool,
+    start_ns: u64,
+    resp_res: &Result<crate::http_client::HttpResponse, EngineError>,
+    credentials: &BTreeMap<String, CredentialRecord>,
+    secrets: Option<&SecretsManager>,
+) {
+    let (Some(tc), Some(c_ctx)) = (collector, client_ctx) else {
+        return;
+    };
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        "http.request.method".to_string(),
+        OtlpAnyValue::String(method.to_string()),
+    );
+    attrs.insert(
+        "url.full".to_string(),
+        OtlpAnyValue::String(url.to_string()),
+    );
+    attrs.insert(
+        "n8n.node.name".to_string(),
+        OtlpAnyValue::String(node_name.to_string()),
+    );
+    attrs.insert(
+        "n8n.http.attempt".to_string(),
+        OtlpAnyValue::Int(i64::from(attempt)),
+    );
+    if let Some(op) = graphql_operation {
+        attrs.insert(
+            "graphql.operation.name".to_string(),
+            OtlpAnyValue::String(op.to_string()),
+        );
+    }
+    if chaos_injected {
+        attrs.insert("n8n.chaos.injected".to_string(), OtlpAnyValue::Bool(true));
+    }
+    let (status_code, status_message) = match resp_res {
+        Ok(resp) => {
+            attrs.insert(
+                "http.response.status_code".to_string(),
+                OtlpAnyValue::Int(i64::from(resp.status)),
+            );
+            if resp.status < 400 {
+                (OtlpStatusCode::Ok, String::new())
+            } else {
+                (OtlpStatusCode::Error, format!("HTTP {}", resp.status))
+            }
+        }
+        Err(e) => (OtlpStatusCode::Error, e.to_string()),
+    };
+    tc.record_span(
+        OtlpSpan {
+            trace_id: c_ctx.trace_id.clone(),
+            span_id: c_ctx.span_id.clone(),
+            parent_span_id: parent_ctx.map(|p| p.span_id.clone()),
+            name: span_name.to_string(),
+            kind: OtlpSpanKind::Client,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: now_unix_nanos().max(start_ns),
+            attributes: attrs,
+            events: Vec::new(),
+            status_code,
+            status_message,
+        },
+        credentials,
+        secrets,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_http_request(
     node: &WorkflowNode,
     items: &[Value],
@@ -1470,6 +1566,10 @@ fn exec_http_request(
     credentials: &BTreeMap<String, CredentialRecord>,
     security_policy: &HttpSecurityPolicy,
     oauth2_state: Option<&OAuth2RuntimeState>,
+    node_trace_ctx: Option<&TraceContext>,
+    trace_collector: Option<&TraceCollector>,
+    chaos: Option<&ChaosController>,
+    secrets: Option<&SecretsManager>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
@@ -1617,12 +1717,37 @@ fn exec_http_request(
         let logged_url = redact_credential_secrets(&spec.url, &live_creds);
         let mut oauth2_refreshed_for_item = false;
 
+        let user_set_traceparent = spec
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("traceparent"));
+
         for attempt in 1..=max_tries {
+            let client_ctx = node_trace_ctx.map(TraceContext::new_child);
+            if let Some(ref c_ctx) = client_ctx {
+                if !user_set_traceparent {
+                    let tp = c_ctx.to_traceparent();
+                    spec.headers.insert("traceparent".to_string(), tp.clone());
+                    logged_headers.insert("traceparent".to_string(), tp);
+                    if let Some(ref ts) = c_ctx.tracestate {
+                        spec.headers.insert("tracestate".to_string(), ts.clone());
+                        logged_headers.insert("tracestate".to_string(), ts.clone());
+                    }
+                }
+            }
             let raw_body_ref = body_bytes_opt
                 .as_deref()
                 .or_else(|| spec.body.as_deref().map(str::as_bytes));
-            let mut resp_res =
-                execute_http_request_bytes_with_policy(&spec, raw_body_ref, security_policy);
+            let call_start_ns = now_unix_nanos();
+            let (mut resp_res, chaos_injected) = match chaos
+                .and_then(|c| c.maybe_inject_http(&node.name, &node.node_type, spec.timeout_ms))
+            {
+                Some(injected) => (injected, true),
+                None => (
+                    execute_http_request_bytes_with_policy(&spec, raw_body_ref, security_policy),
+                    false,
+                ),
+            };
 
             // Automatic OAuth2 refresh_token rotation on 401 Unauthorized (at most once per item)
             if !oauth2_refreshed_for_item {
@@ -1662,6 +1787,23 @@ fn exec_http_request(
             let active_redact_creds = oauth2_state
                 .map(OAuth2RuntimeState::snapshot_credentials)
                 .unwrap_or_else(|| live_creds.clone());
+
+            record_http_client_span(
+                trace_collector,
+                node_trace_ctx,
+                client_ctx.as_ref(),
+                &format!("HTTP {}", spec.method),
+                &node.name,
+                &spec.method,
+                &spec.url,
+                attempt,
+                None,
+                chaos_injected,
+                call_start_ns,
+                &resp_res,
+                &active_redact_creds,
+                secrets,
+            );
 
             match resp_res {
                 Ok(resp) if resp.status < 400 || never_error => {
@@ -1821,6 +1963,10 @@ fn exec_graphql(
     security_policy: &HttpSecurityPolicy,
     oauth2_state: Option<&OAuth2RuntimeState>,
     max_items: usize,
+    node_trace_ctx: Option<&TraceContext>,
+    trace_collector: Option<&TraceCollector>,
+    chaos: Option<&ChaosController>,
+    secrets: Option<&SecretsManager>,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
@@ -2069,8 +2215,34 @@ fn exec_graphql(
 
             let mut page_response_opt: Option<Value> = None;
 
+            let user_set_traceparent = spec
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("traceparent"));
+
             for attempt in 1..=max_tries {
-                let mut resp_res = execute_http_request_with_policy(&spec, security_policy);
+                let client_ctx = node_trace_ctx.map(TraceContext::new_child);
+                if let Some(ref c_ctx) = client_ctx {
+                    if !user_set_traceparent {
+                        let tp = c_ctx.to_traceparent();
+                        spec.headers.insert("traceparent".to_string(), tp.clone());
+                        logged_headers.insert("traceparent".to_string(), tp);
+                        if let Some(ref ts) = c_ctx.tracestate {
+                            spec.headers.insert("tracestate".to_string(), ts.clone());
+                            logged_headers.insert("tracestate".to_string(), ts.clone());
+                        }
+                    }
+                }
+                let call_start_ns = now_unix_nanos();
+                let (mut resp_res, chaos_injected) = match chaos
+                    .and_then(|c| c.maybe_inject_http(&node.name, &node.node_type, spec.timeout_ms))
+                {
+                    Some(injected) => (injected, true),
+                    None => (
+                        execute_http_request_with_policy(&spec, security_policy),
+                        false,
+                    ),
+                };
 
                 // Automatic OAuth2 refresh_token rotation on 401 Unauthorized (at most once per request)
                 if !oauth2_refreshed_for_page {
@@ -2113,6 +2285,27 @@ fn exec_graphql(
                 let active_redact_creds = oauth2_state
                     .map(OAuth2RuntimeState::snapshot_credentials)
                     .unwrap_or_else(|| live_creds.clone());
+
+                let gql_span_name = match operation_name.as_deref() {
+                    Some(op) => format!("GraphQL {op}"),
+                    None => format!("GraphQL {}", spec.method),
+                };
+                record_http_client_span(
+                    trace_collector,
+                    node_trace_ctx,
+                    client_ctx.as_ref(),
+                    &gql_span_name,
+                    &node.name,
+                    &spec.method,
+                    &spec.url,
+                    attempt,
+                    operation_name.as_deref(),
+                    chaos_injected,
+                    call_start_ns,
+                    &resp_res,
+                    &active_redact_creds,
+                    secrets,
+                );
 
                 match resp_res {
                     Ok(resp) if resp.status < 400 => {

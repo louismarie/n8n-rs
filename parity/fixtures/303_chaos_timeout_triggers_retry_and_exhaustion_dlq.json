@@ -1,0 +1,64 @@
+{
+  "workflow": {
+    "id": "wf-chaos-303",
+    "name": "Chaos Timeout DLQ",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SlowEndpoint",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 2,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "method": "GET",
+          "url": "http://127.0.0.1:1/timeout",
+          "options": {
+            "timeout": 250
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SlowEndpoint",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "orderId": "ord-303"
+    }
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "SlowEndpoint",
+        "fault": "timeout"
+      }
+    ],
+    "runs": 1,
+    "capture_dlq": true,
+    "expectations": {
+      "expect_dlq_capture": true,
+      "min_injections": 2
+    },
+    "expected_total_injections": 2,
+    "expected_dlq_records": 1
+  }
+}

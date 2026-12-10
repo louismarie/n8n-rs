@@ -1,0 +1,47 @@
+{
+  "workflow": {
+    "id": "wf-otlp-flush",
+    "name": "Flushable Workflow",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Tag",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "ok",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Tag",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "telemetry_scenario": {
+    "mode": "otlp_collector_flush_and_ssrf"
+  }
+}

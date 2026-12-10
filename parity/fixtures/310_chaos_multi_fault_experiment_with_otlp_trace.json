@@ -1,0 +1,125 @@
+{
+  "mock_http": [
+    {
+      "method": "GET",
+      "path_prefix": "/step-a",
+      "status": 200,
+      "headers": {},
+      "body": {
+        "stepA": "ok"
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "id": "wf-chaos-310",
+    "name": "Multi-Fault Chaos + OTLP",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "StepA",
+        "type": "n8n-nodes-base.httpRequest",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "parameters": {
+          "method": "GET",
+          "url": "{{MOCK_SERVER_URL}}/step-a"
+        }
+      },
+      {
+        "id": "3",
+        "name": "StepB",
+        "type": "n8n-nodes-base.httpRequest",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "method": "GET",
+          "url": "http://127.0.0.1:1/step-b"
+        }
+      },
+      {
+        "id": "4",
+        "name": "DegradedMode",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "degraded",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "StepA",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "StepA": {
+        "main": [
+          [
+            {
+              "node": "StepB",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "StepB": {
+        "main": [
+          [],
+          [
+            {
+              "node": "DegradedMode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "StepA",
+        "fault": "http_429",
+        "max_injections": 1
+      },
+      {
+        "node_name": "StepB",
+        "fault": "corrupt_json"
+      }
+    ],
+    "runs": 1,
+    "collect_otlp_traces": true,
+    "expectations": {
+      "expect_retry_recovery": true,
+      "min_injections": 2
+    },
+    "expected_total_injections": 2,
+    "expected_succeeded_runs": 1
+  }
+}

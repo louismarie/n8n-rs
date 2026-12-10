@@ -1,0 +1,54 @@
+{
+  "workflow": {
+    "id": "wf-wh-malformed-300",
+    "name": "Malformed Traceparent Recovery",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Webhook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "path": "malformed-tp",
+          "httpMethod": "POST",
+          "responseMode": "lastNode"
+        }
+      },
+      {
+        "id": "2",
+        "name": "Ack",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "name": "recovered",
+                "value": true,
+                "type": "boolean"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Webhook": {
+        "main": [
+          [
+            {
+              "node": "Ack",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "telemetry_scenario": {
+    "mode": "webhook_server_traces",
+    "webhook_path": "/webhook/t/tenant-alpha/malformed-tp",
+    "incoming_traceparent": "ff-00000000000000000000000000000000-0000000000000000-01",
+    "expect_malformed_recovery": true
+  }
+}

@@ -1,3 +1,4 @@
+use crate::chaos::ChaosController;
 use crate::code_node::DEFAULT_CODE_MAX_INSTRUCTIONS;
 use crate::debugger::DebugCollector;
 use crate::error::EngineError;
@@ -13,6 +14,10 @@ use crate::resilience::ResilienceController;
 use crate::secrets::{redact_string_with_list, redact_value_with_list, SecretsManager};
 use crate::storage::{
     redact_credential_secrets, CredentialCipher, CredentialRecord, DEFAULT_TENANT_ID,
+};
+use crate::telemetry::{
+    now_unix_nanos, OtlpAnyValue, OtlpSpan, OtlpSpanKind, OtlpStatusCode, TraceCollector,
+    TraceContext,
 };
 use crate::workflow::{parse_workflow, unwrap_n8n_item, OnErrorMode, Workflow, WorkflowNode};
 use chrono::{DateTime, Utc};
@@ -61,6 +66,12 @@ pub struct ExecutionOptions {
     pub secrets: Option<Arc<SecretsManager>>,
     /// Optional live SSE execution event bus receiving strictly redacted lifecycle events.
     pub event_bus: Option<Arc<ExecutionEventBus>>,
+    /// Optional incoming or parent W3C Trace Context (`traceparent`/`tracestate`) to propagate.
+    pub trace_context: Option<TraceContext>,
+    /// Optional OpenTelemetry OTLP/JSON span collector recording workflow, node, HTTP/GraphQL, and sub-workflow spans.
+    pub trace_collector: Option<Arc<TraceCollector>>,
+    /// Optional deterministic chaos fault-injection controller.
+    pub chaos: Option<Arc<ChaosController>>,
 }
 
 impl Default for ExecutionOptions {
@@ -94,6 +105,9 @@ impl Default for ExecutionOptions {
             resilience: None,
             secrets: None,
             event_bus: None,
+            trace_context: None,
+            trace_collector: None,
+            chaos: None,
         }
     }
 }
@@ -357,6 +371,12 @@ pub struct ExecutionResult {
     pub pending_resume: Option<WaitResumeToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_workflow_result: Option<Box<ExecutionResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_span_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
     pub total_duration_us: u64,
 }
 
@@ -467,6 +487,16 @@ fn execute_workflow_internal(
     mut debug_collector: Option<&mut DebugCollector>,
 ) -> Result<(ExecutionResult, BTreeMap<String, CredentialRecord>), Box<FailedExecutionSnapshot>> {
     let total_t0 = Instant::now();
+    let wf_start_ns = now_unix_nanos();
+    let incoming_parent_span_id = options.trace_context.as_ref().map(|t| t.span_id.clone());
+    let wf_span_ctx: Option<TraceContext> = if let Some(ref parent_tc) = options.trace_context {
+        Some(parent_tc.new_child())
+    } else if options.trace_collector.is_some() {
+        Some(TraceContext::new_root(true))
+    } else {
+        None
+    };
+
     let oauth2_state = OAuth2RuntimeState::new(
         &options.credentials,
         options.credential_store_path.clone(),
@@ -495,6 +525,135 @@ fn execute_workflow_internal(
             }
         };
 
+    let record_wf_span =
+        |status_code: OtlpStatusCode,
+         status_msg: String,
+         node_count: usize,
+         err_count: usize,
+         live_creds: &BTreeMap<String, CredentialRecord>| {
+            if let (Some(ref tc), Some(ref wctx)) = (&options.trace_collector, &wf_span_ctx) {
+                let mut attrs = BTreeMap::new();
+                attrs.insert(
+                    "n8n.workflow.id".to_string(),
+                    OtlpAnyValue::String(wf_id_for_events.clone()),
+                );
+                attrs.insert(
+                    "n8n.workflow.name".to_string(),
+                    OtlpAnyValue::String(wf_name_for_events.clone()),
+                );
+                attrs.insert(
+                    "n8n.execution.id".to_string(),
+                    OtlpAnyValue::String(exec_id_for_events.clone()),
+                );
+                attrs.insert(
+                    "n8n.execution.mode".to_string(),
+                    OtlpAnyValue::String(options.execution_mode.clone()),
+                );
+                attrs.insert(
+                    "n8n.tenant.id".to_string(),
+                    OtlpAnyValue::String(options.credential_tenant_id.clone()),
+                );
+                attrs.insert(
+                    "n8n.workflow.node_runs".to_string(),
+                    OtlpAnyValue::Int(node_count as i64),
+                );
+                attrs.insert(
+                    "n8n.workflow.error_count".to_string(),
+                    OtlpAnyValue::Int(err_count as i64),
+                );
+                tc.record_span(
+                    OtlpSpan {
+                        trace_id: wctx.trace_id.clone(),
+                        span_id: wctx.span_id.clone(),
+                        parent_span_id: incoming_parent_span_id.clone(),
+                        name: format!("workflow.execute {}", wf_name_for_events),
+                        kind: OtlpSpanKind::Internal,
+                        start_time_unix_nano: wf_start_ns,
+                        end_time_unix_nano: now_unix_nanos().max(wf_start_ns),
+                        attributes: attrs,
+                        events: Vec::new(),
+                        status_code,
+                        status_message: status_msg,
+                    },
+                    live_creds,
+                    options.secrets.as_deref(),
+                );
+            }
+        };
+
+    let record_node_span =
+        |node: &WorkflowNode,
+         nctx: Option<&TraceContext>,
+         start_ns: u64,
+         run_index: usize,
+         duration_us: u64,
+         input_count: usize,
+         output_counts: &[usize],
+         disabled: bool,
+         pinned: bool,
+         error_opt: Option<&str>,
+         live_creds: &BTreeMap<String, CredentialRecord>| {
+            if let (Some(ref tc), Some(wctx), Some(nc)) =
+                (&options.trace_collector, &wf_span_ctx, nctx)
+            {
+                let mut attrs = BTreeMap::new();
+                attrs.insert(
+                    "n8n.node.name".to_string(),
+                    OtlpAnyValue::String(node.name.clone()),
+                );
+                attrs.insert(
+                    "n8n.node.type".to_string(),
+                    OtlpAnyValue::String(node.node_type.clone()),
+                );
+                attrs.insert(
+                    "n8n.node.run_index".to_string(),
+                    OtlpAnyValue::Int(run_index as i64),
+                );
+                attrs.insert(
+                    "n8n.node.duration_us".to_string(),
+                    OtlpAnyValue::Int(duration_us as i64),
+                );
+                attrs.insert(
+                    "n8n.node.input_items".to_string(),
+                    OtlpAnyValue::Int(input_count as i64),
+                );
+                let out_total: usize = output_counts
+                    .iter()
+                    .fold(0usize, |acc, &c| acc.saturating_add(c));
+                attrs.insert(
+                    "n8n.node.output_items".to_string(),
+                    OtlpAnyValue::Int(out_total as i64),
+                );
+                if disabled {
+                    attrs.insert("n8n.node.disabled".to_string(), OtlpAnyValue::Bool(true));
+                }
+                if pinned {
+                    attrs.insert("n8n.node.pinned".to_string(), OtlpAnyValue::Bool(true));
+                }
+                let (status_code, status_message) = match error_opt {
+                    Some(msg) => (OtlpStatusCode::Error, msg.to_string()),
+                    None => (OtlpStatusCode::Ok, String::new()),
+                };
+                tc.record_span(
+                    OtlpSpan {
+                        trace_id: nc.trace_id.clone(),
+                        span_id: nc.span_id.clone(),
+                        parent_span_id: Some(wctx.span_id.clone()),
+                        name: format!("node.execute {}", node.name),
+                        kind: OtlpSpanKind::Internal,
+                        start_time_unix_nano: start_ns,
+                        end_time_unix_nano: now_unix_nanos().max(start_ns),
+                        attributes: attrs,
+                        events: Vec::new(),
+                        status_code,
+                        status_message,
+                    },
+                    live_creds,
+                    options.secrets.as_deref(),
+                );
+            }
+        };
+
     let fail = |err: EngineError,
                 failed_node: Option<String>,
                 node_outputs: BTreeMap<String, Vec<Vec<Value>>>,
@@ -508,6 +667,13 @@ fn execute_workflow_internal(
             options.secrets.as_deref(),
         );
         let safe_err = sanitize_engine_error(err, &live_creds, options.secrets.as_deref());
+        record_wf_span(
+            OtlpStatusCode::Error,
+            safe_err.to_string(),
+            trace.len(),
+            errors.len().max(1),
+            &live_creds,
+        );
         emit_event(
             "execution.error",
             json!({
@@ -784,6 +950,8 @@ fn execute_workflow_internal(
             ));
         }
         let node_t0 = Instant::now();
+        let node_start_ns = now_unix_nanos();
+        let node_span_ctx = wf_span_ctx.as_ref().map(TraceContext::new_child);
         if options.event_bus.is_some() {
             let start_creds = oauth2_state.snapshot_credentials();
             emit_event(
@@ -813,6 +981,22 @@ fn execute_workflow_internal(
             let produced = vec![pinned_items];
             let duration_us = node_t0.elapsed().as_micros() as u64;
             let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+            if options.trace_collector.is_some() {
+                let lc = oauth2_state.snapshot_credentials();
+                record_node_span(
+                    node,
+                    node_span_ctx.as_ref(),
+                    node_start_ns,
+                    run_index,
+                    duration_us,
+                    input_count,
+                    &output_counts,
+                    node.disabled,
+                    true,
+                    None,
+                    &lc,
+                );
+            }
             if options.event_bus.is_some() {
                 let lc = oauth2_state.snapshot_credentials();
                 emit_event(
@@ -889,6 +1073,22 @@ fn execute_workflow_internal(
             let produced = vec![primary];
             let duration_us = node_t0.elapsed().as_micros() as u64;
             let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+            if options.trace_collector.is_some() {
+                let lc = oauth2_state.snapshot_credentials();
+                record_node_span(
+                    node,
+                    node_span_ctx.as_ref(),
+                    node_start_ns,
+                    run_index,
+                    duration_us,
+                    input_count,
+                    &output_counts,
+                    true,
+                    false,
+                    None,
+                    &lc,
+                );
+            }
             if options.event_bus.is_some() {
                 let lc = oauth2_state.snapshot_credentials();
                 emit_event(
@@ -999,7 +1199,23 @@ fn execute_workflow_internal(
                 ));
             }
             let duration_us = node_t0.elapsed().as_micros() as u64;
-            let output_counts = produced.iter().map(Vec::len).collect();
+            let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+            if options.trace_collector.is_some() {
+                let lc = oauth2_state.snapshot_credentials();
+                record_node_span(
+                    node,
+                    node_span_ctx.as_ref(),
+                    node_start_ns,
+                    run_index,
+                    duration_us,
+                    input_count,
+                    &output_counts,
+                    false,
+                    false,
+                    None,
+                    &lc,
+                );
+            }
             trace.push(NodeExecutionTrace {
                 node_name: node.name.clone(),
                 node_type: node.node_type.clone(),
@@ -1064,6 +1280,7 @@ fn execute_workflow_internal(
                 &node_outputs,
                 Some(&runtime_meta),
                 options,
+                node_span_ctx.as_ref(),
             );
             let duration_us = node_t0.elapsed().as_micros() as u64;
             match sub_res {
@@ -1081,7 +1298,23 @@ fn execute_workflow_internal(
                     sent_emails.extend(sub_emails);
                     errors.extend(sub_errs);
                     let produced = vec![produced_items];
-                    let output_counts = produced.iter().map(Vec::len).collect();
+                    let output_counts: Vec<usize> = produced.iter().map(Vec::len).collect();
+                    if options.trace_collector.is_some() {
+                        let lc = oauth2_state.snapshot_credentials();
+                        record_node_span(
+                            node,
+                            node_span_ctx.as_ref(),
+                            node_start_ns,
+                            run_index,
+                            duration_us,
+                            input_count,
+                            &output_counts,
+                            false,
+                            false,
+                            None,
+                            &lc,
+                        );
+                    }
                     trace.push(NodeExecutionTrace {
                         node_name: node.name.clone(),
                         node_type: node.node_type.clone(),
@@ -1264,24 +1497,41 @@ fn execute_workflow_internal(
                 match cb_admitted {
                     Err(cb_err) => Err(cb_err),
                     Ok(cb_key_opt) => {
-                        let max_node_tries = if node.retry_on_fail
-                            && node.node_type != "n8n-nodes-base.httpRequest"
-                        {
+                        let handles_http_internally = matches!(
+                            node.node_type.as_str(),
+                            "n8n-nodes-base.httpRequest"
+                                | "n8n-nodes-base.graphql"
+                                | "n8n-nodes-base.graphQl"
+                        );
+                        let max_node_tries = if node.retry_on_fail && !handles_http_internally {
                             node.max_tries.unwrap_or(3).clamp(1, 10)
                         } else {
                             1
                         };
                         let node_base_wait = node.wait_between_tries.unwrap_or(1000).min(10_000);
-                        let mut attempt_res = execute_builtin_node_with_runtime(
-                            node,
-                            &inputs,
-                            &node_outputs,
-                            options,
-                            Some(&runtime_meta),
-                            &sql_pool,
-                            &vector_store,
-                            Some(&oauth2_state),
-                        );
+                        let invoke_once = || {
+                            if !handles_http_internally {
+                                if let Some(ref chaos) = options.chaos {
+                                    if let Some(err) = chaos
+                                        .maybe_inject_non_http_node(&node.name, &node.node_type)
+                                    {
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            execute_builtin_node_with_runtime(
+                                node,
+                                &inputs,
+                                &node_outputs,
+                                options,
+                                Some(&runtime_meta),
+                                &sql_pool,
+                                &vector_store,
+                                Some(&oauth2_state),
+                                node_span_ctx.as_ref(),
+                            )
+                        };
+                        let mut attempt_res = invoke_once();
                         for attempt in 1..max_node_tries {
                             match &attempt_res {
                                 Ok(_) => break,
@@ -1295,16 +1545,7 @@ fn execute_workflow_internal(
                                             delay_ms,
                                         ));
                                     }
-                                    attempt_res = execute_builtin_node_with_runtime(
-                                        node,
-                                        &inputs,
-                                        &node_outputs,
-                                        options,
-                                        Some(&runtime_meta),
-                                        &sql_pool,
-                                        &vector_store,
-                                        Some(&oauth2_state),
-                                    );
+                                    attempt_res = invoke_once();
                                 }
                             }
                         }
@@ -1372,6 +1613,21 @@ fn execute_workflow_internal(
                 }
 
                 let output_counts: Vec<usize> = outcome.outputs.iter().map(Vec::len).collect();
+                if options.trace_collector.is_some() {
+                    record_node_span(
+                        node,
+                        node_span_ctx.as_ref(),
+                        node_start_ns,
+                        run_index,
+                        duration_us,
+                        input_count,
+                        &output_counts,
+                        false,
+                        false,
+                        first_err.as_deref(),
+                        &live_creds,
+                    );
+                }
                 if options.event_bus.is_some() {
                     emit_event(
                         "node.finished",
@@ -1458,12 +1714,28 @@ fn execute_workflow_internal(
                 let msg = redact_credential_secrets(&err.to_string(), &live_creds_err);
                 match node.effective_on_error() {
                     OnErrorMode::StopWorkflow => {
+                        if options.trace_collector.is_some() {
+                            record_node_span(
+                                node,
+                                node_span_ctx.as_ref(),
+                                node_start_ns,
+                                run_index,
+                                duration_us,
+                                input_count,
+                                &[0],
+                                false,
+                                false,
+                                Some(&msg),
+                                &live_creds_err,
+                            );
+                        }
                         let err_wf_opt = match maybe_dispatch_error_workflow(
                             wf,
                             &node.name,
                             &msg,
                             &runtime_meta,
                             options,
+                            node_span_ctx.as_ref(),
                         ) {
                             Ok(opt) => opt,
                             Err(e) => {
@@ -1492,8 +1764,15 @@ fn execute_workflow_internal(
                                 output_counts: vec![0],
                                 disabled: false,
                                 pinned: false,
-                                error: Some(msg),
+                                error: Some(msg.clone()),
                             });
+                            record_wf_span(
+                                OtlpStatusCode::Error,
+                                msg,
+                                trace.len(),
+                                errors.len(),
+                                &live_creds_err,
+                            );
                             sent_emails.extend(err_wf_res.sent_emails.clone());
                             return Ok((
                                 ExecutionResult {
@@ -1505,6 +1784,11 @@ fn execute_workflow_internal(
                                     webhook_response,
                                     pending_resume: None,
                                     error_workflow_result: Some(Box::new(err_wf_res)),
+                                    trace_id: wf_span_ctx.as_ref().map(|c| c.trace_id.clone()),
+                                    root_span_id: wf_span_ctx.as_ref().map(|c| c.span_id.clone()),
+                                    traceparent: wf_span_ctx
+                                        .as_ref()
+                                        .map(TraceContext::to_traceparent),
                                     total_duration_us: total_t0.elapsed().as_micros() as u64,
                                 },
                                 live_creds_err,
@@ -1550,6 +1834,21 @@ fn execute_workflow_internal(
                         ));
                     }
                     OnErrorMode::ContinueRegularOutput => {
+                        if options.trace_collector.is_some() {
+                            record_node_span(
+                                node,
+                                node_span_ctx.as_ref(),
+                                node_start_ns,
+                                run_index,
+                                duration_us,
+                                input_count,
+                                &[1],
+                                false,
+                                false,
+                                Some(&msg),
+                                &live_creds_err,
+                            );
+                        }
                         let mut m = Map::new();
                         m.insert("error".to_string(), Value::String(msg.clone()));
                         let produced = vec![vec![Value::Object(m)]];
@@ -1611,6 +1910,21 @@ fn execute_workflow_internal(
                         }
                     }
                     OnErrorMode::ContinueErrorOutput => {
+                        if options.trace_collector.is_some() {
+                            record_node_span(
+                                node,
+                                node_span_ctx.as_ref(),
+                                node_start_ns,
+                                run_index,
+                                duration_us,
+                                input_count,
+                                &[0, 1],
+                                false,
+                                false,
+                                Some(&msg),
+                                &live_creds_err,
+                            );
+                        }
                         let mut m = Map::new();
                         m.insert("error".to_string(), Value::String(msg.clone()));
                         let produced = vec![Vec::new(), vec![Value::Object(m)]];
@@ -1689,6 +2003,24 @@ fn execute_workflow_internal(
     } else {
         "success"
     };
+    let wf_otlp_status = if errors.is_empty() {
+        (OtlpStatusCode::Ok, String::new())
+    } else {
+        (
+            OtlpStatusCode::Error,
+            errors
+                .first()
+                .map(|e| e.message.clone())
+                .unwrap_or_default(),
+        )
+    };
+    record_wf_span(
+        wf_otlp_status.0,
+        wf_otlp_status.1,
+        trace.len(),
+        errors.len(),
+        &live_creds,
+    );
     emit_event(
         "execution.finished",
         json!({
@@ -1709,6 +2041,9 @@ fn execute_workflow_internal(
             webhook_response,
             pending_resume,
             error_workflow_result: None,
+            trace_id: wf_span_ctx.as_ref().map(|c| c.trace_id.clone()),
+            root_span_id: wf_span_ctx.as_ref().map(|c| c.span_id.clone()),
+            traceparent: wf_span_ctx.as_ref().map(TraceContext::to_traceparent),
             total_duration_us,
         },
         live_creds,
@@ -1721,6 +2056,7 @@ fn maybe_dispatch_error_workflow(
     error_message: &str,
     meta: &ExprRuntimeMeta,
     options: &ExecutionOptions,
+    parent_span_ctx: Option<&TraceContext>,
 ) -> Result<Option<ExecutionResult>, EngineError> {
     let Some(ref err_wf_id) = wf.settings.error_workflow else {
         return Ok(None);
@@ -1764,6 +2100,10 @@ fn maybe_dispatch_error_workflow(
     let mut child_opts = options.clone();
     child_opts.current_subworkflow_depth = options.current_subworkflow_depth.saturating_add(1);
     child_opts.event_bus = None;
+    child_opts.chaos = None;
+    if let Some(pctx) = parent_span_ctx {
+        child_opts.trace_context = Some(pctx.clone());
+    }
     let mut safe_err_wf = err_wf;
     // Prevent self-looping error workflows unless explicitly chained to another workflow
     if safe_err_wf.settings.error_workflow.as_deref() == Some(err_wf_id.as_str()) {
@@ -1787,6 +2127,7 @@ fn exec_subworkflow_node(
     node_outputs: &BTreeMap<String, Vec<Vec<Value>>>,
     meta: Option<&ExprRuntimeMeta>,
     options: &ExecutionOptions,
+    parent_span_ctx: Option<&TraceContext>,
 ) -> Result<SubworkflowOutcome, EngineError> {
     if options.current_subworkflow_depth >= options.max_subworkflow_depth {
         return Err(EngineError::SubworkflowDepthExceeded {
@@ -1890,6 +2231,9 @@ fn exec_subworkflow_node(
     child_opts.resume_webhook_token = None;
     child_opts.resume_webhook_payload = None;
     child_opts.event_bus = None;
+    if let Some(pctx) = parent_span_ctx {
+        child_opts.trace_context = Some(pctx.clone());
+    }
 
     let mode = params.get("mode").and_then(Value::as_str).unwrap_or("once");
     let mut all_out = Vec::new();

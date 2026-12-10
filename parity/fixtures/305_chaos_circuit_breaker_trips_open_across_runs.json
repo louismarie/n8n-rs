@@ -1,0 +1,59 @@
+{
+  "workflow": {
+    "id": "wf-chaos-305",
+    "name": "Chaos Circuit Breaker",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "BillingAPI",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "POST",
+          "url": "http://127.0.0.1:1/charge",
+          "circuitBreaker": {
+            "failureThreshold": 2,
+            "resetTimeoutMs": 60000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "BillingAPI",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "BillingAPI",
+        "fault": "http_500"
+      }
+    ],
+    "runs": 4,
+    "expectations": {
+      "expect_circuit_open": true,
+      "min_injections": 2
+    },
+    "expected_total_injections": 2,
+    "expected_circuit_short_circuited_runs": 2
+  }
+}

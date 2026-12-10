@@ -2,6 +2,8 @@
 
 pub mod api_v1;
 pub mod aws_sigv4;
+pub mod chaos;
+pub mod cluster;
 pub mod code_node;
 pub mod conditions;
 pub mod debugger;
@@ -34,6 +36,7 @@ pub mod schedule;
 pub mod secrets;
 pub mod server;
 pub mod storage;
+pub mod telemetry;
 pub mod versioning;
 pub mod webhooks_verify;
 pub mod workflow;
@@ -50,6 +53,20 @@ pub use api_v1::{
 pub use aws_sigv4::{
     aws_uri_encode, derive_sigv4_signing_key, sha256_hex, sign_aws_v4, verify_aws_v4_authorization,
     SigV4Request, SigV4SignedOutput,
+};
+pub use chaos::{
+    run_chaos_experiment, ChaosAssertionCheck, ChaosController, ChaosExpectations,
+    ChaosExperimentConfig, ChaosExperimentReport, ChaosFaultKind, ChaosFaultRule,
+    ChaosInjectionEvent, ChaosRunSummary, ChaosVerdict, DEFAULT_CHAOS_SEED,
+};
+pub use cluster::{
+    now_unix_ms, redact_cluster_error, run_competing_cluster_workers,
+    verify_lock_free_sql_invariants, verify_zero_double_execution, ClusterJobRecord,
+    ClusterQueueStats, ClusterQueueStore, ClusterWorkerConfig, ClusterWorkerReport,
+    ClusterWorkerRunner, CompleteOutcome, EnqueueClusterJob, FailOutcome, HeartbeatOutcome,
+    PostgresClusterStore, SqliteClusterStore, WorkerJobOutcome, CLUSTER_SQL_TEMPLATES,
+    DEFAULT_CLUSTER_HEARTBEAT_MS, DEFAULT_CLUSTER_LEASE_TTL_MS, DEFAULT_CLUSTER_MAX_CAS_RETRIES,
+    DEFAULT_CLUSTER_TABLE,
 };
 
 pub use code_node::{
@@ -184,6 +201,14 @@ pub use storage::{
     CredentialSummary, DeadLetterRecord, DlqReplayOutcome, ExecutionLogRecord, ExecutionSearchHit,
     Storage, StoredWorkflowRecord, TagRecord, WebhookIdempotencyRecord, WebhookReplayOutcome,
     DEFAULT_TENANT_ID,
+};
+pub use telemetry::{
+    format_traceparent, generate_span_id, generate_trace_id, is_sensitive_telemetry_key,
+    now_unix_nanos, parse_traceparent, redact_telemetry_string, redact_url_for_telemetry,
+    sanitize_tracestate, validate_otlp_span_tree, OtlpAnyValue, OtlpExportOutcome, OtlpSpan,
+    OtlpSpanEvent, OtlpSpanKind, OtlpStatusCode, TraceCollector, TraceContext, TraceTreeValidation,
+    DEFAULT_MAX_COLLECTED_SPANS, MAX_TRACESTATE_BYTES, W3C_TRACEPARENT_VERSION,
+    W3C_TRACE_FLAG_SAMPLED,
 };
 pub use versioning::{
     canonical_workflow_sha256, canonicalize_json, compute_workflow_diff, BreakingChange,

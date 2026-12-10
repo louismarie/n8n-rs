@@ -1,0 +1,5 @@
+{
+  "pass13_e2e_scenario": {
+    "mode": "webhook_subworkflow_graphql_otlp_collector_flush"
+  }
+}

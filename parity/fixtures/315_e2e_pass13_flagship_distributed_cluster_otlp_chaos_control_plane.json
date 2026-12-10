@@ -1,0 +1,5 @@
+{
+  "pass13_e2e_scenario": {
+    "mode": "flagship_cluster_otlp_chaos_control_plane"
+  }
+}

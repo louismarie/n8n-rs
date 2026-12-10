@@ -1,0 +1,7 @@
+{
+  "cluster_scenario": {
+    "mode": "concurrent_multi_worker",
+    "worker_count": 8,
+    "job_count": 32
+  }
+}

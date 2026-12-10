@@ -1,0 +1,106 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "headers": {},
+          "body": {
+            "data": {
+              "items": {
+                "nodes": [
+                  {
+                    "id": "i1"
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "c1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "headers": {},
+          "body": {
+            "data": {
+              "items": {
+                "nodes": [
+                  {
+                    "id": "i2"
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "c2"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "id": "wf-otlp-gql",
+    "name": "GraphQL Traced Query",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ListItems",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "operationName": "ListCatalogItems",
+          "query": "query ListCatalogItems($after: String) { items(after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+          "pagination": {
+            "enabled": true,
+            "cursorVariable": "after",
+            "pageInfoPath": "data.items.pageInfo",
+            "nodesPath": "data.items.nodes",
+            "maxPages": 5
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ListItems",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "telemetry_scenario": {
+    "mode": "workflow_span_tree",
+    "incoming_traceparent": "00-11112222333344445555666677778888-1234567890abcdef-01",
+    "expected_trace_id": "11112222333344445555666677778888",
+    "min_spans": 5,
+    "min_child_links": 4,
+    "verify_mock_http_traceparent": true,
+    "expected_span_names_contains": [
+      "GraphQL ListCatalogItems"
+    ]
+  }
+}

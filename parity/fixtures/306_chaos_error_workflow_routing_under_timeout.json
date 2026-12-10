@@ -1,0 +1,101 @@
+{
+  "error_workflows": {
+    "err-wf-306": {
+      "id": "err-wf-306",
+      "name": "Incident Pager",
+      "active": true,
+      "nodes": [
+        {
+          "id": "e1",
+          "name": "ErrStart",
+          "type": "n8n-nodes-base.errorTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "e2",
+          "name": "PageOps",
+          "type": "n8n-nodes-base.set",
+          "parameters": {
+            "assignments": {
+              "assignments": [
+                {
+                  "name": "paged",
+                  "value": true,
+                  "type": "boolean"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "ErrStart": {
+          "main": [
+            [
+              {
+                "node": "PageOps",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    }
+  },
+  "workflow": {
+    "id": "wf-chaos-306",
+    "name": "Chaos ErrorWorkflow Routing",
+    "active": true,
+    "settings": {
+      "errorWorkflow": "err-wf-306"
+    },
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ExternalCRM",
+        "type": "n8n-nodes-base.httpRequest",
+        "parameters": {
+          "method": "GET",
+          "url": "http://127.0.0.1:1/crm"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ExternalCRM",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "chaos_scenario": {
+    "rules": [
+      {
+        "node_name": "ExternalCRM",
+        "fault": "timeout"
+      }
+    ],
+    "runs": 1,
+    "expectations": {
+      "expect_error_workflow": true,
+      "min_injections": 1
+    },
+    "expected_total_injections": 1
+  }
+}
