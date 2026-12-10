@@ -2,6 +2,7 @@
 
 pub mod api_v1;
 pub mod aws_sigv4;
+pub mod canary;
 pub mod chaos;
 pub mod cluster;
 pub mod code_node;
@@ -33,8 +34,10 @@ pub mod queue;
 pub mod redis_resp;
 pub mod resilience;
 pub mod schedule;
+pub mod schema_validate;
 pub mod secrets;
 pub mod server;
+pub mod sql_transform;
 pub mod storage;
 pub mod telemetry;
 pub mod versioning;
@@ -53,6 +56,13 @@ pub use api_v1::{
 pub use aws_sigv4::{
     aws_uri_encode, derive_sigv4_signing_key, sha256_hex, sign_aws_v4, verify_aws_v4_authorization,
     SigV4Request, SigV4SignedOutput,
+};
+pub use canary::{
+    compute_canary_bucket, compute_track_window_stats, extract_canary_routing_key,
+    CanaryController, CanaryOutcomeReport, CanaryPolicyConfig, CanaryRolloutRecord,
+    CanaryRoutingDecision, CanarySample, CanaryState, CanaryTrack, CanaryTrackWindowStats,
+    PersistedCanaryBundle, DEFAULT_CANARY_MAX_ERROR_RATE_PCT, DEFAULT_CANARY_MIN_SAMPLES,
+    DEFAULT_CANARY_WINDOW_SIZE, MAX_CANARY_WINDOW_SIZE,
 };
 pub use chaos::{
     run_chaos_experiment, ChaosAssertionCheck, ChaosController, ChaosExpectations,
@@ -185,6 +195,11 @@ pub use schedule::{
     CronSchedule, LocalTimeResolution, MisfireDecision, MisfirePolicy, ScheduleTimezone,
     ScheduledOccurrence, DEFAULT_MAX_CATCH_UP, MAX_CATCH_UP_HARD_CAP,
 };
+pub use schema_validate::{
+    escape_json_pointer_segment, join_json_pointer, json_schema_equal, validate_json_schema,
+    validate_json_schema_with_options, SchemaValidateOptions, SchemaValidationError,
+    SchemaValidationResult, DEFAULT_SCHEMA_MAX_DEPTH, DEFAULT_SCHEMA_MAX_ERRORS,
+};
 pub use secrets::{
     key_fingerprint, redact_string_with_list, redact_value_with_list, AwsSecretsManagerConfig,
     EnvSecretsConfig, KeyRotationReport, SecretsCacheStats, SecretsConfig, SecretsManager,
@@ -194,6 +209,10 @@ pub use server::{
     compute_hmac_sha256_hex, CronTickReport, RegisteredSchedule, RegisteredWebhook, ServerConfig,
     TenantApiToken, TenantRole, TokenBucket, WebhookRateLimitConfig, WebhookServer,
     WebhookServerHandle, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+};
+pub use sql_transform::{
+    run_sql_transform, validate_sql_table_name, validate_sql_transform_query, SqlTransformOptions,
+    DEFAULT_SQL_TRANSFORM_TABLE, MAX_SQL_TRANSFORM_CELL_BYTES, MAX_SQL_TRANSFORM_QUERY_BYTES,
 };
 pub use storage::{
     collect_credential_secrets, redact_credential_secrets, redact_dlq_payload, redact_dlq_string,

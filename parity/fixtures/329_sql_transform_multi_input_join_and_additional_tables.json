@@ -1,0 +1,108 @@
+{
+  "workflow": {
+    "name": "SqlTransform Multi-Input Join",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Orders",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{orderId:1,sku:'A',qty:2}},{json:{orderId:2,sku:'B',qty:5}}];"
+        }
+      },
+      {
+        "id": "3",
+        "name": "Catalog",
+        "type": "n8n-nodes-base.code",
+        "parameters": {
+          "jsCode": "return [{json:{sku:'A',unitPrice:15}},{json:{sku:'B',unitPrice:4}}];"
+        }
+      },
+      {
+        "id": "4",
+        "name": "JoinSql",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "additionalTables": {
+            "discounts": [
+              {
+                "sku": "B",
+                "pct": 10
+              }
+            ]
+          },
+          "query": "SELECT o.orderId, o.sku, o.qty * c.unitPrice AS gross, COALESCE(d.pct, 0) AS discountPct FROM items o JOIN items2 c ON o.sku = c.sku LEFT JOIN discounts d ON o.sku = d.sku ORDER BY o.orderId ASC"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Orders",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "Catalog",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Orders": {
+        "main": [
+          [
+            {
+              "node": "JoinSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Catalog": {
+        "main": [
+          [
+            {
+              "node": "JoinSql",
+              "type": "main",
+              "index": 1
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "JoinSql": [
+        [
+          {
+            "orderId": 1,
+            "sku": "A",
+            "gross": 30,
+            "discountPct": 0
+          },
+          {
+            "orderId": 2,
+            "sku": "B",
+            "gross": 20,
+            "discountPct": 10
+          }
+        ]
+      ]
+    }
+  }
+}

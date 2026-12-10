@@ -1,0 +1,147 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Arrays & Escaping",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "a/b": {
+                "type": "array",
+                "uniqueItems": true,
+                "prefixItems": [
+                  {
+                    "type": "string"
+                  }
+                ],
+                "items": {
+                  "type": "integer",
+                  "minimum": 10
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "a/b": [
+        "hdr",
+        10,
+        20
+      ]
+    },
+    {
+      "a/b": [
+        "hdr",
+        5,
+        5
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "a/b": [
+              "hdr",
+              10,
+              20
+            ]
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "a/b": [
+                "hdr",
+                5,
+                5
+              ]
+            },
+            "valid": false,
+            "errorCount": 3,
+            "errors": [
+              {
+                "instancePath": "/a~1b/2",
+                "schemaPath": "#/properties/a~1b/uniqueItems",
+                "keyword": "uniqueItems",
+                "message": "array item at index 2 duplicates item at index 1"
+              },
+              {
+                "instancePath": "/a~1b/1",
+                "schemaPath": "#/properties/a~1b/items/minimum",
+                "keyword": "minimum",
+                "message": "value 5 is less than minimum 10"
+              },
+              {
+                "instancePath": "/a~1b/2",
+                "schemaPath": "#/properties/a~1b/items/minimum",
+                "keyword": "minimum",
+                "message": "value 5 is less than minimum 10"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

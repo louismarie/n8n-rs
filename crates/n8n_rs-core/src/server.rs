@@ -5,6 +5,11 @@ use crate::api_v1::{
     SCOPE_DLQ_WRITE, SCOPE_EXECUTION_READ, SCOPE_EXECUTION_WRITE, SCOPE_TAG_READ, SCOPE_TAG_WRITE,
     SCOPE_USAGE_READ, SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
 };
+use crate::canary::{
+    extract_canary_routing_key, CanaryController, CanaryOutcomeReport, CanaryPolicyConfig,
+    CanaryRoutingDecision, DEFAULT_CANARY_MAX_ERROR_RATE_PCT, DEFAULT_CANARY_MIN_SAMPLES,
+    DEFAULT_CANARY_WINDOW_SIZE,
+};
 use crate::engine::{
     execute_workflow_capturing_failure, execute_workflow_from_node_capturing_failure,
     ExecutionOptions,
@@ -235,6 +240,8 @@ pub struct ServerConfig {
     pub metering: Option<Arc<TenantMeteringController>>,
     /// Optional shared OpenTelemetry OTLP/JSON distributed trace collector.
     pub trace_collector: Option<Arc<TraceCollector>>,
+    /// Optional shared canary traffic splitter & auto-rollback controller.
+    pub canary: Option<Arc<CanaryController>>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
     pub enable_cron_runner: bool,
@@ -268,6 +275,7 @@ impl Default for ServerConfig {
             tenant_quotas: BTreeMap::new(),
             metering: None,
             trace_collector: None,
+            canary: None,
             db_path: None,
             encryption_key: None,
             enable_cron_runner: true,
@@ -371,6 +379,7 @@ struct ServerState {
     event_bus: Arc<ExecutionEventBus>,
     metering: Arc<TenantMeteringController>,
     trace_collector: Arc<TraceCollector>,
+    canary: Arc<CanaryController>,
     storage: Mutex<Storage>,
     db_path: Option<String>,
     cipher: RwLock<Option<CredentialCipher>>,
@@ -408,6 +417,10 @@ impl WebhookServerHandle {
 
     pub fn trace_collector(&self) -> Arc<TraceCollector> {
         Arc::clone(&self.state.trace_collector)
+    }
+
+    pub fn canary(&self) -> Arc<CanaryController> {
+        Arc::clone(&self.state.canary)
     }
 
     pub fn registered_webhooks(&self) -> Vec<RegisteredWebhook> {
@@ -906,6 +919,30 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         }
     }
 
+    let canary = config
+        .canary
+        .unwrap_or_else(|| Arc::new(CanaryController::new()));
+    if let Ok(saved_canaries) = storage.list_all_canary_bundles() {
+        for bundle in saved_canaries {
+            let tid = bundle.record.tenant_id.clone();
+            let wfid = bundle.record.workflow_id.clone();
+            let stable_wf = storage
+                .get_workflow_revision_for_tenant(&tid, &wfid, bundle.record.stable_version)
+                .ok()
+                .flatten()
+                .and_then(|r| parse_workflow(&r.json).ok());
+            let canary_wf = storage
+                .get_workflow_revision_for_tenant(&tid, &wfid, bundle.record.canary_version)
+                .ok()
+                .flatten()
+                .and_then(|r| parse_workflow(&r.json).ok());
+            let w_pct = bundle.record.weight_pct;
+            if canary.restore_bundle(bundle, stable_wf, canary_wf).is_ok() {
+                metrics.set_canary_weight_pct(&tid, &wfid, w_pct);
+            }
+        }
+    }
+
     let state = Arc::new(ServerState {
         workflows: Mutex::new(workflows_map),
         sub_workflows: Mutex::new(sub_workflows),
@@ -924,6 +961,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         trace_collector: config
             .trace_collector
             .unwrap_or_else(|| Arc::new(TraceCollector::new("n8n-rs-server"))),
+        canary,
         storage: Mutex::new(storage),
         db_path: db_path_str,
         cipher: RwLock::new(cipher),
@@ -1225,13 +1263,76 @@ fn evaluate_cron_tick(
                 continue;
             };
 
+            let canary_key = format!("cron:{}:{fire_ts}", sched.workflow_id);
+            let cron_canary = state
+                .canary
+                .route(&sched.tenant_id, &sched.workflow_id, &canary_key);
+            let exec_wf = cron_canary
+                .as_ref()
+                .and_then(|(_, routed)| routed.clone())
+                .unwrap_or_else(|| wf.clone());
+
             let started_at = fire_ts.clone();
             let t0 = Instant::now();
             state.metrics.inc_active_queue();
-            let exec_res = execute_workflow_capturing_failure(&wf, vec![trigger_item], &opts);
+            let exec_res = execute_workflow_capturing_failure(&exec_wf, vec![trigger_item], &opts);
             state.metrics.dec_active_queue();
             let duration_us = t0.elapsed().as_micros() as u64;
             let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+            if let Some((ref decision, _)) = cron_canary {
+                let now_u = state
+                    .now_override_unix
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or_else(|| Utc::now().timestamp());
+                let ok_flag = exec_res.is_ok();
+                state.metrics.record_canary_request(
+                    &sched.tenant_id,
+                    &sched.workflow_id,
+                    decision.track.as_str(),
+                    if ok_flag { "success" } else { "error" },
+                );
+                if let Ok(Some((outcome, bundle))) = state.canary.record_outcome(
+                    &sched.tenant_id,
+                    &sched.workflow_id,
+                    decision.track,
+                    ok_flag,
+                    duration_us,
+                    now_u,
+                ) {
+                    if let Ok(guard) = state.storage.lock() {
+                        let _ = guard.save_canary_bundle(&bundle);
+                        if outcome.auto_rolled_back {
+                            let _ = guard.record_canary_audit_for_tenant(
+                                &sched.tenant_id,
+                                &sched.workflow_id,
+                                "canary_auto_rollback",
+                                Some(bundle.record.canary_version),
+                                bundle.record.stable_version,
+                                "canary-controller",
+                                outcome
+                                    .rollback_reason
+                                    .as_deref()
+                                    .unwrap_or("auto-rollback"),
+                            );
+                        }
+                    }
+                    if outcome.auto_rolled_back {
+                        state.metrics.record_canary_rollback(
+                            &sched.tenant_id,
+                            &sched.workflow_id,
+                            "auto",
+                        );
+                        state.metrics.set_canary_weight_pct(
+                            &sched.tenant_id,
+                            &sched.workflow_id,
+                            0,
+                        );
+                    }
+                }
+            }
 
             let (meter_status, meter_steps) = match &exec_res {
                 Ok(res) => ("success", res.trace.len() as u64),
@@ -3198,6 +3299,41 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     }
                     return;
                 }
+                if let Some(wf_id) = rest.strip_suffix("/canary") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_READ)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let rec_opt = state.canary.status(&caller.tenant_id, wf_id).or_else(|| {
+                        state
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.get_canary_bundle_for_tenant(&caller.tenant_id, wf_id)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .map(|b| b.record)
+                    });
+                    match rec_opt {
+                        Some(rec) => {
+                            let body = serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                            send_api_json(&mut stream, state, &req, 200, &body);
+                        }
+                        None => send_api_error(
+                            &mut stream,
+                            state,
+                            &req,
+                            404,
+                            &format!("no canary rollout configured for workflow '{wf_id}'"),
+                        ),
+                    }
+                    return;
+                }
                 if let Some(wf_id) = rest.strip_suffix("/tags") {
                     if let Err((st, msg)) =
                         authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_READ)
@@ -3472,6 +3608,44 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 return;
             }
+            if req.method == "DELETE" {
+                if let Some(wf_id) = rest.strip_suffix("/canary") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let mem_removed = state.canary.remove(&caller.tenant_id, wf_id).is_some();
+                    let db_removed = state
+                        .storage
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.delete_canary_for_tenant(&caller.tenant_id, wf_id).ok())
+                        .unwrap_or(false);
+                    if mem_removed || db_removed {
+                        state
+                            .metrics
+                            .set_canary_weight_pct(&caller.tenant_id, wf_id, 0);
+                        let body = json!({
+                            "workflowId": wf_id,
+                            "deleted": true,
+                        })
+                        .to_string();
+                        send_api_json(&mut stream, state, &req, 200, &body);
+                    } else {
+                        send_api_error(
+                            &mut stream,
+                            state,
+                            &req,
+                            404,
+                            &format!("no canary rollout configured for workflow '{wf_id}'"),
+                        );
+                    }
+                    return;
+                }
+            }
             if req.method == "DELETE" && !rest.contains('/') {
                 if let Err((st, msg)) =
                     authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
@@ -3508,6 +3682,390 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 return;
             }
             if req.method == "POST" {
+                if let Some(wf_id) = rest.strip_suffix("/canary/promote") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let prom_res = match state.storage.lock() {
+                        Ok(guard) => guard.promote_canary_for_tenant(
+                            &caller.tenant_id,
+                            wf_id,
+                            &caller.subject,
+                        ),
+                        Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                    };
+                    match prom_res {
+                        Ok((mut bundle, promoted_wf)) => {
+                            if let Ok((mem_bundle, _)) =
+                                state.canary.promote(&caller.tenant_id, wf_id)
+                            {
+                                bundle.record.stable_stats = mem_bundle.record.stable_stats;
+                                bundle.record.canary_stats = mem_bundle.record.canary_stats;
+                                bundle.stable_samples = mem_bundle.stable_samples;
+                                bundle.canary_samples = mem_bundle.canary_samples;
+                                if let Ok(guard) = state.storage.lock() {
+                                    let _ = guard.save_canary_bundle(&bundle);
+                                }
+                            } else {
+                                let _ = state.canary.restore_bundle(
+                                    bundle.clone(),
+                                    Some(promoted_wf.clone()),
+                                    Some(promoted_wf.clone()),
+                                );
+                            }
+                            sync_workflow_into_memory(
+                                state,
+                                &caller.tenant_id,
+                                wf_id,
+                                &promoted_wf,
+                            );
+                            state
+                                .metrics
+                                .set_canary_weight_pct(&caller.tenant_id, wf_id, 0);
+                            let body = serde_json::to_string(&bundle.record)
+                                .unwrap_or_else(|_| "{}".into());
+                            send_api_json(&mut stream, state, &req, 200, &body);
+                        }
+                        Err(EngineError::InvalidInput(msg)) => {
+                            send_api_error(&mut stream, state, &req, 404, &msg);
+                        }
+                        Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
+                    }
+                    return;
+                }
+                if let Some(wf_id) = rest.strip_suffix("/canary/rollback") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let body_text = String::from_utf8_lossy(&req.body_bytes);
+                    let parsed_req: Value = if body_text.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&body_text).unwrap_or_else(|_| json!({}))
+                    };
+                    let reason = parsed_req
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("manual rollback");
+                    let rb_res = match state.storage.lock() {
+                        Ok(guard) => guard.rollback_canary_for_tenant(
+                            &caller.tenant_id,
+                            wf_id,
+                            &caller.subject,
+                            reason,
+                            false,
+                        ),
+                        Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+                    };
+                    match rb_res {
+                        Ok((mut bundle, stable_wf)) => {
+                            if let Ok((mem_bundle, _)) =
+                                state.canary.rollback(&caller.tenant_id, wf_id, reason)
+                            {
+                                bundle.record.stable_stats = mem_bundle.record.stable_stats;
+                                bundle.record.canary_stats = mem_bundle.record.canary_stats;
+                                bundle.stable_samples = mem_bundle.stable_samples;
+                                bundle.canary_samples = mem_bundle.canary_samples;
+                                if let Ok(guard) = state.storage.lock() {
+                                    let _ = guard.save_canary_bundle(&bundle);
+                                }
+                            }
+                            sync_workflow_into_memory(state, &caller.tenant_id, wf_id, &stable_wf);
+                            state.metrics.record_canary_rollback(
+                                &caller.tenant_id,
+                                wf_id,
+                                "manual",
+                            );
+                            state
+                                .metrics
+                                .set_canary_weight_pct(&caller.tenant_id, wf_id, 0);
+                            let body = serde_json::to_string(&bundle.record)
+                                .unwrap_or_else(|_| "{}".into());
+                            send_api_json(&mut stream, state, &req, 200, &body);
+                        }
+                        Err(EngineError::InvalidInput(msg)) => {
+                            send_api_error(&mut stream, state, &req, 404, &msg);
+                        }
+                        Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
+                    }
+                    return;
+                }
+                if let Some(wf_id) = rest.strip_suffix("/canary") {
+                    if let Err((st, msg)) =
+                        authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
+                    {
+                        send_api_error(&mut stream, state, &req, st, &msg);
+                        return;
+                    }
+                    let wf_id = wf_id.trim_matches('/');
+                    let body_text = String::from_utf8_lossy(&req.body_bytes);
+                    let parsed_req: Value = match serde_json::from_str(&body_text) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            send_api_error(
+                                &mut stream,
+                                state,
+                                &req,
+                                400,
+                                &format!("invalid canary JSON: {e}"),
+                            );
+                            return;
+                        }
+                    };
+                    let weight_u64 = match parsed_req
+                        .get("weightPct")
+                        .or_else(|| parsed_req.get("weight_pct"))
+                        .and_then(Value::as_u64)
+                    {
+                        Some(w) if w <= 100 => w as u8,
+                        Some(w) => {
+                            send_api_error(
+                                &mut stream,
+                                state,
+                                &req,
+                                400,
+                                &format!("canary weight_pct ({w}) must be between 0 and 100"),
+                            );
+                            return;
+                        }
+                        None => {
+                            send_api_error(
+                                &mut stream,
+                                state,
+                                &req,
+                                400,
+                                "canary request requires integer 'weight_pct' / 'weightPct' (0..100)",
+                            );
+                            return;
+                        }
+                    };
+                    let max_error_rate_pct = parsed_req
+                        .get("maxErrorRatePct")
+                        .or_else(|| parsed_req.get("max_error_rate_pct"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(DEFAULT_CANARY_MAX_ERROR_RATE_PCT);
+                    let min_samples = parsed_req
+                        .get("minSamples")
+                        .or_else(|| parsed_req.get("min_samples"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(DEFAULT_CANARY_MIN_SAMPLES);
+                    let window_size = parsed_req
+                        .get("windowSize")
+                        .or_else(|| parsed_req.get("window_size"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(DEFAULT_CANARY_WINDOW_SIZE);
+                    let max_p95_latency_us = parsed_req
+                        .get("maxP95LatencyUs")
+                        .or_else(|| parsed_req.get("max_p95_latency_us"))
+                        .and_then(Value::as_u64);
+                    let auto_rollback = parsed_req
+                        .get("autoRollback")
+                        .or_else(|| parsed_req.get("auto_rollback"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let inline_canary_wf: Option<Workflow> = match parsed_req
+                        .get("canaryWorkflow")
+                        .or_else(|| parsed_req.get("canary_workflow"))
+                    {
+                        Some(wf_val) => match serde_json::from_value::<Workflow>(wf_val.clone()) {
+                            Ok(mut w) => {
+                                w.id = Some(wf_id.to_string());
+                                let vrep = validate_workflow(&w);
+                                if !vrep.valid {
+                                    send_api_error(
+                                        &mut stream,
+                                        state,
+                                        &req,
+                                        422,
+                                        &vrep.errors.join("; "),
+                                    );
+                                    return;
+                                }
+                                Some(w)
+                            }
+                            Err(e) => {
+                                send_api_error(
+                                    &mut stream,
+                                    state,
+                                    &req,
+                                    400,
+                                    &format!("invalid canaryWorkflow schema: {e}"),
+                                );
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let req_stable_v = parsed_req
+                        .get("stableVersion")
+                        .or_else(|| parsed_req.get("stable_version"))
+                        .and_then(Value::as_u64);
+                    let req_canary_v = parsed_req
+                        .get("canaryVersion")
+                        .or_else(|| parsed_req.get("canary_version"))
+                        .and_then(Value::as_u64);
+                    let message = parsed_req
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("canary rollout candidate");
+
+                    let cfg_res: Result<(CanaryPolicyConfig, Workflow, Workflow), (u16, String)> =
+                        match state.storage.lock() {
+                            Ok(guard) => (|| {
+                                let revs = guard
+                                    .list_workflow_revisions_for_tenant(
+                                        &caller.tenant_id,
+                                        wf_id,
+                                        50,
+                                    )
+                                    .map_err(|e| (500, e.to_string()))?;
+                                if revs.is_empty() {
+                                    return Err((404, format!("workflow '{wf_id}' not found")));
+                                }
+                                let (stable_ver, canary_ver) = if let Some(ref cand_wf) =
+                                    inline_canary_wf
+                                {
+                                    let sv = req_stable_v.unwrap_or_else(|| {
+                                        revs.first().map(|r| r.version).unwrap_or(1)
+                                    });
+                                    let cand_rev = guard
+                                        .save_canary_candidate_revision_for_tenant(
+                                            &caller.tenant_id,
+                                            wf_id,
+                                            cand_wf,
+                                            &caller.subject,
+                                            message,
+                                        )
+                                        .map_err(|e| (400, e.to_string()))?;
+                                    (sv, cand_rev.version)
+                                } else {
+                                    let cv = req_canary_v.ok_or_else(|| {
+                                        (
+                                            400,
+                                            "canary request requires 'canary_version'/'canaryVersion' or inline 'canaryWorkflow'".to_string(),
+                                        )
+                                    })?;
+                                    let sv = req_stable_v.unwrap_or_else(|| {
+                                        revs.iter()
+                                            .find(|r| r.version != cv)
+                                            .map(|r| r.version)
+                                            .unwrap_or_else(|| cv.saturating_sub(1).max(1))
+                                    });
+                                    (sv, cv)
+                                };
+
+                                let policy = CanaryPolicyConfig {
+                                    stable_version: stable_ver,
+                                    canary_version: canary_ver,
+                                    weight_pct: weight_u64,
+                                    max_error_rate_pct,
+                                    min_samples,
+                                    window_size,
+                                    max_p95_latency_us,
+                                    auto_rollback,
+                                }
+                                .validate()
+                                .map_err(|e| (400, e.to_string()))?;
+
+                                let stable_rev = guard
+                                    .get_workflow_revision_for_tenant(
+                                        &caller.tenant_id,
+                                        wf_id,
+                                        policy.stable_version,
+                                    )
+                                    .map_err(|e| (500, e.to_string()))?
+                                    .ok_or_else(|| {
+                                        (
+                                            404,
+                                            format!(
+                                                "workflow '{wf_id}' stable revision v{} not found",
+                                                policy.stable_version
+                                            ),
+                                        )
+                                    })?;
+                                let canary_rev = guard
+                                    .get_workflow_revision_for_tenant(
+                                        &caller.tenant_id,
+                                        wf_id,
+                                        policy.canary_version,
+                                    )
+                                    .map_err(|e| (500, e.to_string()))?
+                                    .ok_or_else(|| {
+                                        (
+                                            404,
+                                            format!(
+                                                "workflow '{wf_id}' canary revision v{} not found",
+                                                policy.canary_version
+                                            ),
+                                        )
+                                    })?;
+                                let stable_wf = parse_workflow(&stable_rev.json)
+                                    .map_err(|e| (500, e.to_string()))?;
+                                let canary_wf = parse_workflow(&canary_rev.json)
+                                    .map_err(|e| (500, e.to_string()))?;
+                                let _ = guard.record_canary_audit_for_tenant(
+                                    &caller.tenant_id,
+                                    wf_id,
+                                    "canary_configure",
+                                    Some(policy.stable_version),
+                                    policy.canary_version,
+                                    &caller.subject,
+                                    &format!(
+                                        "weight={}%, max_error_rate={}%, min_samples={}",
+                                        policy.weight_pct,
+                                        policy.max_error_rate_pct,
+                                        policy.min_samples
+                                    ),
+                                );
+                                Ok((policy, stable_wf, canary_wf))
+                            })(),
+                            Err(_) => Err((500, "storage lock poisoned".to_string())),
+                        };
+
+                    match cfg_res {
+                        Ok((policy, stable_wf, canary_wf)) => {
+                            match state.canary.configure(
+                                &caller.tenant_id,
+                                wf_id,
+                                &policy,
+                                Some(stable_wf),
+                                Some(canary_wf),
+                            ) {
+                                Ok(rec) => {
+                                    if let Some(bundle) =
+                                        state.canary.snapshot_bundle(&caller.tenant_id, wf_id)
+                                    {
+                                        if let Ok(guard) = state.storage.lock() {
+                                            let _ = guard.save_canary_bundle(&bundle);
+                                        }
+                                    }
+                                    state.metrics.set_canary_weight_pct(
+                                        &caller.tenant_id,
+                                        wf_id,
+                                        rec.weight_pct,
+                                    );
+                                    let body =
+                                        serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into());
+                                    send_api_json(&mut stream, state, &req, 200, &body);
+                                }
+                                Err(e) => {
+                                    send_api_error(&mut stream, state, &req, 400, &e.to_string())
+                                }
+                            }
+                        }
+                        Err((st, msg)) => send_api_error(&mut stream, state, &req, st, &msg),
+                    }
+                    return;
+                }
                 if let Some(wf_id) = rest.strip_suffix("/activate") {
                     if let Err((st, msg)) =
                         authorize_scope(caller.role, &caller.scopes, SCOPE_WORKFLOW_WRITE)
@@ -4873,13 +5431,82 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     };
 
+    // Deterministic canary traffic split (sticks cleanly by Idempotency-Key / X-Canary-Key / X-Request-Id / payload hash)
+    let canary_routing_key =
+        extract_canary_routing_key(&req.headers, &req.method, &req.path, &req.body_bytes);
+    let canary_routed: Option<(CanaryRoutingDecision, Option<Workflow>)> =
+        state
+            .canary
+            .route(&wh.tenant_id, &wh.workflow_id, &canary_routing_key);
+    let canary_decision: Option<CanaryRoutingDecision> =
+        canary_routed.as_ref().map(|(d, _)| d.clone());
+    let exec_wf: Workflow = canary_routed
+        .and_then(|(_, routed_wf)| routed_wf)
+        .unwrap_or_else(|| wf.clone());
+
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let t0 = Instant::now();
     state.metrics.inc_active_queue();
-    let exec_res = execute_workflow_capturing_failure(&wf, vec![webhook_item.clone()], &opts);
+    let exec_res = execute_workflow_capturing_failure(&exec_wf, vec![webhook_item.clone()], &opts);
     state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
     let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let canary_outcome: Option<CanaryOutcomeReport> = if let Some(ref decision) = canary_decision {
+        let now_u = state
+            .now_override_unix
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let ok_flag = exec_res.is_ok();
+        state.metrics.record_canary_request(
+            &wh.tenant_id,
+            &wh.workflow_id,
+            decision.track.as_str(),
+            if ok_flag { "success" } else { "error" },
+        );
+        match state.canary.record_outcome(
+            &wh.tenant_id,
+            &wh.workflow_id,
+            decision.track,
+            ok_flag,
+            duration_us,
+            now_u,
+        ) {
+            Ok(Some((outcome, bundle))) => {
+                if let Ok(guard) = state.storage.lock() {
+                    let _ = guard.save_canary_bundle(&bundle);
+                    if outcome.auto_rolled_back {
+                        let _ = guard.record_canary_audit_for_tenant(
+                            &wh.tenant_id,
+                            &wh.workflow_id,
+                            "canary_auto_rollback",
+                            Some(bundle.record.canary_version),
+                            bundle.record.stable_version,
+                            "canary-controller",
+                            outcome
+                                .rollback_reason
+                                .as_deref()
+                                .unwrap_or("auto-rollback"),
+                        );
+                    }
+                }
+                if outcome.auto_rolled_back {
+                    state
+                        .metrics
+                        .record_canary_rollback(&wh.tenant_id, &wh.workflow_id, "auto");
+                    state
+                        .metrics
+                        .set_canary_weight_pct(&wh.tenant_id, &wh.workflow_id, 0);
+                }
+                Some(outcome)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let (meter_status, meter_steps) = match &exec_res {
         Ok(res) => {
@@ -5037,6 +5664,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
             }
 
+            if let Some(ref decision) = canary_decision {
+                resp_hdrs.insert(
+                    "X-Canary-Track".to_string(),
+                    decision.track.as_str().to_string(),
+                );
+                resp_hdrs.insert(
+                    "X-Workflow-Version".to_string(),
+                    decision.version.to_string(),
+                );
+                resp_hdrs.insert("X-Canary-Bucket".to_string(), decision.bucket.to_string());
+                if canary_outcome.as_ref().is_some_and(|o| o.auto_rolled_back) {
+                    resp_hdrs.insert("X-Canary-Auto-Rolled-Back".to_string(), "true".to_string());
+                }
+            }
             if let Some((route_key, idem_key, request_hash, now_unix, ttl_secs)) = idempotency_ctx {
                 if resp_status < 500 {
                     let mut cached_hdrs = BTreeMap::new();
@@ -5095,6 +5736,26 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "n8n.execution.id".to_string(),
                     OtlpAnyValue::String(exec_id.clone()),
                 );
+                if let Some(ref decision) = canary_decision {
+                    wh_attrs.insert(
+                        "n8n.canary.track".to_string(),
+                        OtlpAnyValue::String(decision.track.as_str().to_string()),
+                    );
+                    wh_attrs.insert(
+                        "n8n.workflow.version".to_string(),
+                        OtlpAnyValue::Int(decision.version as i64),
+                    );
+                    wh_attrs.insert(
+                        "n8n.canary.bucket".to_string(),
+                        OtlpAnyValue::Int(i64::from(decision.bucket)),
+                    );
+                    if let Some(ref co) = canary_outcome {
+                        wh_attrs.insert(
+                            "n8n.canary.auto_rolled_back".to_string(),
+                            OtlpAnyValue::Bool(co.auto_rolled_back),
+                        );
+                    }
+                }
                 state.trace_collector.record_span(
                     OtlpSpan {
                         trace_id: webhook_span_ctx.trace_id.clone(),
@@ -5211,6 +5872,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             let mut hdrs = rate_limit_headers.clone();
             hdrs.insert("X-Execution-Id".to_string(), exec_id.clone());
             hdrs.insert("traceparent".to_string(), webhook_traceparent_hdr.clone());
+            if let Some(ref decision) = canary_decision {
+                hdrs.insert(
+                    "X-Canary-Track".to_string(),
+                    decision.track.as_str().to_string(),
+                );
+                hdrs.insert(
+                    "X-Workflow-Version".to_string(),
+                    decision.version.to_string(),
+                );
+                hdrs.insert("X-Canary-Bucket".to_string(), decision.bucket.to_string());
+                if canary_outcome.as_ref().is_some_and(|o| o.auto_rolled_back) {
+                    hdrs.insert("X-Canary-Auto-Rolled-Back".to_string(), "true".to_string());
+                }
+            }
             if let Some(ref did) = dlq_id {
                 hdrs.insert("X-DLQ-Id".to_string(), did.clone());
             }
@@ -5243,6 +5918,26 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "n8n.execution.id".to_string(),
                     OtlpAnyValue::String(exec_id.clone()),
                 );
+                if let Some(ref decision) = canary_decision {
+                    wh_attrs.insert(
+                        "n8n.canary.track".to_string(),
+                        OtlpAnyValue::String(decision.track.as_str().to_string()),
+                    );
+                    wh_attrs.insert(
+                        "n8n.workflow.version".to_string(),
+                        OtlpAnyValue::Int(decision.version as i64),
+                    );
+                    wh_attrs.insert(
+                        "n8n.canary.bucket".to_string(),
+                        OtlpAnyValue::Int(i64::from(decision.bucket)),
+                    );
+                    if let Some(ref co) = canary_outcome {
+                        wh_attrs.insert(
+                            "n8n.canary.auto_rolled_back".to_string(),
+                            OtlpAnyValue::Bool(co.auto_rolled_back),
+                        );
+                    }
+                }
                 state.trace_collector.record_span(
                     OtlpSpan {
                         trace_id: webhook_span_ctx.trace_id.clone(),

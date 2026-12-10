@@ -410,7 +410,15 @@ pub fn execute_http_request_with_policy(
     spec: &HttpRequestSpec,
     policy: &HttpSecurityPolicy,
 ) -> Result<HttpResponse, EngineError> {
-    execute_http_request_bytes_with_policy(spec, spec.body.as_deref().map(str::as_bytes), policy)
+    if let Some(ref raw) = spec.body {
+        return execute_http_request_bytes_with_policy(spec, Some(raw.as_bytes()), policy);
+    }
+    if let Some(ref val) = spec.body_json {
+        let serialized = serde_json::to_vec(val)
+            .map_err(|e| EngineError::Http(format!("failed serializing body_json: {e}")))?;
+        return execute_http_request_bytes_with_policy(spec, Some(&serialized), policy);
+    }
+    execute_http_request_bytes_with_policy(spec, None, policy)
 }
 
 /// Executes an HTTP/1.1 request over `TcpStream` with an optional raw binary request body

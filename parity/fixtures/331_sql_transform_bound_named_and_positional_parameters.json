@@ -1,0 +1,75 @@
+{
+  "workflow": {
+    "name": "SqlTransform Named Params & Zero-Match Aggregate",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Sql",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT sku, price FROM items WHERE category = :cat AND price >= :minPrice ORDER BY price DESC",
+          "parameters": {
+            "cat": "hardware",
+            "minPrice": 50
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "ZeroMatches",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT COUNT(*) AS cnt FROM items WHERE price > :impossible",
+          "parameters": {
+            "impossible": 999999
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Sql",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "ZeroMatches",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    { "sku": "KBD-1", "category": "hardware", "price": 120 },
+    { "sku": "PAD-1", "category": "hardware", "price": 20 },
+    { "sku": "APP-1", "category": "software", "price": 200 },
+    { "sku": "MON-1", "category": "hardware", "price": 300 }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Sql": [
+        [
+          { "sku": "MON-1", "price": 300 },
+          { "sku": "KBD-1", "price": 120 }
+        ]
+      ],
+      "ZeroMatches": [
+        [
+          { "cnt": 0 }
+        ]
+      ]
+    }
+  }
+}

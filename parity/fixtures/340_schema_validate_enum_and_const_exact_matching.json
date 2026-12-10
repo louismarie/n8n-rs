@@ -1,0 +1,130 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Enum & Const",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "type": "object",
+            "required": [
+              "env",
+              "schemaVersion"
+            ],
+            "properties": {
+              "env": {
+                "enum": [
+                  "dev",
+                  "staging",
+                  "prod"
+                ]
+              },
+              "schemaVersion": {
+                "const": 2
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "env": "prod",
+      "schemaVersion": 2
+    },
+    {
+      "env": "qa",
+      "schemaVersion": 1
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "env": "prod",
+            "schemaVersion": 2
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "env": "qa",
+              "schemaVersion": 1
+            },
+            "valid": false,
+            "errorCount": 2,
+            "errors": [
+              {
+                "instancePath": "/env",
+                "schemaPath": "#/properties/env/enum",
+                "keyword": "enum",
+                "message": "value \"qa\" is not one of the allowed enum values"
+              },
+              {
+                "instancePath": "/schemaVersion",
+                "schemaPath": "#/properties/schemaVersion/const",
+                "keyword": "const",
+                "message": "value must equal constant 2"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

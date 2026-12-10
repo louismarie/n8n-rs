@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "min_samples_guard_healthy_canary"
+  }
+}

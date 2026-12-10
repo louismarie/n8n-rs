@@ -1,0 +1,42 @@
+{
+  "workflow": {
+    "name": "SqlTransform Block LOAD_EXTENSION",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Sql",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT load_extension('/tmp/malicious.so') AS pwn FROM items"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Sql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1
+    }
+  ],
+  "expected": {
+    "expect_error_contains": "forbidden SQL keyword 'LOAD_EXTENSION'"
+  }
+}

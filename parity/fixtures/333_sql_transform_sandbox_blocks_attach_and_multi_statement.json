@@ -1,0 +1,42 @@
+{
+  "workflow": {
+    "name": "SqlTransform Block ATTACH",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Sql",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT * FROM items; ATTACH DATABASE '/tmp/escape.db' AS pwn"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Sql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1
+    }
+  ],
+  "expected": {
+    "expect_error_contains": "multi-statement SQL blocked"
+  }
+}

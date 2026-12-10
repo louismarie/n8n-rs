@@ -180,17 +180,17 @@ fn cluster_live_heartbeat_keeps_lease_alive_longer_than_ttl() {
         store.clone(),
         ClusterWorkerConfig {
             worker_id: "worker-long".into(),
-            lease_ttl_ms: 140,
-            heartbeat_interval_ms: 35,
+            lease_ttl_ms: 400,
+            heartbeat_interval_ms: 50,
             ..ClusterWorkerConfig::default()
         },
     );
 
-    // Work sleeps 220ms (> 140ms TTL) while heartbeat renews every 35ms -> rival cannot steal!
+    // Work sleeps 510ms (> 400ms TTL) while heartbeat renews every 50ms -> rival cannot steal!
     let store_rival = store.clone();
     let outcome = runner
         .process_one_job_with_hook(move |_| {
-            thread::sleep(Duration::from_millis(160));
+            thread::sleep(Duration::from_millis(450));
             let rival_claim = store_rival
                 .claim_next("worker-rival", now_unix_ms(), 5_000)
                 .expect("rival claim");

@@ -1,0 +1,124 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Type Required Properties",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "type": "object",
+            "required": [
+              "email",
+              "qty"
+            ],
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "qty": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "email": "ada@example.test",
+      "qty": 3
+    },
+    {
+      "qty": "three"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "email": "ada@example.test",
+            "qty": 3
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "qty": "three"
+            },
+            "valid": false,
+            "errorCount": 2,
+            "errors": [
+              {
+                "instancePath": "/email",
+                "schemaPath": "#/required",
+                "keyword": "required",
+                "message": "missing required property 'email'"
+              },
+              {
+                "instancePath": "/qty",
+                "schemaPath": "#/properties/qty/type",
+                "keyword": "type",
+                "message": "expected type integer, got 'string'"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

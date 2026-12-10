@@ -1,0 +1,75 @@
+{
+  "workflow": {
+    "name": "SqlTransform Safe Literals vs Blocked PRAGMA",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "SafeQuery",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT REPLACE(code, '-', '_') AS normCode, 'ATTACH PRAGMA LOAD_EXTENSION' AS literalNote FROM items"
+        }
+      },
+      {
+        "id": "3",
+        "name": "BadPragma",
+        "type": "n8n-nodes-base.sqlTransform",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "query": "PRAGMA table_info(items)"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "SafeQuery",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "SafeQuery": {
+        "main": [
+          [
+            {
+              "node": "BadPragma",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "code": "ab-cd"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SafeQuery": [
+        [
+          {
+            "normCode": "ab_cd",
+            "literalNote": "ATTACH PRAGMA LOAD_EXTENSION"
+          }
+        ]
+      ]
+    },
+    "errors_count": 1,
+    "error_substrings": [
+      "PRAGMA"
+    ]
+  }
+}

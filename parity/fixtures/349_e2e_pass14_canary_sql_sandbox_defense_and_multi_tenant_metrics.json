@@ -1,0 +1,5 @@
+{
+  "pass14_e2e_scenario": {
+    "mode": "multi_tenant_canary_sandbox_metrics"
+  }
+}

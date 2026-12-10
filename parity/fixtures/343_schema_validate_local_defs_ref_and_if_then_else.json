@@ -1,0 +1,145 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Defs Ref Conditional",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "$defs": {
+              "nonEmpty": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "type": "object",
+            "required": [
+              "country"
+            ],
+            "properties": {
+              "country": {
+                "$ref": "#/$defs/nonEmpty"
+              }
+            },
+            "if": {
+              "properties": {
+                "country": {
+                  "const": "FR"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "vatId"
+              ]
+            },
+            "else": {
+              "required": [
+                "taxCode"
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "country": "FR",
+      "vatId": "FR123"
+    },
+    {
+      "country": "US",
+      "taxCode": "EIN-9"
+    },
+    {
+      "country": "FR"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "country": "FR",
+            "vatId": "FR123"
+          },
+          {
+            "country": "US",
+            "taxCode": "EIN-9"
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "country": "FR"
+            },
+            "valid": false,
+            "errorCount": 1,
+            "errors": [
+              {
+                "instancePath": "/vatId",
+                "schemaPath": "#/then/required",
+                "keyword": "required",
+                "message": "missing required property 'vatId'"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

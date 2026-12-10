@@ -1,0 +1,5 @@
+{
+  "pass14_e2e_scenario": {
+    "mode": "live_canary_schema_sql_promote"
+  }
+}

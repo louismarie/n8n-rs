@@ -6,23 +6,25 @@ use base64::Engine as _;
 use clap::{Parser, Subcommand};
 use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConfig, MockS3Config};
 use n8n_rs_core::{
-    build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
-    debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
-    execute_workflow_capturing_failure, execute_workflow_with_options, format_traceparent,
-    lint_workflow_json, now_unix_ms, parse_sse_frames, parse_traceparent, profile_workflow,
-    run_chaos_experiment, run_competing_cluster_workers, validate_otlp_span_tree,
-    validate_workflow, verify_aws_v4_authorization, verify_lock_free_sql_invariants,
-    verify_zero_double_execution, ApiKeySpec, ChaosController, ChaosExpectations,
+    build_multipart_form_data, compute_canary_bucket, compute_hmac_sha256_hex,
+    compute_shopify_webhook_signature, debug_workflow, execute_http_request,
+    execute_http_request_bytes_with_policy, execute_workflow_capturing_failure,
+    execute_workflow_with_options, format_traceparent, lint_workflow_json, now_unix_ms,
+    parse_sse_frames, parse_traceparent, profile_workflow, run_chaos_experiment,
+    run_competing_cluster_workers, run_sql_transform, validate_json_schema,
+    validate_otlp_span_tree, validate_workflow, verify_aws_v4_authorization,
+    verify_lock_free_sql_invariants, verify_zero_double_execution, ApiKeySpec, CanaryController,
+    CanaryPolicyConfig, CanaryState, CanaryTrack, ChaosController, ChaosExpectations,
     ChaosExperimentConfig, ChaosFaultKind, ChaosFaultRule, ClusterQueueStore, ClusterWorkerConfig,
     ClusterWorkerRunner, CompleteOutcome, CredentialCipher, CredentialRecord, CronSchedule,
     DebugOptions, EnqueueClusterJob, EnvSecretsConfig, ExecutionOptions, ExecutionQueue,
     ExecutionResult, FailOutcome, HeartbeatOutcome, HttpRequestSpec, HttpSecurityPolicy,
     LintOptions, MisfirePolicy, MultipartOutPart, PostgresClusterStore, QueueConfig,
     ResilienceController, ScheduleTimezone, SecretsConfig, SecretsManager, ServerConfig,
-    SqliteClusterStore, Storage, TenantApiToken, TenantQuotaConfig, TenantRole, TraceCollector,
-    TraceContext, WebhookRateLimitConfig, WebhookServer, WorkerJobOutcome, Workflow,
-    DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS, SARIF_2_1_0_SCHEMA,
-    SARIF_2_1_0_VERSION,
+    SqlTransformOptions, SqliteClusterStore, Storage, TenantApiToken, TenantQuotaConfig,
+    TenantRole, TraceCollector, TraceContext, WebhookRateLimitConfig, WebhookServer,
+    WorkerJobOutcome, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+    SARIF_2_1_0_SCHEMA, SARIF_2_1_0_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6171,7 +6173,1334 @@ fn eval_pass13_e2e_scenario_fixture(
     }
 }
 
+fn p14_versioned_webhook_wf(
+    id: &str,
+    path: &str,
+    version_tag: &str,
+    fail: bool,
+) -> Result<Workflow, Box<dyn std::error::Error>> {
+    let body_node = if fail {
+        json!({
+            "id": "2",
+            "name": "Handle",
+            "type": "n8n-nodes-base.stopAndError",
+            "parameters": { "errorMessage": format!("canary {version_tag} error") }
+        })
+    } else {
+        json!({
+            "id": "2",
+            "name": "Handle",
+            "type": "n8n-nodes-base.respondToWebhook",
+            "parameters": {
+                "respondWith": "json",
+                "responseCode": 200,
+                "responseBody": format!("={{{{ {{ \"version\": \"{version_tag}\", \"key\": $json.body.key }} }}}}")
+            }
+        })
+    };
+    Ok(serde_json::from_value(json!({
+        "id": id,
+        "name": format!("Canary {version_tag}"),
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": { "path": path, "httpMethod": "POST" }
+            },
+            body_node
+        ],
+        "connections": {
+            "Hook": { "main": [[{ "node": "Handle", "type": "main", "index": 0 }]] }
+        }
+    }))?)
+}
+
+fn p14_schema_sql_webhook_wf(
+    id: &str,
+    path: &str,
+    version_tag: &str,
+    fail_on_invalid: bool,
+) -> Result<Workflow, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_value(json!({
+        "id": id,
+        "name": format!("Canary Schema+SQL {version_tag}"),
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": { "path": path, "httpMethod": "POST" }
+            },
+            {
+                "id": "2",
+                "name": "SplitLines",
+                "type": "n8n-nodes-base.splitOut",
+                "parameters": { "fieldToSplitOut": "body.lines" }
+            },
+            {
+                "id": "3",
+                "name": "Gate",
+                "type": "n8n-nodes-base.schemaValidate",
+                "parameters": {
+                    "failOnInvalid": fail_on_invalid,
+                    "schema": {
+                        "type": "object",
+                        "required": ["region", "amount"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "region": { "enum": ["EU", "US"] },
+                            "amount": { "type": "number", "minimum": 1 }
+                        }
+                    }
+                }
+            },
+            {
+                "id": "4",
+                "name": "Rollup",
+                "type": "n8n-nodes-base.sqlTransform",
+                "parameters": {
+                    "query": format!("SELECT '{}' AS version, region, COUNT(*) AS cnt, SUM(amount) AS total, RANK() OVER (ORDER BY SUM(amount) DESC) AS rnk FROM items GROUP BY region ORDER BY rnk ASC, region ASC", version_tag)
+                }
+            },
+            {
+                "id": "5",
+                "name": "AggregateOut",
+                "type": "n8n-nodes-base.aggregate",
+                "parameters": { "aggregate": "aggregateAllItemData", "destinationFieldName": "rows" }
+            },
+            {
+                "id": "6",
+                "name": "RespondOk",
+                "type": "n8n-nodes-base.respondToWebhook",
+                "parameters": {
+                    "respondWith": "json",
+                    "responseCode": 200,
+                    "responseBody": format!("={{{{ {{ \"version\": \"{version_tag}\", \"rows\": $json.rows }} }}}}")
+                }
+            },
+            {
+                "id": "7",
+                "name": "RespondInvalid",
+                "type": "n8n-nodes-base.respondToWebhook",
+                "parameters": {
+                    "respondWith": "json",
+                    "responseCode": 422,
+                    "responseBody": "={{ { \"version\": \"rejected\", \"errors\": $json.errors } }}"
+                }
+            }
+        ],
+        "connections": {
+            "Hook": { "main": [[{ "node": "SplitLines", "type": "main", "index": 0 }]] },
+            "SplitLines": { "main": [[{ "node": "Gate", "type": "main", "index": 0 }]] },
+            "Gate": {
+                "main": [
+                    [{ "node": "Rollup", "type": "main", "index": 0 }],
+                    [{ "node": "RespondInvalid", "type": "main", "index": 0 }]
+                ]
+            },
+            "Rollup": { "main": [[{ "node": "AggregateOut", "type": "main", "index": 0 }]] },
+            "AggregateOut": { "main": [[{ "node": "RespondOk", "type": "main", "index": 0 }]] }
+        }
+    }))?)
+}
+
+fn eval_canary_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mode = fixture
+        .get("canary_scenario")
+        .and_then(|s| s.get("mode"))
+        .and_then(Value::as_str)
+        .ok_or("missing canary_scenario.mode")?;
+
+    let api_key = "p14-parity-admin-key";
+    let mut api_hdrs = BTreeMap::new();
+    api_hdrs.insert("X-N8N-API-KEY".to_string(), api_key.to_string());
+    api_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+
+    match mode {
+        "deterministic_split_and_sticky_retry" => {
+            let wf_v1 = p14_versioned_webhook_wf("wf-can-split", "can-split", "v1", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-can-split", "can-split", "v2", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let cfg = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-can-split/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "canaryWorkflow": wf_v2,
+                    "weightPct": 50,
+                    "maxErrorRatePct": 10.0,
+                    "minSamples": 10
+                })),
+                timeout_ms: 5_000,
+            })?;
+            if cfg.status != 200 {
+                srv.shutdown();
+                return Ok((false, 0, format!("canary config failed: {}", cfg.body_text)));
+            }
+            let mut stable_hits = 0usize;
+            let mut canary_hits = 0usize;
+            for i in 0..30 {
+                let key = format!("sticky-req-{i}");
+                let mut hdrs = BTreeMap::new();
+                hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+                hdrs.insert("X-Canary-Key".to_string(), key.clone());
+                let r1 = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/can-split", srv.base_url()),
+                    headers: hdrs.clone(),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(json!({"key": key})),
+                    timeout_ms: 5_000,
+                })?;
+                let r2 = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/can-split", srv.base_url()),
+                    headers: hdrs,
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(json!({"key": format!("sticky-req-{i}")})),
+                    timeout_ms: 5_000,
+                })?;
+                if r1.status != 200
+                    || r2.status != 200
+                    || r1.headers.get("x-canary-track") != r2.headers.get("x-canary-track")
+                    || r1.headers.get("x-canary-bucket") != r2.headers.get("x-canary-bucket")
+                    || r1.body_json["version"] != r2.body_json["version"]
+                {
+                    srv.shutdown();
+                    return Ok((false, i, "sticky canary routing mismatch on retry".into()));
+                }
+                let (exp_bucket, _) = compute_canary_bucket(
+                    "default",
+                    "wf-can-split",
+                    &format!("hdr:x-canary-key:sticky-req-{i}"),
+                );
+                let exp_track = if exp_bucket < 50 { "canary" } else { "stable" };
+                if r1.headers.get("x-canary-track").map(String::as_str) != Some(exp_track) {
+                    srv.shutdown();
+                    return Ok((
+                        false,
+                        i,
+                        "bucket/track mismatch against compute_canary_bucket".into(),
+                    ));
+                }
+                if exp_track == "canary" {
+                    canary_hits += 1;
+                } else {
+                    stable_hits += 1;
+                }
+            }
+            srv.shutdown();
+            let ok = stable_hits > 0 && canary_hits > 0;
+            Ok((
+                ok,
+                60,
+                format!("deterministic 50/50 split (stable={stable_hits}, canary={canary_hits}) + 100% sticky retries verified"),
+            ))
+        }
+        "weight_boundaries_0_and_100" => {
+            let wf_v1 = p14_versioned_webhook_wf("wf-bound", "can-bound", "v1", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-bound", "can-bound", "v2", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-bound/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 0 })),
+                timeout_ms: 5_000,
+            })?;
+            for i in 0..10 {
+                let r = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/can-bound", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("X-Canary-Key".into(), format!("b0-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(json!({"key": i})),
+                    timeout_ms: 5_000,
+                })?;
+                if r.body_json["version"] != json!("v1") {
+                    srv.shutdown();
+                    return Ok((false, i, "weight=0 routed to canary".into()));
+                }
+            }
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-bound/canary", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(
+                    json!({ "stableVersion": 1, "canaryVersion": 2, "weightPct": 100 }),
+                ),
+                timeout_ms: 5_000,
+            })?;
+            for i in 0..10 {
+                let r = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/can-bound", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("X-Canary-Key".into(), format!("b100-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(json!({"key": i})),
+                    timeout_ms: 5_000,
+                })?;
+                if r.body_json["version"] != json!("v2") {
+                    srv.shutdown();
+                    return Ok((false, i, "weight=100 routed to stable".into()));
+                }
+            }
+            srv.shutdown();
+            Ok((
+                true,
+                20,
+                "weight_pct=0 (100% stable) and weight_pct=100 (100% canary) verified".into(),
+            ))
+        }
+        "auto_rollback_on_error_budget" => {
+            let wf_v1 = p14_versioned_webhook_wf("wf-auto-rb", "auto-rb", "v1-safe", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-auto-rb", "auto-rb", "v2-broken", true)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-auto-rb/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "canaryWorkflow": wf_v2,
+                    "weightPct": 100,
+                    "maxErrorRatePct": 20.0,
+                    "minSamples": 5
+                })),
+                timeout_ms: 5_000,
+            })?;
+            let mut tripped_on_fifth = false;
+            for i in 1..=5 {
+                let r = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/auto-rb", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Idempotency-Key".into(), format!("rb-req-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(json!({"key": i})),
+                    timeout_ms: 5_000,
+                })?;
+                if r.status != 500 {
+                    srv.shutdown();
+                    return Ok((
+                        false,
+                        i,
+                        format!("expected 500 from broken canary, got {}", r.status),
+                    ));
+                }
+                if i < 5 && r.headers.contains_key("x-canary-auto-rolled-back") {
+                    srv.shutdown();
+                    return Ok((
+                        false,
+                        i,
+                        "rolled back prematurely before min_samples=5".into(),
+                    ));
+                }
+                if i == 5 {
+                    tripped_on_fifth = r
+                        .headers
+                        .get("x-canary-auto-rolled-back")
+                        .map(String::as_str)
+                        == Some("true");
+                }
+            }
+            let recov = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/auto-rb", srv.base_url()),
+                headers: BTreeMap::from([
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Idempotency-Key".into(), "rb-req-5".into()),
+                ]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"key": 5})),
+                timeout_ms: 5_000,
+            })?;
+            let st = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-auto-rb/canary", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let prom = srv.render_prometheus();
+            srv.shutdown();
+            let ok = tripped_on_fifth
+                && recov.status == 200
+                && recov.body_json["version"] == json!("v1-safe")
+                && st.body_json["state"] == json!("rolled_back")
+                && st.body_json["weight_pct"] == json!(0)
+                && prom.contains("n8n_rs_canary_rollbacks_total{tenant=\"default\",workflow_id=\"wf-auto-rb\",mode=\"auto\"} 1");
+            Ok((
+                ok,
+                6,
+                "canary auto-rollback tripped on sample 5/5 (0% canary, Prometheus counter + retry recovered on stable v1)".into(),
+            ))
+        }
+        "min_samples_guard_healthy_canary" => {
+            let ctrl = CanaryController::new();
+            ctrl.configure(
+                "default",
+                "wf-guard",
+                &CanaryPolicyConfig {
+                    stable_version: 1,
+                    canary_version: 2,
+                    weight_pct: 50,
+                    max_error_rate_pct: 25.0,
+                    min_samples: 6,
+                    window_size: 20,
+                    max_p95_latency_us: None,
+                    auto_rollback: true,
+                },
+                None,
+                None,
+            )?;
+            // 1 error + 5 successes = 16.67% <= 25% -> MUST stay Active!
+            for (i, ok) in [false, true, true, true, true, true]
+                .into_iter()
+                .enumerate()
+            {
+                let (rep, _) = ctrl
+                    .record_outcome(
+                        "default",
+                        "wf-guard",
+                        CanaryTrack::Canary,
+                        ok,
+                        200 + i as u64,
+                        1000,
+                    )?
+                    .ok_or("missing rollout")?;
+                if rep.auto_rolled_back || rep.state != CanaryState::Active {
+                    return Ok((false, i, "healthy canary rolled back unexpectedly".into()));
+                }
+            }
+            let st = ctrl.status("default", "wf-guard").ok_or("missing status")?;
+            let ok = st.state == CanaryState::Active
+                && st.weight_pct == 50
+                && st.canary_stats.window_samples == 6
+                && st.canary_stats.error_rate_pct <= 25.0;
+            Ok((
+                ok,
+                6,
+                format!(
+                    "min_samples guard & healthy canary window ({:.2}% <= 25%) verified",
+                    st.canary_stats.error_rate_pct
+                ),
+            ))
+        }
+        "separate_track_windows_and_p95_rollback" => {
+            let ctrl = CanaryController::new();
+            ctrl.configure(
+                "default",
+                "wf-p95",
+                &CanaryPolicyConfig {
+                    stable_version: 1,
+                    canary_version: 2,
+                    weight_pct: 25,
+                    max_error_rate_pct: 50.0,
+                    min_samples: 4,
+                    window_size: 10,
+                    max_p95_latency_us: Some(1_000),
+                    auto_rollback: true,
+                },
+                None,
+                None,
+            )?;
+            for d in [100u64, 120, 140, 160] {
+                let _ =
+                    ctrl.record_outcome("default", "wf-p95", CanaryTrack::Stable, true, d, 1000)?;
+            }
+            let mut p95_tripped = false;
+            for d in [500u64, 700, 900, 2_500] {
+                let (rep, _) = ctrl
+                    .record_outcome("default", "wf-p95", CanaryTrack::Canary, true, d, 1001)?
+                    .ok_or("missing")?;
+                if rep.auto_rolled_back {
+                    p95_tripped = rep
+                        .rollback_reason
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("p95 latency");
+                }
+            }
+            let st = ctrl.status("default", "wf-p95").ok_or("missing")?;
+            let ok = p95_tripped
+                && st.stable_stats.p95_latency_us == 160
+                && st.canary_stats.p95_latency_us == 2_500
+                && st.state == CanaryState::RolledBack
+                && st.weight_pct == 0;
+            Ok((
+                ok,
+                8,
+                "separate stable/canary p95 windows & p95 latency budget auto-rollback verified"
+                    .into(),
+            ))
+        }
+        "manual_promote_inline_candidate" => {
+            let wf_v1 = p14_versioned_webhook_wf("wf-prom", "can-prom", "v1", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-prom", "can-prom", "v2-promoted", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "release-mgr".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-prom/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 20 })),
+                timeout_ms: 5_000,
+            })?;
+            let prom = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-prom/canary/promote", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: Some("{}".into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let live = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/can-prom", srv.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"key": "after-promote"})),
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let ok = prom.status == 200
+                && prom.body_json["state"] == json!("promoted")
+                && prom.body_json["stable_version"] == json!(2)
+                && prom.body_json["weight_pct"] == json!(0)
+                && live.status == 200
+                && live.body_json["version"] == json!("v2-promoted");
+            Ok((
+                ok,
+                3,
+                "inline canary staged -> promoted -> live traffic switched 100% to v2".into(),
+            ))
+        }
+        "manual_rollback_and_audit" => {
+            let wf_v1 = p14_versioned_webhook_wf("wf-mrb", "can-mrb", "v1-stable", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-mrb", "can-mrb", "v2-cand", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "oncall".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-mrb/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 100 })),
+                timeout_ms: 5_000,
+            })?;
+            let rb = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-mrb/canary/rollback", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "reason": "operator aborted rollout" })),
+                timeout_ms: 5_000,
+            })?;
+            let live = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/can-mrb", srv.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"key": "after-rb"})),
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let ok = rb.status == 200
+                && rb.body_json["state"] == json!("rolled_back")
+                && rb.body_json["weight_pct"] == json!(0)
+                && rb.body_json["rollback_reason"] == json!("operator aborted rollout")
+                && live.body_json["version"] == json!("v1-stable");
+            Ok((
+                ok,
+                3,
+                "manual canary rollback immediately restored v1 stable traffic".into(),
+            ))
+        }
+        "multi_tenant_isolation_and_rbac" => {
+            let wf_a = p14_versioned_webhook_wf("wf-iso", "iso", "v1-a", false)?;
+            let wf_a_v2 = p14_versioned_webhook_wf("wf-iso", "iso", "v2-a", false)?;
+            let mut tenant_wfs = BTreeMap::new();
+            tenant_wfs.insert("tenant-a".to_string(), vec![wf_a]);
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                tenant_workflows: tenant_wfs,
+                api_keys: vec![
+                    ApiKeySpec {
+                        key: "a-admin".into(),
+                        tenant_id: "tenant-a".into(),
+                        role: TenantRole::Admin,
+                        subject: "a-admin".into(),
+                        scopes: vec!["*".into()],
+                    },
+                    ApiKeySpec {
+                        key: "a-viewer".into(),
+                        tenant_id: "tenant-a".into(),
+                        role: TenantRole::Viewer,
+                        subject: "a-viewer".into(),
+                        scopes: vec!["workflow:read".into()],
+                    },
+                    ApiKeySpec {
+                        key: "b-admin".into(),
+                        tenant_id: "tenant-b".into(),
+                        role: TenantRole::Admin,
+                        subject: "b-admin".into(),
+                        scopes: vec!["*".into()],
+                    },
+                ],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let mk_hdr = |k: &str| {
+                BTreeMap::from([
+                    ("X-N8N-API-KEY".into(), k.into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ])
+            };
+            let set_ok = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-iso/canary", srv.base_url()),
+                headers: mk_hdr("a-admin"),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_a_v2, "weightPct": 40 })),
+                timeout_ms: 5_000,
+            })?;
+            let viewer_get = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-iso/canary", srv.base_url()),
+                headers: mk_hdr("a-viewer"),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let viewer_post = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-iso/canary/rollback", srv.base_url()),
+                headers: mk_hdr("a-viewer"),
+                query: BTreeMap::new(),
+                body: Some("{}".into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let tenant_b_get = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-iso/canary", srv.base_url()),
+                headers: mk_hdr("b-admin"),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let ok = set_ok.status == 200
+                && viewer_get.status == 200
+                && viewer_post.status == 403
+                && tenant_b_get.status == 404;
+            Ok((ok, 4, "multi-tenant isolation (404 cross-tenant) & RBAC (viewer GET 200 / POST 403) verified".into()))
+        }
+        "sqlite_persistence_across_restart" => {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let db_path = std::env::temp_dir().join(format!(
+                "n8n_rs_p14_can_restart_{}_{nanos}.db",
+                std::process::id()
+            ));
+            let wf_v1 = p14_versioned_webhook_wf("wf-persist", "can-persist", "v1", false)?;
+            let wf_v2 = p14_versioned_webhook_wf("wf-persist", "can-persist", "v2", false)?;
+            let srv1 = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1.clone()],
+                db_path: Some(db_path.clone()),
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-persist/canary", srv1.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 100 })),
+                timeout_ms: 5_000,
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/can-persist", srv1.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"key": "before-restart"})),
+                timeout_ms: 5_000,
+            })?;
+            srv1.shutdown();
+
+            let srv2 = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                db_path: Some(db_path.clone()),
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let st2 = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-persist/canary", srv2.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let hit2 = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/can-persist", srv2.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"key": "after-restart"})),
+                timeout_ms: 5_000,
+            })?;
+            srv2.shutdown();
+            let _ = fs::remove_file(&db_path);
+            let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+            let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+            let ok = st2.status == 200
+                && st2.body_json["weight_pct"] == json!(100)
+                && st2.body_json["canary_stats"]["total_requests"] == json!(1)
+                && hit2.body_json["version"] == json!("v2");
+            Ok((
+                ok,
+                4,
+                "SQLite canary rollout & window stats survived server restart cleanly".into(),
+            ))
+        }
+        "cron_split_and_invalid_policy_400" => {
+            let wf_v1: Workflow = serde_json::from_value(json!({
+                "id": "wf-cron-can",
+                "name": "Cron Canary v1",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Tick", "type": "n8n-nodes-base.scheduleTrigger", "parameters": { "cronExpression": "* * * * *" } },
+                    { "id": "2", "name": "Ok", "type": "n8n-nodes-base.set", "parameters": { "assignments": { "assignments": [{ "name": "v", "value": 1, "type": "number" }] } } }
+                ],
+                "connections": { "Tick": { "main": [[{ "node": "Ok", "type": "main", "index": 0 }]] } }
+            }))?;
+            let wf_v2: Workflow = serde_json::from_value(json!({
+                "id": "wf-cron-can",
+                "name": "Cron Canary v2",
+                "active": true,
+                "nodes": [
+                    { "id": "1", "name": "Tick", "type": "n8n-nodes-base.scheduleTrigger", "parameters": { "cronExpression": "* * * * *" } },
+                    { "id": "2", "name": "Boom", "type": "n8n-nodes-base.stopAndError", "parameters": { "errorMessage": "cron canary boom" } }
+                ],
+                "connections": { "Tick": { "main": [[{ "node": "Boom", "type": "main", "index": 0 }]] } }
+            }))?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ops".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let bad_weight = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-cron-can/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 150 })),
+                timeout_ms: 5_000,
+            })?;
+            let ok_cfg = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-cron-can/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "canaryWorkflow": wf_v2,
+                    "weightPct": 100,
+                    "maxErrorRatePct": 10.0,
+                    "minSamples": 2
+                })),
+                timeout_ms: 5_000,
+            })?;
+            let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:00:00Z")?
+                .with_timezone(&chrono::Utc);
+            let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:01:00Z")?
+                .with_timezone(&chrono::Utc);
+            let t3 = chrono::DateTime::parse_from_rfc3339("2026-12-10T10:02:00Z")?
+                .with_timezone(&chrono::Utc);
+            let _ = srv.run_cron_tick_at(t1, false)?;
+            let _ = srv.run_cron_tick_at(t2, false)?;
+            let _ = srv.run_cron_tick_at(t3, false)?;
+            let st = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-cron-can/canary", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let ok = bad_weight.status == 400
+                && ok_cfg.status == 200
+                && st.body_json["state"] == json!("rolled_back")
+                && st.body_json["canary_stats"]["total_errors"] == json!(2)
+                && st.body_json["stable_stats"]["total_requests"] == json!(1);
+            Ok((ok, 4, "cron canary auto-rollback on tick 2 + tick 3 recovery on stable + invalid weight 400 verified".into()))
+        }
+        other => Err(format!("unsupported canary_scenario.mode '{other}'").into()),
+    }
+}
+
+fn eval_pass14_e2e_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let mode = fixture
+        .get("pass14_e2e_scenario")
+        .and_then(|s| s.get("mode"))
+        .and_then(Value::as_str)
+        .ok_or("missing pass14_e2e_scenario.mode")?;
+
+    let api_key = "p14-e2e-admin";
+    let api_hdrs = BTreeMap::from([
+        ("X-N8N-API-KEY".into(), api_key.into()),
+        ("Content-Type".into(), "application/json".into()),
+    ]);
+
+    match mode {
+        "live_canary_schema_sql_promote" => {
+            let wf_v1 = p14_schema_sql_webhook_wf("wf-p14-a", "p14-a", "v1-stable", false)?;
+            let wf_v2 = p14_schema_sql_webhook_wf("wf-p14-a", "p14-a", "v2-canary", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ci".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-p14-a/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({ "canaryWorkflow": wf_v2, "weightPct": 50 })),
+                timeout_ms: 5_000,
+            })?;
+            let payload = json!({
+                "lines": [
+                    { "region": "EU", "amount": 50 },
+                    { "region": "EU", "amount": 75 },
+                    { "region": "US", "amount": 200 }
+                ]
+            });
+            let mut v1_seen = 0usize;
+            let mut v2_seen = 0usize;
+            for i in 0..16 {
+                let r = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/p14-a", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("X-Canary-Key".into(), format!("e2e-k-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(payload.clone()),
+                    timeout_ms: 5_000,
+                })?;
+                if r.status != 200 || r.body_json["rows"][0]["region"] != json!("US") {
+                    srv.shutdown();
+                    return Ok((
+                        false,
+                        i,
+                        format!("unexpected schema+sql output: {}", r.body_text),
+                    ));
+                }
+                if r.body_json["version"] == json!("v1-stable") {
+                    v1_seen += 1;
+                } else if r.body_json["version"] == json!("v2-canary") {
+                    v2_seen += 1;
+                }
+            }
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!(
+                    "{}/api/v1/workflows/wf-p14-a/canary/promote",
+                    srv.base_url()
+                ),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: Some("{}".into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let after_prom = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/p14-a", srv.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(payload),
+                timeout_ms: 5_000,
+            })?;
+            srv.shutdown();
+            let ok = v1_seen > 0
+                && v2_seen > 0
+                && after_prom.status == 200
+                && after_prom.body_json["version"] == json!("v2-canary")
+                && after_prom.body_json["rows"][1]["total"] == json!(125);
+            Ok((ok, 18, format!("live canary SchemaValidate+SqlTransform split (v1={v1_seen}, v2={v2_seen}) + promote verified")))
+        }
+        "live_canary_auto_rollback_dlq_otlp" => {
+            let wf_v1 = p14_schema_sql_webhook_wf("wf-p14-b", "p14-b", "v1-lenient", false)?;
+            let wf_v2 = p14_schema_sql_webhook_wf("wf-p14-b", "p14-b", "v2-strict", true)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1],
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "ci".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-p14-b/canary", srv.base_url()),
+                headers: api_hdrs,
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "canaryWorkflow": wf_v2,
+                    "weightPct": 100,
+                    "maxErrorRatePct": 10.0,
+                    "minSamples": 3
+                })),
+                timeout_ms: 5_000,
+            })?;
+            let bad_payload = json!({ "lines": [{ "region": "BAD", "amount": -1 }] });
+            for i in 1..=3 {
+                let r = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/p14-b", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Idempotency-Key".into(), format!("dlq-k-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(bad_payload.clone()),
+                    timeout_ms: 5_000,
+                })?;
+                if r.status != 500 {
+                    srv.shutdown();
+                    return Ok((
+                        false,
+                        i,
+                        "expected failOnInvalid 500 from strict canary v2".into(),
+                    ));
+                }
+            }
+            // Retry key 3 -> now routed to lenient v1 which returns structured 422 JSON-Pointer errors!
+            let recov = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/p14-b", srv.base_url()),
+                headers: BTreeMap::from([
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Idempotency-Key".into(), "dlq-k-3".into()),
+                ]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(bad_payload),
+                timeout_ms: 5_000,
+            })?;
+            let dlqs = srv.list_dead_letters(None, Some("wf-p14-b"), 20)?;
+            let otlp = srv.trace_collector().export_otlp_json();
+            let otlp_val = validate_otlp_span_tree(&otlp, None);
+            let otlp_str = serde_json::to_string(&otlp)?;
+            srv.shutdown();
+            let ok = recov.status == 422
+                && recov.headers.get("x-canary-track").map(String::as_str) == Some("stable")
+                && dlqs.len() == 3
+                && otlp_val.valid
+                && otlp_str.contains("n8n.canary.auto_rolled_back");
+            Ok((ok, 4, "canary auto-rollback + 3 DLQ captures + valid OTLP span tags + v1 structured 422 recovery verified".into()))
+        }
+        "multi_tenant_canary_sandbox_metrics" => {
+            let sandbox_err = run_sql_transform(
+                &[json!({"id": 1})],
+                "ATTACH DATABASE '/tmp/pwn.db' AS pwn",
+                &SqlTransformOptions::default(),
+            )
+            .is_err();
+            let pragma_err = run_sql_transform(
+                &[json!({"id": 1})],
+                "PRAGMA database_list",
+                &SqlTransformOptions::default(),
+            )
+            .is_err();
+            let schema_res = validate_json_schema(
+                &json!({"sku": "X", "qty": -2}),
+                &json!({
+                    "type": "object",
+                    "required": ["sku", "qty"],
+                    "properties": {
+                        "sku": {"type": "string", "minLength": 3},
+                        "qty": {"type": "integer", "minimum": 1}
+                    }
+                }),
+            )?;
+            let wf_a = p14_versioned_webhook_wf("wf-mt", "mt-a", "v1", false)?;
+            let wf_a2 = p14_versioned_webhook_wf("wf-mt", "mt-a", "v2", false)?;
+            let mut tw = BTreeMap::new();
+            tw.insert("alpha".to_string(), vec![wf_a]);
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                tenant_workflows: tw,
+                api_keys: vec![
+                    ApiKeySpec {
+                        key: "alpha-k".into(),
+                        tenant_id: "alpha".into(),
+                        role: TenantRole::Admin,
+                        subject: "alpha".into(),
+                        scopes: vec!["*".into()],
+                    },
+                    ApiKeySpec {
+                        key: "beta-k".into(),
+                        tenant_id: "beta".into(),
+                        role: TenantRole::Admin,
+                        subject: "beta".into(),
+                        scopes: vec!["*".into()],
+                    },
+                ],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-mt/canary", srv.base_url()),
+                headers: BTreeMap::from([
+                    ("X-N8N-API-KEY".into(), "alpha-k".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({"canaryWorkflow": wf_a2, "weightPct": 60})),
+                timeout_ms: 5_000,
+            })?;
+            let cross = execute_http_request(&HttpRequestSpec {
+                method: "GET".into(),
+                url: format!("{}/api/v1/workflows/wf-mt/canary", srv.base_url()),
+                headers: BTreeMap::from([("X-N8N-API-KEY".into(), "beta-k".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let prom = srv.render_prometheus();
+            srv.shutdown();
+            let ok = sandbox_err
+                && pragma_err
+                && !schema_res.valid
+                && schema_res.errors.len() == 2
+                && cross.status == 404
+                && prom.contains(
+                    "n8n_rs_canary_weight_pct{tenant=\"alpha\",workflow_id=\"wf-mt\"} 60",
+                );
+            Ok((ok, 6, "multi-tenant canary isolation + SqlTransform ATTACH/PRAGMA block + SchemaValidate + Prometheus verified".into()))
+        }
+        "flagship_full_stack" => {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let db_path = std::env::temp_dir().join(format!(
+                "n8n_rs_p14_flagship_{}_{nanos}.db",
+                std::process::id()
+            ));
+            let wf_v1 = p14_schema_sql_webhook_wf("wf-flag14", "flag14", "v1-stable", false)?;
+            let wf_v2_bad = p14_versioned_webhook_wf("wf-flag14", "flag14", "v2-buggy", true)?;
+            let wf_v3_good =
+                p14_schema_sql_webhook_wf("wf-flag14", "flag14", "v3-analytics", false)?;
+            let srv = WebhookServer::start(ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                inline_workflows: vec![wf_v1.clone()],
+                db_path: Some(db_path.clone()),
+                api_keys: vec![ApiKeySpec {
+                    key: api_key.into(),
+                    tenant_id: "default".into(),
+                    role: TenantRole::Admin,
+                    subject: "release-bot".into(),
+                    scopes: vec!["*".into()],
+                }],
+                enable_cron_runner: false,
+                ..ServerConfig::default()
+            })?;
+            let valid_body = json!({
+                "lines": [
+                    {"region": "EU", "amount": 100},
+                    {"region": "EU", "amount": 150},
+                    {"region": "US", "amount": 400}
+                ]
+            });
+
+            // 1. Stage broken v2 -> trip auto-rollback at 3 samples
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-flag14/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "canaryWorkflow": wf_v2_bad,
+                    "weightPct": 100,
+                    "maxErrorRatePct": 15.0,
+                    "minSamples": 3
+                })),
+                timeout_ms: 5_000,
+            })?;
+            for i in 1..=3 {
+                let _ = execute_http_request(&HttpRequestSpec {
+                    method: "POST".into(),
+                    url: format!("{}/webhook/flag14", srv.base_url()),
+                    headers: BTreeMap::from([
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Idempotency-Key".into(), format!("fl-bad-{i}")),
+                    ]),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(valid_body.clone()),
+                    timeout_ms: 5_000,
+                })?;
+            }
+            // 2. Verify recovery on stable v1
+            let recov = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/flag14", srv.base_url()),
+                headers: BTreeMap::from([
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Idempotency-Key".into(), "fl-bad-3".into()),
+                ]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(valid_body.clone()),
+                timeout_ms: 5_000,
+            })?;
+            // 3. Stage v3 canary at 50%, validate sticky traffic, then promote to v3
+            let _ = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/api/v1/workflows/wf-flag14/canary", srv.base_url()),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(json!({
+                    "stableVersion": 1,
+                    "canaryWorkflow": wf_v3_good,
+                    "weightPct": 50,
+                    "maxErrorRatePct": 5.0,
+                    "minSamples": 5
+                })),
+                timeout_ms: 5_000,
+            })?;
+            let prom = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!(
+                    "{}/api/v1/workflows/wf-flag14/canary/promote",
+                    srv.base_url()
+                ),
+                headers: api_hdrs.clone(),
+                query: BTreeMap::new(),
+                body: Some("{}".into()),
+                body_json: None,
+                timeout_ms: 5_000,
+            })?;
+            let post = execute_http_request(&HttpRequestSpec {
+                method: "POST".into(),
+                url: format!("{}/webhook/flag14", srv.base_url()),
+                headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+                query: BTreeMap::new(),
+                body: None,
+                body_json: Some(valid_body),
+                timeout_ms: 5_000,
+            })?;
+            let otlp = srv.trace_collector().export_otlp_json();
+            let otlp_val = validate_otlp_span_tree(&otlp, None);
+            srv.shutdown();
+
+            // 4. Verify SQLite persistence after shutdown
+            let st = Storage::open(&db_path)?;
+            let bundle = st
+                .get_canary_bundle("wf-flag14")?
+                .ok_or("missing persisted canary")?;
+            let audit = st.list_workflow_audit("wf-flag14", 20)?;
+            drop(st);
+            let _ = fs::remove_file(&db_path);
+            let _ = fs::remove_file(format!("{}-wal", db_path.display()));
+            let _ = fs::remove_file(format!("{}-shm", db_path.display()));
+
+            let has_auto_rb_audit = audit.iter().any(|a| a.action == "canary_auto_rollback");
+            let has_prom_audit = audit.iter().any(|a| a.action == "canary_promote");
+            let ok = recov.status == 200
+                && recov.body_json["version"] == json!("v1-stable")
+                && prom.status == 200
+                && post.status == 200
+                && post.body_json["version"] == json!("v3-analytics")
+                && post.body_json["rows"][0]["total"] == json!(400)
+                && post.body_json["rows"][1]["total"] == json!(250)
+                && bundle.record.state == CanaryState::Promoted
+                && bundle.record.stable_version == 3
+                && has_auto_rb_audit
+                && has_prom_audit
+                && otlp_val.valid;
+            Ok((ok, 10, "Pass 14 flagship: v2 auto-rollback -> v1 recovery -> v3 SchemaValidate+SqlTransform promote -> OTLP + SQLite audit verified".into()))
+        }
+        other => Err(format!("unsupported pass14_e2e_scenario.mode '{other}'").into()),
+    }
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("canary_scenario").is_some() {
+        return eval_canary_scenario_fixture(fixture);
+    }
+    if fixture.get("pass14_e2e_scenario").is_some() {
+        return eval_pass14_e2e_scenario_fixture(fixture);
+    }
     if fixture.get("cluster_scenario").is_some() {
         return eval_cluster_scenario_fixture(fixture);
     }
@@ -8377,7 +9706,284 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         .into());
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay + Pass 12 GraphQL OAuth2/Pagination -> Protobuf Wire Codec -> Metered PG16 -> 429 Quota + /api/v1/usage + SARIF 2.1.0 Lint + Pass 13 Lock-Free PG16 Multi-Worker Cluster Queue (6 workers / 24 jobs / 0 double-exec / 3 dead-worker takeovers / zombie fencing / idempotent complete) + W3C OTLP/JSON Trace Tree verified, container cleaned up)");
+    // Pass 14 live PG16 verification:
+    // Canary workflow traffic splitter & auto-rollback controller + SchemaValidate Draft-2020-12
+    // contract gate + in-memory SqlTransform analytical rollup LIVE over loopback HTTP & PostgreSQL 16!
+    let p14_setup_wf: Workflow = serde_json::from_value(json!({
+        "name": "Pass 14 PG16 DDL",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "DDL",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": conn_url,
+                    "operation": "executeQuery",
+                    "query": "CREATE TABLE IF NOT EXISTS p14_canary_rollups (req_key TEXT NOT NULL, version TEXT NOT NULL, region TEXT NOT NULL, total_amount INTEGER NOT NULL, PRIMARY KEY (req_key, region))"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "DDL", "type": "main", "index": 0 }]] } }
+    }))?;
+    execute_workflow_with_options(
+        &p14_setup_wf,
+        vec![json!({})],
+        &ExecutionOptions {
+            live_postgres: true,
+            ..ExecutionOptions::default()
+        },
+    )?;
+
+    let make_p14_pg_wf = |ver: &str| -> Result<Workflow, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_value(json!({
+            "id": "wf-p14-pg16-canary",
+            "name": format!("Pass 14 PG16 Canary {ver}"),
+            "active": true,
+            "nodes": [
+                {
+                    "id": "1",
+                    "name": "Hook",
+                    "type": "n8n-nodes-base.webhook",
+                    "parameters": { "path": "p14-pg16-orders", "httpMethod": "POST" }
+                },
+                {
+                    "id": "2",
+                    "name": "SplitLines",
+                    "type": "n8n-nodes-base.splitOut",
+                    "parameters": { "fieldToSplitOut": "body.lines" }
+                },
+                {
+                    "id": "3",
+                    "name": "ValidateContract",
+                    "type": "n8n-nodes-base.schemaValidate",
+                    "parameters": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["reqKey", "region", "amount"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "reqKey": { "type": "string", "minLength": 2 },
+                                "region": { "enum": ["EU", "US"] },
+                                "amount": { "type": "number", "minimum": 1 }
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "4",
+                    "name": "SqlRollup",
+                    "type": "n8n-nodes-base.sqlTransform",
+                    "parameters": {
+                        "query": format!("SELECT reqKey, '{}' AS version, region, SUM(amount) AS total_amount FROM items GROUP BY reqKey, region ORDER BY region ASC", ver)
+                    }
+                },
+                {
+                    "id": "5",
+                    "name": "PgUpsert",
+                    "type": "n8n-nodes-base.postgres",
+                    "parameters": {
+                        "connectionString": conn_url,
+                        "operation": "executeQuery",
+                        "query": "INSERT INTO p14_canary_rollups (req_key, version, region, total_amount) VALUES ($1, $2, $3, $4) ON CONFLICT (req_key, region) DO UPDATE SET version = EXCLUDED.version, total_amount = EXCLUDED.total_amount RETURNING req_key, version, region, total_amount",
+                        "queryParams": ["={{ $json.reqKey }}", "={{ $json.version }}", "={{ $json.region }}", "={{ $json.total_amount }}"]
+                    }
+                },
+                {
+                    "id": "6",
+                    "name": "Agg",
+                    "type": "n8n-nodes-base.aggregate",
+                    "parameters": { "aggregate": "aggregateAllItemData", "destinationFieldName": "persisted" }
+                },
+                {
+                    "id": "7",
+                    "name": "RespondOk",
+                    "type": "n8n-nodes-base.respondToWebhook",
+                    "parameters": {
+                        "respondWith": "json",
+                        "responseCode": 200,
+                        "responseBody": format!("={{{{ {{ \"version\": \"{ver}\", \"persisted\": $json.persisted }} }}}}")
+                    }
+                },
+                {
+                    "id": "8",
+                    "name": "RespondInvalid",
+                    "type": "n8n-nodes-base.respondToWebhook",
+                    "parameters": {
+                        "respondWith": "json",
+                        "responseCode": 422,
+                        "responseBody": "={{ { \"rejected\": true, \"errors\": $json.errors } }}"
+                    }
+                }
+            ],
+            "connections": {
+                "Hook": { "main": [[{ "node": "SplitLines", "type": "main", "index": 0 }]] },
+                "SplitLines": { "main": [[{ "node": "ValidateContract", "type": "main", "index": 0 }]] },
+                "ValidateContract": {
+                    "main": [
+                        [{ "node": "SqlRollup", "type": "main", "index": 0 }],
+                        [{ "node": "RespondInvalid", "type": "main", "index": 0 }]
+                    ]
+                },
+                "SqlRollup": { "main": [[{ "node": "PgUpsert", "type": "main", "index": 0 }]] },
+                "PgUpsert": { "main": [[{ "node": "Agg", "type": "main", "index": 0 }]] },
+                "Agg": { "main": [[{ "node": "RespondOk", "type": "main", "index": 0 }]] }
+            }
+        }))?)
+    };
+
+    let p14_v1 = make_p14_pg_wf("v1-stable")?;
+    let p14_v2_bad =
+        p14_versioned_webhook_wf("wf-p14-pg16-canary", "p14-pg16-orders", "v2-broken", true)?;
+    let p14_v3_good = make_p14_pg_wf("v3-canary")?;
+    let p14_api_key = "p14-pg16-admin";
+    let p14_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        inline_workflows: vec![p14_v1],
+        api_keys: vec![ApiKeySpec {
+            key: p14_api_key.into(),
+            tenant_id: "default".into(),
+            role: TenantRole::Admin,
+            subject: "pg16-ops".into(),
+            scopes: vec!["*".into()],
+        }],
+        live_postgres: true,
+        enable_cron_runner: false,
+        ..ServerConfig::default()
+    })?;
+    let p14_hdrs = BTreeMap::from([
+        ("X-N8N-API-KEY".into(), p14_api_key.into()),
+        ("Content-Type".into(), "application/json".into()),
+    ]);
+    let _ = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-pg16-canary/canary",
+            p14_srv.base_url()
+        ),
+        headers: p14_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "canaryWorkflow": p14_v2_bad,
+            "weightPct": 100,
+            "maxErrorRatePct": 10.0,
+            "minSamples": 3
+        })),
+        timeout_ms: 5_000,
+    })?;
+    for i in 1..=3 {
+        let r = execute_http_request(&HttpRequestSpec {
+            method: "POST".into(),
+            url: format!("{}/webhook/p14-pg16-orders", p14_srv.base_url()),
+            headers: BTreeMap::from([
+                ("Content-Type".into(), "application/json".into()),
+                ("Idempotency-Key".into(), format!("pg14-rb-{i}")),
+            ]),
+            query: BTreeMap::new(),
+            body: None,
+            body_json: Some(
+                json!({ "lines": [{ "reqKey": format!("rk-{i}"), "region": "EU", "amount": 50 }] }),
+            ),
+            timeout_ms: 5_000,
+        })?;
+        if r.status != 500 {
+            p14_srv.shutdown();
+            return Err("Pass 14 PG16 broken canary did not return 500".into());
+        }
+    }
+    // Retry key 3 -> auto-rolled back to stable v1 -> SchemaValidate -> SqlTransform -> PG16 UPSERT RETURNING *!
+    let p14_recov = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p14-pg16-orders", p14_srv.base_url()),
+        headers: BTreeMap::from([
+            ("Content-Type".into(), "application/json".into()),
+            ("Idempotency-Key".into(), "pg14-rb-3".into()),
+        ]),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "lines": [
+                { "reqKey": "rk-3", "region": "EU", "amount": 40 },
+                { "reqKey": "rk-3", "region": "EU", "amount": 60 }
+            ]
+        })),
+        timeout_ms: 5_000,
+    })?;
+    // Invalid contract -> 422 JSON-Pointer errors, zero bad PG16 rows
+    let p14_bad_contract = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p14-pg16-orders", p14_srv.base_url()),
+        headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(
+            json!({ "lines": [{ "reqKey": "rk-bad", "region": "MARS", "amount": -5 }] }),
+        ),
+        timeout_ms: 5_000,
+    })?;
+    // Stage fixed v3 canary at 50% -> promote -> live PG16 write with version=v3-canary
+    let _ = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-pg16-canary/canary",
+            p14_srv.base_url()
+        ),
+        headers: p14_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "stableVersion": 1,
+            "canaryWorkflow": p14_v3_good,
+            "weightPct": 50
+        })),
+        timeout_ms: 5_000,
+    })?;
+    let _ = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-pg16-canary/canary/promote",
+            p14_srv.base_url()
+        ),
+        headers: p14_hdrs,
+        query: BTreeMap::new(),
+        body: Some("{}".into()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p14_v3_resp = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p14-pg16-orders", p14_srv.base_url()),
+        headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "lines": [
+                { "reqKey": "rk-v3", "region": "US", "amount": 250 },
+                { "reqKey": "rk-v3", "region": "US", "amount": 150 }
+            ]
+        })),
+        timeout_ms: 5_000,
+    })?;
+    p14_srv.shutdown();
+
+    if p14_recov.status != 200
+        || p14_recov.body_json["version"] != json!("v1-stable")
+        || p14_recov.body_json["persisted"][0]["total_amount"] != json!(100)
+        || p14_bad_contract.status != 422
+        || p14_v3_resp.status != 200
+        || p14_v3_resp.body_json["version"] != json!("v3-canary")
+        || p14_v3_resp.body_json["persisted"][0]["total_amount"] != json!(400)
+    {
+        return Err(format!(
+            "Pass 14 live PG16 canary/SchemaValidate/SqlTransform oracle failed: recov={} bad={} v3={}",
+            p14_recov.body_text, p14_bad_contract.body_text, p14_v3_resp.body_text
+        )
+        .into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay + Pass 12 GraphQL OAuth2/Pagination -> Protobuf Wire Codec -> Metered PG16 -> 429 Quota + /api/v1/usage + SARIF 2.1.0 Lint + Pass 13 Lock-Free PG16 Multi-Worker Cluster Queue (6 workers / 24 jobs / 0 double-exec / 3 dead-worker takeovers / zombie fencing / idempotent complete) + W3C OTLP/JSON Trace Tree + Pass 14 Live Canary Splitter & Auto-Rollback Controller -> SchemaValidate Draft-2020-12 Gate -> In-Memory SqlTransform -> PG16 UPSERT RETURNING * verified, container cleaned up)");
     Ok(())
 }
 

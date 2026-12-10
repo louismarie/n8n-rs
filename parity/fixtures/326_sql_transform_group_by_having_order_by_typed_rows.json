@@ -1,0 +1,76 @@
+{
+  "workflow": {
+    "name": "SqlTransform Group By",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Sql",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT region, COUNT(*) AS orders, SUM(amount) AS revenue, ROUND(AVG(amount), 2) AS avg_order FROM items GROUP BY region HAVING SUM(amount) >= 100 ORDER BY revenue DESC, region ASC"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Sql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1,
+      "region": "EU",
+      "amount": 120
+    },
+    {
+      "id": 2,
+      "region": "EU",
+      "amount": 80
+    },
+    {
+      "id": 3,
+      "region": "US",
+      "amount": 350
+    },
+    {
+      "id": 4,
+      "region": "APAC",
+      "amount": 40
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Sql": [
+        [
+          {
+            "region": "US",
+            "orders": 1,
+            "revenue": 350,
+            "avg_order": 350
+          },
+          {
+            "region": "EU",
+            "orders": 2,
+            "revenue": 200,
+            "avg_order": 100
+          }
+        ]
+      ]
+    }
+  }
+}

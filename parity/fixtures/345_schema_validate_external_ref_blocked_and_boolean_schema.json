@@ -1,0 +1,74 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Block External Ref",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "$ref": "http://169.254.169.254/latest/meta-data/"
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 1
+    }
+  ],
+  "expected": {
+    "expect_error_contains": "only local '#/' refs are allowed"
+  }
+}

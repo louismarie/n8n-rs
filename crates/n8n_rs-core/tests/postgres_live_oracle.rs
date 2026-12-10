@@ -2381,4 +2381,344 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
     .expect("chaos oracle");
     assert!(p13_chaos_rep.verdict.passed);
     assert_eq!(p13_chaos_rep.circuit_short_circuited_runs, 1);
+
+    // =========================================================================
+    // Pass 14 Live PG16 Oracle: Canary Workflow Splitter & Auto-Rollback
+    // Controller + SchemaValidate Draft-2020-12 Contract Gate + In-Memory
+    // SqlTransform Analytical Rollup -> Live PG16 UPSERT RETURNING *
+    // =========================================================================
+    let p14_ddl_wf: Workflow = serde_json::from_value(json!({
+        "name": "Pass 14 Live PG16 DDL",
+        "nodes": [
+            { "id": "1", "name": "Start", "type": "n8n-nodes-base.manualTrigger", "parameters": {} },
+            {
+                "id": "2",
+                "name": "CreateTable",
+                "type": "n8n-nodes-base.postgres",
+                "parameters": {
+                    "connectionString": url,
+                    "operation": "executeQuery",
+                    "query": "CREATE TABLE IF NOT EXISTS p14_live_canary_metrics (req_key TEXT NOT NULL, version TEXT NOT NULL, region TEXT NOT NULL, orders_cnt INTEGER NOT NULL, net_total INTEGER NOT NULL, PRIMARY KEY (req_key, region))"
+                }
+            }
+        ],
+        "connections": { "Start": { "main": [[{ "node": "CreateTable", "type": "main", "index": 0 }]] } }
+    }))
+    .expect("p14 ddl wf");
+    execute_workflow_with_options(
+        &p14_ddl_wf,
+        vec![json!({})],
+        &ExecutionOptions {
+            live_postgres: true,
+            ..ExecutionOptions::default()
+        },
+    )
+    .expect("p14 create table");
+
+    let build_p14_wf = |ver: &str| -> Workflow {
+        serde_json::from_value(json!({
+            "id": "wf-p14-live-pg16",
+            "name": format!("Pass 14 PG16 Canary {ver}"),
+            "active": true,
+            "nodes": [
+                {
+                    "id": "1",
+                    "name": "Hook",
+                    "type": "n8n-nodes-base.webhook",
+                    "parameters": { "path": "p14-live-rollup", "httpMethod": "POST" }
+                },
+                {
+                    "id": "2",
+                    "name": "SplitLines",
+                    "type": "n8n-nodes-base.splitOut",
+                    "parameters": { "fieldToSplitOut": "body.lines" }
+                },
+                {
+                    "id": "3",
+                    "name": "SchemaGate",
+                    "type": "n8n-nodes-base.schemaValidate",
+                    "parameters": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["reqKey", "region", "amount"],
+                            "additionalProperties": false,
+                            "properties": {
+                                "reqKey": { "type": "string", "minLength": 2 },
+                                "region": { "enum": ["EU", "US"] },
+                                "amount": { "type": "number", "minimum": 1 }
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "4",
+                    "name": "SqlAnalytics",
+                    "type": "n8n-nodes-base.sqlTransform",
+                    "parameters": {
+                        "query": format!("SELECT reqKey, '{}' AS version, region, COUNT(*) AS orders_cnt, SUM(amount) AS net_total FROM items GROUP BY reqKey, region ORDER BY region ASC", ver)
+                    }
+                },
+                {
+                    "id": "5",
+                    "name": "PgUpsert",
+                    "type": "n8n-nodes-base.postgres",
+                    "parameters": {
+                        "connectionString": url,
+                        "operation": "executeQuery",
+                        "query": "INSERT INTO p14_live_canary_metrics (req_key, version, region, orders_cnt, net_total) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (req_key, region) DO UPDATE SET version = EXCLUDED.version, orders_cnt = EXCLUDED.orders_cnt, net_total = EXCLUDED.net_total RETURNING req_key, version, region, orders_cnt, net_total",
+                        "queryParams": ["={{ $json.reqKey }}", "={{ $json.version }}", "={{ $json.region }}", "={{ $json.orders_cnt }}", "={{ $json.net_total }}"]
+                    }
+                },
+                {
+                    "id": "6",
+                    "name": "Agg",
+                    "type": "n8n-nodes-base.aggregate",
+                    "parameters": { "aggregate": "aggregateAllItemData", "destinationFieldName": "rows" }
+                },
+                {
+                    "id": "7",
+                    "name": "RespondOk",
+                    "type": "n8n-nodes-base.respondToWebhook",
+                    "parameters": {
+                        "respondWith": "json",
+                        "responseCode": 200,
+                        "responseBody": format!("={{{{ {{ \"version\": \"{ver}\", \"rows\": $json.rows }} }}}}")
+                    }
+                },
+                {
+                    "id": "8",
+                    "name": "RespondBad",
+                    "type": "n8n-nodes-base.respondToWebhook",
+                    "parameters": {
+                        "respondWith": "json",
+                        "responseCode": 422,
+                        "responseBody": "={{ { \"rejected\": true, \"errors\": $json.errors } }}"
+                    }
+                }
+            ],
+            "connections": {
+                "Hook": { "main": [[{ "node": "SplitLines", "type": "main", "index": 0 }]] },
+                "SplitLines": { "main": [[{ "node": "SchemaGate", "type": "main", "index": 0 }]] },
+                "SchemaGate": {
+                    "main": [
+                        [{ "node": "SqlAnalytics", "type": "main", "index": 0 }],
+                        [{ "node": "RespondBad", "type": "main", "index": 0 }]
+                    ]
+                },
+                "SqlAnalytics": { "main": [[{ "node": "PgUpsert", "type": "main", "index": 0 }]] },
+                "PgUpsert": { "main": [[{ "node": "Agg", "type": "main", "index": 0 }]] },
+                "Agg": { "main": [[{ "node": "RespondOk", "type": "main", "index": 0 }]] }
+            }
+        }))
+        .expect("p14 wf")
+    };
+
+    let p14_v1 = build_p14_wf("v1-stable");
+    let p14_v2_broken: Workflow = serde_json::from_value(json!({
+        "id": "wf-p14-live-pg16",
+        "name": "Pass 14 PG16 Canary v2-broken",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": { "path": "p14-live-rollup", "httpMethod": "POST" }
+            },
+            {
+                "id": "2",
+                "name": "Boom",
+                "type": "n8n-nodes-base.stopAndError",
+                "parameters": { "errorMessage": "v2 canary regression" }
+            }
+        ],
+        "connections": { "Hook": { "main": [[{ "node": "Boom", "type": "main", "index": 0 }]] } }
+    }))
+    .expect("p14 v2 broken");
+    let p14_v3_fixed = build_p14_wf("v3-canary");
+
+    let p14_api_key = "p14-live-oracle-admin";
+    let p14_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        inline_workflows: vec![p14_v1],
+        api_keys: vec![ApiKeySpec {
+            key: p14_api_key.into(),
+            tenant_id: "default".into(),
+            role: TenantRole::Admin,
+            subject: "pg16-release".into(),
+            scopes: vec!["*".into()],
+        }],
+        live_postgres: true,
+        enable_cron_runner: false,
+        ..ServerConfig::default()
+    })
+    .expect("start p14 live server");
+
+    let p14_api_hdrs = BTreeMap::from([
+        ("X-N8N-API-KEY".into(), p14_api_key.into()),
+        ("Content-Type".into(), "application/json".into()),
+    ]);
+
+    // 14a. Stage broken v2 canary at 100%, trip auto-rollback at 3 samples
+    let cfg_v2 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-live-pg16/canary",
+            p14_srv.base_url()
+        ),
+        headers: p14_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "canaryWorkflow": p14_v2_broken,
+            "weightPct": 100,
+            "maxErrorRatePct": 10.0,
+            "minSamples": 3
+        })),
+        timeout_ms: 5_000,
+    })
+    .expect("stage p14 v2");
+    assert_eq!(cfg_v2.status, 200);
+
+    for i in 1..=3 {
+        let r = execute_http_request(&HttpRequestSpec {
+            method: "POST".into(),
+            url: format!("{}/webhook/p14-live-rollup", p14_srv.base_url()),
+            headers: BTreeMap::from([
+                ("Content-Type".into(), "application/json".into()),
+                ("Idempotency-Key".into(), format!("live-p14-fail-{i}")),
+            ]),
+            query: BTreeMap::new(),
+            body: None,
+            body_json: Some(
+                json!({ "lines": [{ "reqKey": format!("k-{i}"), "region": "EU", "amount": 50 }] }),
+            ),
+            timeout_ms: 5_000,
+        })
+        .expect("v2 fail req");
+        assert_eq!(r.status, 500);
+        if i == 3 {
+            assert_eq!(
+                r.headers
+                    .get("x-canary-auto-rolled-back")
+                    .map(String::as_str),
+                Some("true")
+            );
+        }
+    }
+
+    // 14b. Retry same Idempotency-Key -> recovers on stable v1 -> writes rolled-up PG16 row!
+    let recov = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p14-live-rollup", p14_srv.base_url()),
+        headers: BTreeMap::from([
+            ("Content-Type".into(), "application/json".into()),
+            ("Idempotency-Key".into(), "live-p14-fail-3".into()),
+        ]),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "lines": [
+                { "reqKey": "k-recov", "region": "EU", "amount": 75 },
+                { "reqKey": "k-recov", "region": "EU", "amount": 125 }
+            ]
+        })),
+        timeout_ms: 5_000,
+    })
+    .expect("recov req");
+    assert_eq!(recov.status, 200);
+    assert_eq!(recov.body_json["version"], json!("v1-stable"));
+    assert_eq!(recov.body_json["rows"][0]["orders_cnt"], json!(2));
+    assert_eq!(recov.body_json["rows"][0]["net_total"], json!(200));
+
+    // 14c. Contract violation -> 422 JSON-Pointer error, zero bad PG16 rows
+    let bad_req = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p14-live-rollup", p14_srv.base_url()),
+        headers: BTreeMap::from([("Content-Type".into(), "application/json".into())]),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({ "lines": [{ "reqKey": "bad", "region": "APAC", "amount": -1 }] })),
+        timeout_ms: 5_000,
+    })
+    .expect("bad contract req");
+    assert_eq!(bad_req.status, 422);
+    assert_eq!(bad_req.body_json["rejected"], json!(true));
+
+    // 14d. Stage fixed v3 canary at 50%, send deterministic split traffic to PG16, then promote!
+    let cfg_v3 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-live-pg16/canary",
+            p14_srv.base_url()
+        ),
+        headers: p14_api_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: Some(json!({
+            "stableVersion": 1,
+            "canaryWorkflow": p14_v3_fixed,
+            "weightPct": 50,
+            "maxErrorRatePct": 5.0,
+            "minSamples": 5
+        })),
+        timeout_ms: 5_000,
+    })
+    .expect("stage v3");
+    assert_eq!(cfg_v3.status, 200);
+
+    let mut seen_v1 = 0usize;
+    let mut seen_v3 = 0usize;
+    for i in 0..12 {
+        let r = execute_http_request(&HttpRequestSpec {
+            method: "POST".into(),
+            url: format!("{}/webhook/p14-live-rollup", p14_srv.base_url()),
+            headers: BTreeMap::from([
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Canary-Key".into(), format!("pg16-split-{i}")),
+            ]),
+            query: BTreeMap::new(),
+            body: None,
+            body_json: Some(json!({
+                "lines": [{ "reqKey": format!("split-{i}"), "region": "US", "amount": 10 + i }]
+            })),
+            timeout_ms: 5_000,
+        })
+        .expect("split req");
+        assert_eq!(r.status, 200);
+        if r.body_json["version"] == json!("v1-stable") {
+            seen_v1 += 1;
+        } else if r.body_json["version"] == json!("v3-canary") {
+            seen_v3 += 1;
+        }
+    }
+    assert!(
+        seen_v1 > 0 && seen_v3 > 0,
+        "expected both v1 ({seen_v1}) and v3 ({seen_v3}) on live PG16 split"
+    );
+
+    let prom_v3 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!(
+            "{}/api/v1/workflows/wf-p14-live-pg16/canary/promote",
+            p14_srv.base_url()
+        ),
+        headers: p14_api_hdrs,
+        query: BTreeMap::new(),
+        body: Some("{}".into()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .expect("promote v3");
+    assert_eq!(prom_v3.status, 200);
+    assert_eq!(prom_v3.body_json["state"], json!("promoted"));
+    assert_eq!(prom_v3.body_json["stable_version"], json!(3));
+
+    let p14_prom_text = p14_srv.render_prometheus();
+    assert!(p14_prom_text.contains("n8n_rs_canary_requests_total"));
+    assert!(p14_prom_text.contains("n8n_rs_canary_rollbacks_total"));
+    assert!(!p14_prom_text.contains(PG_PASS));
+
+    p14_srv.shutdown();
 }

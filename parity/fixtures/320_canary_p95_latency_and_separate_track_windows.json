@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "separate_track_windows_and_p95_rollback"
+  }
+}

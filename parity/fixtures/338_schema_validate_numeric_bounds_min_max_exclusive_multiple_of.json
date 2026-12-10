@@ -1,0 +1,140 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Numeric Bounds",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "score": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "ratio": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1
+              },
+              "step": {
+                "type": "integer",
+                "multipleOf": 5
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "score": 50,
+      "ratio": 0.5,
+      "step": 15
+    },
+    {
+      "score": 101,
+      "ratio": 0,
+      "step": 7
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "score": 50,
+            "ratio": 0.5,
+            "step": 15
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "score": 101,
+              "ratio": 0,
+              "step": 7
+            },
+            "valid": false,
+            "errorCount": 3,
+            "errors": [
+              {
+                "instancePath": "/ratio",
+                "schemaPath": "#/properties/ratio/exclusiveMinimum",
+                "keyword": "exclusiveMinimum",
+                "message": "value 0 must be strictly greater than 0"
+              },
+              {
+                "instancePath": "/score",
+                "schemaPath": "#/properties/score/maximum",
+                "keyword": "maximum",
+                "message": "value 101 is greater than maximum 100"
+              },
+              {
+                "instancePath": "/step",
+                "schemaPath": "#/properties/step/multipleOf",
+                "keyword": "multipleOf",
+                "message": "value 7 is not a multiple of 5"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

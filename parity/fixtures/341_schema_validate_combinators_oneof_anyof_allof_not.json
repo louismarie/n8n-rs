@@ -1,0 +1,161 @@
+{
+  "workflow": {
+    "name": "SchemaValidate Combinators",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Validate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "allOf": [
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "oneOf": [
+                  {
+                    "required": [
+                      "cardToken"
+                    ],
+                    "properties": {
+                      "cardToken": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  {
+                    "required": [
+                      "bankIban"
+                    ],
+                    "properties": {
+                      "bankIban": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "properties": {
+                    "blocked": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "blocked"
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Validate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Validate": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "kind": "pay",
+      "cardToken": "tok_ok"
+    },
+    {
+      "kind": "pay",
+      "cardToken": "tok_ok",
+      "bankIban": "FR76",
+      "blocked": true
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "kind": "pay",
+            "cardToken": "tok_ok"
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "item": {
+              "kind": "pay",
+              "cardToken": "tok_ok",
+              "bankIban": "FR76",
+              "blocked": true
+            },
+            "valid": false,
+            "errorCount": 2,
+            "errors": [
+              {
+                "instancePath": "",
+                "schemaPath": "#/allOf/1/oneOf",
+                "keyword": "oneOf",
+                "message": "value must match exactly 1 'oneOf' subschema, matched 2 (indices [0, 1])"
+              },
+              {
+                "instancePath": "",
+                "schemaPath": "#/allOf/2/not",
+                "keyword": "not",
+                "message": "value must not match the 'not' subschema"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

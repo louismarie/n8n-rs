@@ -1,0 +1,166 @@
+{
+  "workflow": {
+    "name": "Pass 14 SchemaGate -> SqlTransform Analytics",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ContractGate",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "schema": {
+            "type": "object",
+            "required": [
+              "region",
+              "amount",
+              "active"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "region": {
+                "enum": [
+                  "EU",
+                  "US"
+                ]
+              },
+              "amount": {
+                "type": "number",
+                "minimum": 1
+              },
+              "active": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "SqlAnalytics",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "query": "SELECT region, COUNT(*) AS valid_orders, SUM(amount) AS total_amount, RANK() OVER (ORDER BY SUM(amount) DESC) AS revenue_rank FROM items WHERE active = 1 GROUP BY region ORDER BY revenue_rank ASC"
+        }
+      },
+      {
+        "id": "4",
+        "name": "Quarantine",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "keepOnlySet": true,
+          "assignments": {
+            "assignments": [
+              {
+                "name": "quarantined",
+                "value": true,
+                "type": "boolean"
+              },
+              {
+                "name": "firstPath",
+                "value": "={{ $json.errors[0].instancePath }}",
+                "type": "string"
+              },
+              {
+                "name": "errorCount",
+                "value": "={{ $json.errorCount }}",
+                "type": "number"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ContractGate",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ContractGate": {
+        "main": [
+          [
+            {
+              "node": "SqlAnalytics",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Quarantine",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "region": "EU",
+      "amount": 200,
+      "active": true
+    },
+    {
+      "region": "EU",
+      "amount": 100,
+      "active": true
+    },
+    {
+      "region": "US",
+      "amount": 500,
+      "active": true
+    },
+    {
+      "region": "US",
+      "amount": 50,
+      "active": false
+    },
+    {
+      "region": "APAC",
+      "amount": -5,
+      "active": true
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "SqlAnalytics": [
+        [
+          {
+            "region": "US",
+            "valid_orders": 1,
+            "total_amount": 500,
+            "revenue_rank": 1
+          },
+          {
+            "region": "EU",
+            "valid_orders": 2,
+            "total_amount": 300,
+            "revenue_rank": 2
+          }
+        ]
+      ],
+      "Quarantine": [
+        [
+          {
+            "quarantined": true,
+            "firstPath": "/amount",
+            "errorCount": 2
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "manual_promote_inline_candidate"
+  }
+}

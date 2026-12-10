@@ -3,11 +3,13 @@
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    compute_workflow_diff, debug_workflow, execute_workflow_with_options, lint_workflow_json,
-    parse_traceparent, parse_workflow, profile_workflow, run_chaos_experiment, validate_workflow,
-    ChaosExpectations, ChaosExperimentConfig, ChaosFaultKind, ChaosFaultRule, CredentialCipher,
-    CronSchedule, DebugOptions, ExecutionOptions, LintOptions, MisfirePolicy, ScheduleTimezone,
-    ServerConfig, Storage, TraceCollector, WebhookServer, DEFAULT_CHAOS_SEED, DEFAULT_TENANT_ID,
+    compute_workflow_diff, debug_workflow, execute_http_request, execute_workflow_with_options,
+    lint_workflow_json, parse_traceparent, parse_workflow, profile_workflow, run_chaos_experiment,
+    validate_workflow, CanaryPolicyConfig, CanaryRolloutRecord, ChaosExpectations,
+    ChaosExperimentConfig, ChaosFaultKind, ChaosFaultRule, CredentialCipher, CronSchedule,
+    DebugOptions, ExecutionOptions, HttpRequestSpec, LintOptions, MisfirePolicy, ScheduleTimezone,
+    ServerConfig, Storage, TraceCollector, WebhookServer, DEFAULT_CANARY_MAX_ERROR_RATE_PCT,
+    DEFAULT_CANARY_MIN_SAMPLES, DEFAULT_CANARY_WINDOW_SIZE, DEFAULT_CHAOS_SEED, DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -318,6 +320,163 @@ enum Command {
         /// Maximum items processed/buffered across execution
         #[arg(long, default_value_t = 100_000)]
         max_items: usize,
+    },
+
+    /// Manage canary workflow traffic splits, error-budget telemetry, promotion, and rollback (`status|promote|rollback|set`)
+    Canary {
+        #[command(subcommand)]
+        action: CanaryAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CanaryAction {
+    /// Inspect canary rollout traffic weight, stable/canary error rates, p95 latency, and auto-rollback status
+    Status {
+        /// Workflow ID to inspect (omit to list all canary rollouts for the tenant in SQLite mode)
+        workflow_id: Option<String>,
+
+        /// Path to SQLite database file (ignored when --url is set)
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional live server base URL (e.g. http://127.0.0.1:5678) to query via REST API v1
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Optional X-N8N-API-KEY for live server requests (falls back to N8N_API_KEY env var)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Configure or update a canary traffic split between stable vN and canary vN+1
+    Set {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Stable workflow revision number (vN)
+        #[arg(long)]
+        stable_version: u64,
+
+        /// Canary workflow revision number (vN+1)
+        #[arg(long)]
+        canary_version: u64,
+
+        /// Canary traffic weight percentage (0..100)
+        #[arg(long)]
+        weight: u8,
+
+        /// Maximum tolerated canary error rate percentage before auto-rollback
+        #[arg(long, default_value_t = DEFAULT_CANARY_MAX_ERROR_RATE_PCT)]
+        max_error_rate: f64,
+
+        /// Minimum canary samples required before auto-rollback can trip
+        #[arg(long, default_value_t = DEFAULT_CANARY_MIN_SAMPLES)]
+        min_samples: u64,
+
+        /// Sliding window size per track
+        #[arg(long, default_value_t = DEFAULT_CANARY_WINDOW_SIZE)]
+        window_size: usize,
+
+        /// Optional p95 latency ceiling in microseconds for auto-rollback
+        #[arg(long)]
+        max_p95_latency_us: Option<u64>,
+
+        /// Actor name recorded in the workflow audit log
+        #[arg(long, default_value = "cli")]
+        actor: String,
+
+        /// Path to SQLite database file (ignored when --url is set)
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional live server base URL (e.g. http://127.0.0.1:5678)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Optional X-N8N-API-KEY for live server requests (falls back to N8N_API_KEY env var)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Promote the canary revision to become the new 100% stable workflow
+    Promote {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Actor name recorded in the workflow audit log
+        #[arg(long, default_value = "cli")]
+        actor: String,
+
+        /// Path to SQLite database file (ignored when --url is set)
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional live server base URL (e.g. http://127.0.0.1:5678)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Optional X-N8N-API-KEY for live server requests (falls back to N8N_API_KEY env var)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Immediately roll back the canary rollout to 0% canary and keep/restore stable revision
+    Rollback {
+        /// Workflow ID
+        workflow_id: String,
+
+        /// Reason recorded in the canary state and workflow audit log
+        #[arg(long, default_value = "manual CLI rollback")]
+        reason: String,
+
+        /// Actor name recorded in the workflow audit log
+        #[arg(long, default_value = "cli")]
+        actor: String,
+
+        /// Path to SQLite database file (ignored when --url is set)
+        #[arg(long, default_value = "n8n-rs.db")]
+        db: PathBuf,
+
+        /// Workspace tenant ID
+        #[arg(long, default_value = DEFAULT_TENANT_ID)]
+        tenant: String,
+
+        /// Optional live server base URL (e.g. http://127.0.0.1:5678)
+        #[arg(long)]
+        url: Option<String>,
+
+        /// Optional X-N8N-API-KEY for live server requests (falls back to N8N_API_KEY env var)
+        #[arg(long)]
+        api_key: Option<String>,
+
+        /// Emit structured JSON output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1193,9 +1352,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Canary { action }) => match run_canary_cmd(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs chaos`, `n8n-rs lint`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs webhooks`, `n8n-rs secrets`, `n8n-rs schedule`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs canary`, `n8n-rs chaos`, `n8n-rs lint`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs webhooks`, `n8n-rs secrets`, `n8n-rs schedule`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -2388,4 +2554,281 @@ fn run_chaos_cmd(
     }
 
     Ok(report.verdict.passed)
+}
+
+fn canary_http_headers(api_key: Option<&str>) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    headers.insert("Content-Type".to_string(), "application/json".to_string());
+    let key = api_key
+        .map(str::to_string)
+        .or_else(|| std::env::var("N8N_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(k) = key {
+        headers.insert("X-N8N-API-KEY".to_string(), k);
+    }
+    headers
+}
+
+fn print_canary_record(rec: &CanaryRolloutRecord, as_json: bool) -> Result<(), String> {
+    if as_json {
+        let out = serde_json::to_string_pretty(rec)
+            .map_err(|e| format!("failed serializing canary JSON: {e}"))?;
+        println!("{out}");
+    } else {
+        println!(
+            "Canary '{}' [tenant={}] state={} weight={}% stable=v{} canary=v{}",
+            rec.workflow_id,
+            rec.tenant_id,
+            rec.state.as_str(),
+            rec.weight_pct,
+            rec.stable_version,
+            rec.canary_version
+        );
+        println!(
+            "  stable : reqs={} errs={} window_err={:.2}% p50={}us p95={}us max={}us",
+            rec.stable_stats.total_requests,
+            rec.stable_stats.total_errors,
+            rec.stable_stats.error_rate_pct,
+            rec.stable_stats.p50_latency_us,
+            rec.stable_stats.p95_latency_us,
+            rec.stable_stats.max_latency_us
+        );
+        println!(
+            "  canary : reqs={} errs={} window_err={:.2}% p50={}us p95={}us max={}us (budget: max_err={:.2}%, min_samples={})",
+            rec.canary_stats.total_requests,
+            rec.canary_stats.total_errors,
+            rec.canary_stats.error_rate_pct,
+            rec.canary_stats.p50_latency_us,
+            rec.canary_stats.p95_latency_us,
+            rec.canary_stats.max_latency_us,
+            rec.max_error_rate_pct,
+            rec.min_samples
+        );
+        if let Some(ref reason) = rec.rollback_reason {
+            println!("  rollback_reason: {reason}");
+        }
+    }
+    Ok(())
+}
+
+fn run_canary_cmd(action: CanaryAction) -> Result<(), String> {
+    match action {
+        CanaryAction::Status {
+            workflow_id,
+            db,
+            tenant,
+            url,
+            api_key,
+            json,
+        } => {
+            if let Some(base_url) = url {
+                let wfid = workflow_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "workflow_id is required when querying live server via --url".to_string()
+                    })?;
+                let endpoint = format!(
+                    "{}/api/v1/workflows/{}/canary",
+                    base_url.trim_end_matches('/'),
+                    wfid
+                );
+                let resp = execute_http_request(&HttpRequestSpec {
+                    method: "GET".to_string(),
+                    url: endpoint,
+                    headers: canary_http_headers(api_key.as_deref()),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: None,
+                    timeout_ms: 10_000,
+                })
+                .map_err(|e| format!("HTTP canary status failed: {e}"))?;
+                if resp.status >= 400 {
+                    return Err(format!(
+                        "server returned HTTP {}: {}",
+                        resp.status, resp.body_text
+                    ));
+                }
+                let rec: CanaryRolloutRecord = serde_json::from_value(resp.body_json)
+                    .map_err(|e| format!("invalid canary status response: {e}"))?;
+                return print_canary_record(&rec, json);
+            }
+
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            if let Some(wfid) = workflow_id {
+                let bundle = storage
+                    .get_canary_bundle_for_tenant(&tenant, &wfid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| {
+                        format!("no canary rollout configured for workflow '{wfid}' in tenant '{tenant}'")
+                    })?;
+                print_canary_record(&bundle.record, json)
+            } else {
+                let list = storage
+                    .list_canary_rollouts_for_tenant(&tenant)
+                    .map_err(|e| e.to_string())?;
+                if json {
+                    let out = serde_json::to_string_pretty(&list)
+                        .map_err(|e| format!("failed serializing canary list: {e}"))?;
+                    println!("{out}");
+                } else if list.is_empty() {
+                    println!("No canary rollouts found for tenant '{tenant}'.");
+                } else {
+                    for rec in &list {
+                        print_canary_record(rec, false)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        CanaryAction::Set {
+            workflow_id,
+            stable_version,
+            canary_version,
+            weight,
+            max_error_rate,
+            min_samples,
+            window_size,
+            max_p95_latency_us,
+            actor,
+            db,
+            tenant,
+            url,
+            api_key,
+            json,
+        } => {
+            let policy = CanaryPolicyConfig {
+                stable_version,
+                canary_version,
+                weight_pct: weight,
+                max_error_rate_pct: max_error_rate,
+                min_samples,
+                window_size,
+                max_p95_latency_us,
+                auto_rollback: true,
+            }
+            .validate()
+            .map_err(|e| e.to_string())?;
+
+            if let Some(base_url) = url {
+                let endpoint = format!(
+                    "{}/api/v1/workflows/{}/canary",
+                    base_url.trim_end_matches('/'),
+                    workflow_id
+                );
+                let body_val = serde_json::to_value(&policy)
+                    .map_err(|e| format!("failed encoding canary policy: {e}"))?;
+                let resp = execute_http_request(&HttpRequestSpec {
+                    method: "POST".to_string(),
+                    url: endpoint,
+                    headers: canary_http_headers(api_key.as_deref()),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(body_val),
+                    timeout_ms: 10_000,
+                })
+                .map_err(|e| format!("HTTP canary set failed: {e}"))?;
+                if resp.status >= 400 {
+                    return Err(format!(
+                        "server returned HTTP {}: {}",
+                        resp.status, resp.body_text
+                    ));
+                }
+                let rec: CanaryRolloutRecord = serde_json::from_value(resp.body_json)
+                    .map_err(|e| format!("invalid canary response: {e}"))?;
+                return print_canary_record(&rec, json);
+            }
+
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let bundle = storage
+                .configure_canary_for_tenant(&tenant, &workflow_id, &policy, &actor)
+                .map_err(|e| e.to_string())?;
+            print_canary_record(&bundle.record, json)
+        }
+        CanaryAction::Promote {
+            workflow_id,
+            actor,
+            db,
+            tenant,
+            url,
+            api_key,
+            json,
+        } => {
+            if let Some(base_url) = url {
+                let endpoint = format!(
+                    "{}/api/v1/workflows/{}/canary/promote",
+                    base_url.trim_end_matches('/'),
+                    workflow_id
+                );
+                let resp = execute_http_request(&HttpRequestSpec {
+                    method: "POST".to_string(),
+                    url: endpoint,
+                    headers: canary_http_headers(api_key.as_deref()),
+                    query: BTreeMap::new(),
+                    body: Some("{}".to_string()),
+                    body_json: None,
+                    timeout_ms: 10_000,
+                })
+                .map_err(|e| format!("HTTP canary promote failed: {e}"))?;
+                if resp.status >= 400 {
+                    return Err(format!(
+                        "server returned HTTP {}: {}",
+                        resp.status, resp.body_text
+                    ));
+                }
+                let rec: CanaryRolloutRecord = serde_json::from_value(resp.body_json)
+                    .map_err(|e| format!("invalid canary promote response: {e}"))?;
+                return print_canary_record(&rec, json);
+            }
+
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let (bundle, _) = storage
+                .promote_canary_for_tenant(&tenant, &workflow_id, &actor)
+                .map_err(|e| e.to_string())?;
+            print_canary_record(&bundle.record, json)
+        }
+        CanaryAction::Rollback {
+            workflow_id,
+            reason,
+            actor,
+            db,
+            tenant,
+            url,
+            api_key,
+            json,
+        } => {
+            if let Some(base_url) = url {
+                let endpoint = format!(
+                    "{}/api/v1/workflows/{}/canary/rollback",
+                    base_url.trim_end_matches('/'),
+                    workflow_id
+                );
+                let resp = execute_http_request(&HttpRequestSpec {
+                    method: "POST".to_string(),
+                    url: endpoint,
+                    headers: canary_http_headers(api_key.as_deref()),
+                    query: BTreeMap::new(),
+                    body: None,
+                    body_json: Some(serde_json::json!({ "reason": reason })),
+                    timeout_ms: 10_000,
+                })
+                .map_err(|e| format!("HTTP canary rollback failed: {e}"))?;
+                if resp.status >= 400 {
+                    return Err(format!(
+                        "server returned HTTP {}: {}",
+                        resp.status, resp.body_text
+                    ));
+                }
+                let rec: CanaryRolloutRecord = serde_json::from_value(resp.body_json)
+                    .map_err(|e| format!("invalid canary rollback response: {e}"))?;
+                return print_canary_record(&rec, json);
+            }
+
+            let storage = Storage::open(&db).map_err(|e| e.to_string())?;
+            let (bundle, _) = storage
+                .rollback_canary_for_tenant(&tenant, &workflow_id, &actor, &reason, false)
+                .map_err(|e| e.to_string())?;
+            print_canary_record(&bundle.record, json)
+        }
+    }
 }

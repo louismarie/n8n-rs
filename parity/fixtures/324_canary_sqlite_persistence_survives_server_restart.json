@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "sqlite_persistence_across_restart"
+  }
+}

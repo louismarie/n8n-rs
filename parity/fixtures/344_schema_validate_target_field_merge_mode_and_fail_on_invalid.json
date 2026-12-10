@@ -1,0 +1,127 @@
+{
+  "workflow": {
+    "name": "SchemaValidate TargetField & Merge Mode",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "ValidateMerge",
+        "type": "n8n-nodes-base.schemaValidate",
+        "parameters": {
+          "targetField": "payload",
+          "outputMode": "merge",
+          "schema": {
+            "type": "object",
+            "required": [
+              "sku"
+            ],
+            "properties": {
+              "sku": {
+                "type": "string",
+                "minLength": 3
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Valid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      },
+      {
+        "id": "4",
+        "name": "Invalid",
+        "type": "n8n-nodes-base.noOp",
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "ValidateMerge",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ValidateMerge": {
+        "main": [
+          [
+            {
+              "node": "Valid",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Invalid",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "traceId": "t1",
+      "payload": {
+        "sku": "ABC"
+      }
+    },
+    {
+      "traceId": "t2",
+      "payload": {
+        "sku": "A"
+      }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Valid": [
+        [
+          {
+            "traceId": "t1",
+            "payload": {
+              "sku": "ABC"
+            }
+          }
+        ]
+      ],
+      "Invalid": [
+        [
+          {
+            "traceId": "t2",
+            "payload": {
+              "sku": "A"
+            },
+            "_validation": {
+              "valid": false,
+              "errorCount": 1,
+              "errors": [
+                {
+                  "instancePath": "/sku",
+                  "schemaPath": "#/properties/sku/minLength",
+                  "keyword": "minLength",
+                  "message": "string length 1 is less than minLength 3"
+                }
+              ]
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "multi_tenant_isolation_and_rbac"
+  }
+}

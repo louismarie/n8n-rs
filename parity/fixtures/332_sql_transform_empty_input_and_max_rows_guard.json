@@ -1,0 +1,43 @@
+{
+  "workflow": {
+    "name": "SqlTransform MaxRows Hard Guard",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "MaxRowsGuard",
+        "type": "n8n-nodes-base.sqlTransform",
+        "parameters": {
+          "maxRows": 2,
+          "query": "SELECT id FROM items ORDER BY id ASC"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "MaxRowsGuard",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    { "id": 1, "amount": 10 },
+    { "id": 2, "amount": 20 },
+    { "id": 3, "amount": 30 }
+  ],
+  "expected": {
+    "expect_error_contains": "execution item limit (2) exceeded"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "deterministic_split_and_sticky_retry"
+  }
+}

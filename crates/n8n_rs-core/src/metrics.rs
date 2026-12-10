@@ -21,6 +21,9 @@ pub struct MetricsRegistry {
     tenant_rate_limited: Mutex<BTreeMap<(String, String), u64>>,
     tenant_active_executions: Mutex<BTreeMap<String, usize>>,
     tenant_quota_remaining: Mutex<BTreeMap<String, u64>>,
+    canary_requests: Mutex<BTreeMap<(String, String, String, String), u64>>,
+    canary_rollbacks: Mutex<BTreeMap<(String, String, String), u64>>,
+    canary_weight_pct: Mutex<BTreeMap<(String, String), u8>>,
 }
 
 impl MetricsRegistry {
@@ -148,6 +151,48 @@ impl MetricsRegistry {
     pub fn set_tenant_quota_remaining(&self, tenant_id: &str, remaining: u64) {
         if let Ok(mut guard) = self.tenant_quota_remaining.lock() {
             guard.insert(tenant_id.to_string(), remaining);
+        }
+    }
+
+    /// Records a canary-routed execution (`track` = `stable|canary`, `status` = `success|error`).
+    pub fn record_canary_request(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        track: &str,
+        status: &str,
+    ) {
+        if let Ok(mut guard) = self.canary_requests.lock() {
+            let entry = guard
+                .entry((
+                    tenant_id.to_string(),
+                    workflow_id.to_string(),
+                    track.to_string(),
+                    status.to_string(),
+                ))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Records a canary rollback event (`mode` = `auto|manual`).
+    pub fn record_canary_rollback(&self, tenant_id: &str, workflow_id: &str, mode: &str) {
+        if let Ok(mut guard) = self.canary_rollbacks.lock() {
+            let entry = guard
+                .entry((
+                    tenant_id.to_string(),
+                    workflow_id.to_string(),
+                    mode.to_string(),
+                ))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Sets the active canary traffic split weight percentage (`0..=100`) for a workflow.
+    pub fn set_canary_weight_pct(&self, tenant_id: &str, workflow_id: &str, weight_pct: u8) {
+        if let Ok(mut guard) = self.canary_weight_pct.lock() {
+            guard.insert((tenant_id.to_string(), workflow_id.to_string()), weight_pct);
         }
     }
 
@@ -291,6 +336,45 @@ impl MetricsRegistry {
             }
         }
 
+        out.push_str("# HELP n8n_rs_canary_requests_total Total canary-split executions by tenant, workflow, track, and status.\n");
+        out.push_str("# TYPE n8n_rs_canary_requests_total counter\n");
+        if let Ok(guard) = self.canary_requests.lock() {
+            for ((tenant, wf_id, track, status), count) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let w = escape_prom_label(wf_id);
+                let tr = escape_prom_label(track);
+                let s = escape_prom_label(status);
+                out.push_str(&format!(
+                    "n8n_rs_canary_requests_total{{tenant=\"{t}\",workflow_id=\"{w}\",track=\"{tr}\",status=\"{s}\"}} {count}\n"
+                ));
+            }
+        }
+
+        out.push_str("# HELP n8n_rs_canary_rollbacks_total Total canary rollbacks by tenant, workflow, and mode.\n");
+        out.push_str("# TYPE n8n_rs_canary_rollbacks_total counter\n");
+        if let Ok(guard) = self.canary_rollbacks.lock() {
+            for ((tenant, wf_id, mode), count) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let w = escape_prom_label(wf_id);
+                let m = escape_prom_label(mode);
+                out.push_str(&format!(
+                    "n8n_rs_canary_rollbacks_total{{tenant=\"{t}\",workflow_id=\"{w}\",mode=\"{m}\"}} {count}\n"
+                ));
+            }
+        }
+
+        out.push_str("# HELP n8n_rs_canary_weight_pct Current canary traffic percentage (0..100) by tenant and workflow.\n");
+        out.push_str("# TYPE n8n_rs_canary_weight_pct gauge\n");
+        if let Ok(guard) = self.canary_weight_pct.lock() {
+            for ((tenant, wf_id), weight) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let w = escape_prom_label(wf_id);
+                out.push_str(&format!(
+                    "n8n_rs_canary_weight_pct{{tenant=\"{t}\",workflow_id=\"{w}\"}} {weight}\n"
+                ));
+            }
+        }
+
         out
     }
 }
@@ -305,6 +389,12 @@ pub fn normalize_metric_route(path: &str) -> &'static str {
         "/metrics"
     } else if path == "/api/v1/workflows" {
         "/api/v1/workflows"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/canary/promote") {
+        "/api/v1/workflows/:id/canary/promote"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/canary/rollback") {
+        "/api/v1/workflows/:id/canary/rollback"
+    } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/canary") {
+        "/api/v1/workflows/:id/canary"
     } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/activate") {
         "/api/v1/workflows/:id/activate"
     } else if path.starts_with("/api/v1/workflows/") && path.ends_with("/deactivate") {

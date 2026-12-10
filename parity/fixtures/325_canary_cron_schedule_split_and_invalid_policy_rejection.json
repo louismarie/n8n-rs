@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "cron_split_and_invalid_policy_400"
+  }
+}

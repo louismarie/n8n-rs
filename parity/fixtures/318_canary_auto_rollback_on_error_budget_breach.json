@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "auto_rollback_on_error_budget"
+  }
+}

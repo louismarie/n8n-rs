@@ -1,3 +1,7 @@
+use crate::canary::{
+    CanaryPolicyConfig, CanaryRolloutRecord, CanaryState, CanaryTrackWindowStats,
+    PersistedCanaryBundle,
+};
 use crate::engine::{
     execute_workflow_capturing_failure, execute_workflow_from_node_capturing_failure,
     ExecutionOptions, ExecutionResult,
@@ -901,6 +905,21 @@ impl Storage {
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (tenant_id, period_ym, kind)
                 );
+
+                CREATE TABLE IF NOT EXISTS workflow_canaries (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    workflow_id TEXT NOT NULL,
+                    stable_version INTEGER NOT NULL,
+                    canary_version INTEGER NOT NULL,
+                    weight_pct INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    bundle_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, workflow_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_workflow_canaries_tenant
+                    ON workflow_canaries (tenant_id, updated_at DESC);
                 ",
             )
             .map_err(|e| EngineError::Storage(format!("schema init failed: {e}")))?;
@@ -4467,6 +4486,535 @@ impl Storage {
             workflows,
             rejections,
         })
+    }
+
+    /// Saves a candidate canary workflow as a new immutable revision (`vN+1`) inside
+    /// `workflow_revisions` WITHOUT modifying the active live row in `workflows` (so `stable`
+    /// traffic remains pinned on `vN` until explicitly promoted).
+    pub fn save_canary_candidate_revision_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        wf: &Workflow,
+        author: &str,
+        message: &str,
+    ) -> Result<WorkflowRevisionRecord, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let wfid = workflow_id.trim();
+        if wfid.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "workflow_id must not be empty".into(),
+            ));
+        }
+        let mut wf_copy = wf.clone();
+        wf_copy.id = Some(wfid.to_string());
+        let json = serde_json::to_string(&wf_copy).map_err(|e| {
+            EngineError::Storage(format!("failed serializing canary workflow: {e}"))
+        })?;
+        let sha256 = canonical_workflow_sha256(&wf_copy)?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let safe_author = if author.trim().is_empty() {
+            "system"
+        } else {
+            author.trim()
+        };
+
+        self.conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| {
+            EngineError::Storage(format!("save_canary_candidate_revision BEGIN failed: {e}"))
+        })?;
+
+        let tx_res = (|| -> Result<WorkflowRevisionRecord, EngineError> {
+            let latest_opt = self.get_latest_workflow_revision_inner(tid, wfid)?;
+            let Some(prev) = latest_opt else {
+                return Err(EngineError::InvalidInput(format!(
+                    "workflow '{wfid}' not found (save a stable v1 revision before creating a canary)"
+                )));
+            };
+            let next_version = prev.version.saturating_add(1);
+            let breaking = parse_workflow(&prev.json)
+                .map(|old_wf| compute_workflow_diff(&old_wf, &wf_copy).breaking_changes)
+                .unwrap_or_default();
+
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_revisions (
+                        tenant_id, workflow_id, version, sha256, workflow_name, active,
+                        json, author, message, parent_version, is_rollback, rollback_from_version,
+                        created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, NULL, ?11)",
+                    params![
+                        tid,
+                        wfid,
+                        next_version as i64,
+                        sha256,
+                        wf_copy.name,
+                        i64::from(wf_copy.active),
+                        json,
+                        safe_author,
+                        message,
+                        prev.version as i64,
+                        now
+                    ],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("insert canary workflow_revision failed: {e}"))
+                })?;
+            let rev_row_id = self.conn.last_insert_rowid();
+            let breaking_json = serde_json::to_string(&breaking).unwrap_or_else(|_| "[]".into());
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_audit_log (
+                        tenant_id, workflow_id, action, from_version, to_version,
+                        actor, reason, breaking_changes_json, created_at
+                     ) VALUES (?1, ?2, 'canary_stage', ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        tid,
+                        wfid,
+                        prev.version as i64,
+                        next_version as i64,
+                        safe_author,
+                        message,
+                        breaking_json,
+                        now
+                    ],
+                )
+                .map_err(|e| {
+                    EngineError::Storage(format!("insert canary stage audit failed: {e}"))
+                })?;
+
+            Ok(WorkflowRevisionRecord {
+                id: rev_row_id,
+                tenant_id: tid.to_string(),
+                workflow_id: wfid.to_string(),
+                version: next_version,
+                sha256,
+                workflow_name: wf_copy.name,
+                active: wf_copy.active,
+                json,
+                author: safe_author.to_string(),
+                message: message.to_string(),
+                parent_version: Some(prev.version),
+                is_rollback: false,
+                rollback_from_version: None,
+                created_at: now,
+            })
+        })();
+
+        match tx_res {
+            Ok(rec) => {
+                self.conn.execute_batch("COMMIT;").map_err(|e| {
+                    EngineError::Storage(format!("save_canary_candidate COMMIT failed: {e}"))
+                })?;
+                Ok(rec)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Persists a canary rollout bundle (config, state, lifetime counters, and sliding window).
+    pub fn save_canary_bundle(&self, bundle: &PersistedCanaryBundle) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(&bundle.record.tenant_id);
+        let bundle_json = serde_json::to_string(bundle)
+            .map_err(|e| EngineError::Storage(format!("serialize canary bundle failed: {e}")))?;
+        self.conn
+            .execute(
+                "INSERT INTO workflow_canaries (
+                    tenant_id, workflow_id, stable_version, canary_version,
+                    weight_pct, state, bundle_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(tenant_id, workflow_id) DO UPDATE SET
+                    stable_version = excluded.stable_version,
+                    canary_version = excluded.canary_version,
+                    weight_pct = excluded.weight_pct,
+                    state = excluded.state,
+                    bundle_json = excluded.bundle_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    tid,
+                    bundle.record.workflow_id,
+                    bundle.record.stable_version as i64,
+                    bundle.record.canary_version as i64,
+                    i64::from(bundle.record.weight_pct),
+                    bundle.record.state.as_str(),
+                    bundle_json,
+                    bundle.record.updated_at,
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("save_canary_bundle failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads a persisted canary rollout bundle for the default tenant.
+    pub fn get_canary_bundle(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<PersistedCanaryBundle>, EngineError> {
+        self.get_canary_bundle_for_tenant(DEFAULT_TENANT_ID, workflow_id)
+    }
+
+    /// Loads a persisted canary rollout bundle scoped to `tenant_id`.
+    pub fn get_canary_bundle_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<PersistedCanaryBundle>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let raw_opt: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT bundle_json FROM workflow_canaries
+                 WHERE tenant_id = ?1 AND workflow_id = ?2",
+                params![tid, workflow_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(format!("get_canary_bundle failed: {e}")))?;
+        match raw_opt {
+            Some(raw) => {
+                let bundle: PersistedCanaryBundle = serde_json::from_str(&raw).map_err(|e| {
+                    EngineError::Storage(format!("decode canary bundle failed: {e}"))
+                })?;
+                Ok(Some(bundle))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all persisted canary bundles across all tenants (used at server startup).
+    pub fn list_all_canary_bundles(&self) -> Result<Vec<PersistedCanaryBundle>, EngineError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT bundle_json FROM workflow_canaries
+                 ORDER BY tenant_id ASC, workflow_id ASC",
+            )
+            .map_err(|e| EngineError::Storage(format!("list_all_canary_bundles prepare: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| EngineError::Storage(format!("list_all_canary_bundles query: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw =
+                row.map_err(|e| EngineError::Storage(format!("list_all_canary_bundles row: {e}")))?;
+            let bundle: PersistedCanaryBundle = serde_json::from_str(&raw)
+                .map_err(|e| EngineError::Storage(format!("decode canary bundle failed: {e}")))?;
+            out.push(bundle);
+        }
+        Ok(out)
+    }
+
+    /// Lists all persisted canary rollout records scoped to `tenant_id`.
+    pub fn list_canary_rollouts_for_tenant(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<CanaryRolloutRecord>, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT bundle_json FROM workflow_canaries
+                 WHERE tenant_id = ?1
+                 ORDER BY workflow_id ASC",
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("list_canary_rollouts_for_tenant prepare: {e}"))
+            })?;
+        let rows = stmt
+            .query_map(params![tid], |r| r.get::<_, String>(0))
+            .map_err(|e| {
+                EngineError::Storage(format!("list_canary_rollouts_for_tenant query: {e}"))
+            })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| {
+                EngineError::Storage(format!("list_canary_rollouts_for_tenant row: {e}"))
+            })?;
+            let bundle: PersistedCanaryBundle = serde_json::from_str(&raw)
+                .map_err(|e| EngineError::Storage(format!("decode canary bundle failed: {e}")))?;
+            out.push(bundle.record);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a persisted canary rollout scoped to `tenant_id`.
+    pub fn delete_canary_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+    ) -> Result<bool, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let affected = self
+            .conn
+            .execute(
+                "DELETE FROM workflow_canaries WHERE tenant_id = ?1 AND workflow_id = ?2",
+                params![tid, workflow_id],
+            )
+            .map_err(|e| EngineError::Storage(format!("delete_canary_for_tenant failed: {e}")))?;
+        Ok(affected > 0)
+    }
+
+    /// Records a canary lifecycle audit event (`canary_configure`, `canary_promote`,
+    /// `canary_rollback`, `canary_auto_rollback`) in `workflow_audit_log`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_canary_audit_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        action: &str,
+        from_version: Option<u64>,
+        to_version: u64,
+        actor: &str,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let safe_actor = if actor.trim().is_empty() {
+            "system"
+        } else {
+            actor.trim()
+        };
+        self.conn
+            .execute(
+                "INSERT INTO workflow_audit_log (
+                    tenant_id, workflow_id, action, from_version, to_version,
+                    actor, reason, breaking_changes_json, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)",
+                params![
+                    tid,
+                    workflow_id,
+                    action,
+                    from_version.map(|v| v as i64),
+                    to_version as i64,
+                    safe_actor,
+                    reason,
+                    now
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("record_canary_audit failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Configures and persists a canary rollout in SQLite after verifying both revisions exist.
+    pub fn configure_canary_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        policy: &CanaryPolicyConfig,
+        actor: &str,
+    ) -> Result<PersistedCanaryBundle, EngineError> {
+        let cfg = policy.validate()?;
+        let tid = normalize_tenant_id(tenant_id);
+        if self
+            .get_workflow_revision_for_tenant(tid, workflow_id, cfg.stable_version)?
+            .is_none()
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "workflow '{workflow_id}' stable revision v{} not found",
+                cfg.stable_version
+            )));
+        }
+        if self
+            .get_workflow_revision_for_tenant(tid, workflow_id, cfg.canary_version)?
+            .is_none()
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "workflow '{workflow_id}' canary revision v{} not found",
+                cfg.canary_version
+            )));
+        }
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let state = if cfg.weight_pct == 0 {
+            CanaryState::Paused
+        } else {
+            CanaryState::Active
+        };
+        let bundle = PersistedCanaryBundle {
+            record: CanaryRolloutRecord {
+                tenant_id: tid.to_string(),
+                workflow_id: workflow_id.to_string(),
+                stable_version: cfg.stable_version,
+                canary_version: cfg.canary_version,
+                weight_pct: cfg.weight_pct,
+                max_error_rate_pct: cfg.max_error_rate_pct,
+                min_samples: cfg.min_samples,
+                window_size: cfg.window_size,
+                max_p95_latency_us: cfg.max_p95_latency_us,
+                auto_rollback: cfg.auto_rollback,
+                state,
+                stable_stats: CanaryTrackWindowStats::default(),
+                canary_stats: CanaryTrackWindowStats::default(),
+                rollback_reason: None,
+                rolled_back_at: None,
+                promoted_at: None,
+                updated_at: now,
+            },
+            stable_samples: Vec::new(),
+            canary_samples: Vec::new(),
+        };
+        self.save_canary_bundle(&bundle)?;
+        self.record_canary_audit_for_tenant(
+            tid,
+            workflow_id,
+            "canary_configure",
+            Some(cfg.stable_version),
+            cfg.canary_version,
+            actor,
+            &format!(
+                "weight={}%, max_error_rate={}%, min_samples={}",
+                cfg.weight_pct, cfg.max_error_rate_pct, cfg.min_samples
+            ),
+        )?;
+        Ok(bundle)
+    }
+
+    /// Promotes a persisted canary rollout in SQLite: updates `workflows` to the canary revision,
+    /// sets `state = promoted`, `stable_version = canary_version`, `weight_pct = 0`, and records audit log.
+    pub fn promote_canary_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        actor: &str,
+    ) -> Result<(PersistedCanaryBundle, Workflow), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut bundle = self
+            .get_canary_bundle_for_tenant(tid, workflow_id)?
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "no canary rollout configured for workflow '{workflow_id}'"
+                ))
+            })?;
+        let canary_ver = bundle.record.canary_version;
+        let prev_stable = bundle.record.stable_version;
+        let canary_rev = self
+            .get_workflow_revision_for_tenant(tid, workflow_id, canary_ver)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!(
+                    "workflow '{workflow_id}' canary revision v{canary_ver} not found"
+                ))
+            })?;
+        let promoted_wf = parse_workflow(&canary_rev.json)?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+        self.conn
+            .execute(
+                "INSERT INTO workflows (id, tenant_id, name, active, json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tenant_id, id) DO UPDATE SET
+                    name = excluded.name,
+                    active = excluded.active,
+                    json = excluded.json,
+                    updated_at = excluded.updated_at",
+                params![
+                    workflow_id,
+                    tid,
+                    promoted_wf.name,
+                    i64::from(promoted_wf.active),
+                    canary_rev.json,
+                    now
+                ],
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("promote_canary update workflow failed: {e}"))
+            })?;
+
+        bundle.record.stable_version = canary_ver;
+        bundle.record.weight_pct = 0;
+        bundle.record.state = CanaryState::Promoted;
+        bundle.record.promoted_at = Some(now.clone());
+        bundle.record.updated_at = now;
+        self.save_canary_bundle(&bundle)?;
+        self.record_canary_audit_for_tenant(
+            tid,
+            workflow_id,
+            "canary_promote",
+            Some(prev_stable),
+            canary_ver,
+            actor,
+            &format!("promoted canary v{canary_ver} over stable v{prev_stable}"),
+        )?;
+        Ok((bundle, promoted_wf))
+    }
+
+    /// Rolls back a persisted canary rollout in SQLite to `0%` canary, restores `workflows` to
+    /// `stable_version`, and logs a `canary_rollback` / `canary_auto_rollback` audit entry.
+    pub fn rollback_canary_for_tenant(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        actor: &str,
+        reason: &str,
+        is_auto: bool,
+    ) -> Result<(PersistedCanaryBundle, Workflow), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut bundle = self
+            .get_canary_bundle_for_tenant(tid, workflow_id)?
+            .ok_or_else(|| {
+                EngineError::InvalidInput(format!(
+                    "no canary rollout configured for workflow '{workflow_id}'"
+                ))
+            })?;
+        let stable_ver = bundle.record.stable_version;
+        let canary_ver = bundle.record.canary_version;
+        let stable_rev = self
+            .get_workflow_revision_for_tenant(tid, workflow_id, stable_ver)?
+            .ok_or_else(|| {
+                EngineError::Storage(format!(
+                    "workflow '{workflow_id}' stable revision v{stable_ver} not found"
+                ))
+            })?;
+        let stable_wf = parse_workflow(&stable_rev.json)?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let clean_reason = if reason.trim().is_empty() {
+            "manual rollback".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+
+        self.conn
+            .execute(
+                "INSERT INTO workflows (id, tenant_id, name, active, json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(tenant_id, id) DO UPDATE SET
+                    name = excluded.name,
+                    active = excluded.active,
+                    json = excluded.json,
+                    updated_at = excluded.updated_at",
+                params![
+                    workflow_id,
+                    tid,
+                    stable_wf.name,
+                    i64::from(stable_wf.active),
+                    stable_rev.json,
+                    now
+                ],
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("rollback_canary restore workflow failed: {e}"))
+            })?;
+
+        bundle.record.weight_pct = 0;
+        bundle.record.state = CanaryState::RolledBack;
+        bundle.record.rollback_reason = Some(clean_reason.clone());
+        bundle.record.rolled_back_at = Some(now.clone());
+        bundle.record.updated_at = now;
+        self.save_canary_bundle(&bundle)?;
+        self.record_canary_audit_for_tenant(
+            tid,
+            workflow_id,
+            if is_auto {
+                "canary_auto_rollback"
+            } else {
+                "canary_rollback"
+            },
+            Some(canary_ver),
+            stable_ver,
+            actor,
+            &clean_reason,
+        )?;
+        Ok((bundle, stable_wf))
     }
 }
 

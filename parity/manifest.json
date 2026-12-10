@@ -1892,6 +1892,216 @@
       "category": "e2e-pass13",
       "description": "Flagship Pass 13 distributed control plane combining 6 competing cluster workers + dead-worker takeover + zombie fencing + live webhook W3C OTLP /api/v1/traces + chaos CB/DLQ verification",
       "fixture": "fixtures/315_e2e_pass13_flagship_distributed_cluster_otlp_chaos_control_plane.json"
+    },
+    {
+      "id": "316_canary_deterministic_weight_split_and_sticky_idempotency",
+      "category": "canary-rollout",
+      "description": "Live WebhookServer splits traffic deterministically at weight_pct=50 between stable v1 and canary v2 with sticky Idempotency-Key retries",
+      "fixture": "fixtures/316_canary_deterministic_weight_split_and_sticky_idempotency.json"
+    },
+    {
+      "id": "317_canary_weight_boundaries_zero_and_hundred",
+      "category": "canary-rollout",
+      "description": "Canary controller enforces exact boundary routing: weight_pct=0 routes 100% to stable v1 and weight_pct=100 routes 100% to canary v2",
+      "fixture": "fixtures/317_canary_weight_boundaries_zero_and_hundred.json"
+    },
+    {
+      "id": "318_canary_auto_rollback_on_error_budget_breach",
+      "category": "canary-rollout",
+      "description": "Canary error rate exceeding max_error_rate_pct after min_samples automatically trips rollback to 0% canary, emits X-Canary-Auto-Rolled-Back header, records audit log & Prometheus counters, and recovers retries on stable v1",
+      "fixture": "fixtures/318_canary_auto_rollback_on_error_budget_breach.json"
+    },
+    {
+      "id": "319_canary_min_samples_guard_prevents_premature_rollback",
+      "category": "canary-rollout",
+      "description": "Canary min_samples gate prevents premature rollback before reaching sample threshold and stays active when error rate remains within max_error_rate_pct",
+      "fixture": "fixtures/319_canary_min_samples_guard_prevents_premature_rollback.json"
+    },
+    {
+      "id": "320_canary_p95_latency_and_separate_track_windows",
+      "category": "canary-rollout",
+      "description": "Canary controller tracks separate stable & canary sliding windows for error rate and p50/p95/max latency and supports optional max_p95_latency_us auto-rollback",
+      "fixture": "fixtures/320_canary_p95_latency_and_separate_track_windows.json"
+    },
+    {
+      "id": "321_canary_manual_promote_switches_stable_version",
+      "category": "canary-rollout",
+      "description": "Staging canaryWorkflow inline via POST /api/v1/workflows/{id}/canary followed by POST .../canary/promote switches 100% live traffic to v2 and records canary_promote audit entry",
+      "fixture": "fixtures/321_canary_manual_promote_switches_stable_version.json"
+    },
+    {
+      "id": "322_canary_manual_rollback_restores_stable_and_audits",
+      "category": "canary-rollout",
+      "description": "Manual POST /api/v1/workflows/{id}/canary/rollback immediately sets weight_pct=0, restores stable v1 traffic, and persists custom rollback reason in workflow_audit_log",
+      "fixture": "fixtures/322_canary_manual_rollback_restores_stable_and_audits.json"
+    },
+    {
+      "id": "323_canary_multi_tenant_isolation_and_rbac_scopes",
+      "category": "canary-rollout",
+      "description": "Canary REST API strictly enforces tenant isolation (404 cross-tenant) and RBAC scopes (viewer GET 200 / POST 403, editor/admin POST 200)",
+      "fixture": "fixtures/323_canary_multi_tenant_isolation_and_rbac_scopes.json"
+    },
+    {
+      "id": "324_canary_sqlite_persistence_survives_server_restart",
+      "category": "canary-rollout",
+      "description": "Persisted canary rollout configuration, state, and sliding-window stats survive WebhookServer shutdown and restart against the same SQLite database",
+      "fixture": "fixtures/324_canary_sqlite_persistence_survives_server_restart.json"
+    },
+    {
+      "id": "325_canary_cron_schedule_split_and_invalid_policy_rejection",
+      "category": "canary-rollout",
+      "description": "Canary splitting and auto-rollback work on scheduleTrigger cron ticks while invalid policies (weight>100, min_samples=0, same version) return HTTP 400",
+      "fixture": "fixtures/325_canary_cron_schedule_split_and_invalid_policy_rejection.json"
+    },
+    {
+      "id": "326_sql_transform_group_by_having_order_by_typed_rows",
+      "category": "sql-transform",
+      "description": "SqlTransform runs GROUP BY, HAVING, ROUND(AVG), COUNT, SUM, ORDER BY over ephemeral :memory: items table and emits typed JSON rows",
+      "fixture": "fixtures/326_sql_transform_group_by_having_order_by_typed_rows.json"
+    },
+    {
+      "id": "327_sql_transform_window_functions_rank_running_total_lag",
+      "category": "sql-transform",
+      "description": "SqlTransform executes SQLite analytical window functions (ROW_NUMBER, SUM OVER, LAG) over partitioned rows",
+      "fixture": "fixtures/327_sql_transform_window_functions_rank_running_total_lag.json"
+    },
+    {
+      "id": "328_sql_transform_cte_self_join_and_case_when",
+      "category": "sql-transform",
+      "description": "SqlTransform executes WITH CTE + self-JOIN on items table + CASE WHEN classification",
+      "fixture": "fixtures/328_sql_transform_cte_self_join_and_case_when.json"
+    },
+    {
+      "id": "329_sql_transform_multi_input_join_and_additional_tables",
+      "category": "sql-transform",
+      "description": "SqlTransform joins primary items table with second input branch (items2) and additionalTables lookup via LEFT JOIN",
+      "fixture": "fixtures/329_sql_transform_multi_input_join_and_additional_tables.json"
+    },
+    {
+      "id": "330_sql_transform_typed_booleans_nested_json_extract_and_nulls",
+      "category": "sql-transform",
+      "description": "SqlTransform preserves JSON boolean and nested object/array types and supports json_extract(_raw_json, ...) and NULLs",
+      "fixture": "fixtures/330_sql_transform_typed_booleans_nested_json_extract_and_nulls.json"
+    },
+    {
+      "id": "331_sql_transform_bound_named_and_positional_parameters",
+      "category": "sql-transform",
+      "description": "SqlTransform safely binds named :param query parameters preventing SQL injection",
+      "fixture": "fixtures/331_sql_transform_bound_named_and_positional_parameters.json"
+    },
+    {
+      "id": "332_sql_transform_empty_input_and_max_rows_guard",
+      "category": "sql-transform",
+      "description": "SqlTransform handles empty item array cleanly (COUNT(*)=0) and enforces explicit maxRows cap",
+      "fixture": "fixtures/332_sql_transform_empty_input_and_max_rows_guard.json"
+    },
+    {
+      "id": "333_sql_transform_sandbox_blocks_attach_and_multi_statement",
+      "category": "sql-transform",
+      "description": "SqlTransform sandbox strictly blocks ATTACH DATABASE and multi-statement smuggling",
+      "fixture": "fixtures/333_sql_transform_sandbox_blocks_attach_and_multi_statement.json"
+    },
+    {
+      "id": "334_sql_transform_sandbox_blocks_pragma_and_load_extension",
+      "category": "sql-transform",
+      "description": "SqlTransform sandbox strictly blocks PRAGMA and load_extension function calls",
+      "fixture": "fixtures/334_sql_transform_sandbox_blocks_pragma_and_load_extension.json"
+    },
+    {
+      "id": "335_sql_transform_sandbox_blocks_pragma_while_allowing_string_literals_and_replace",
+      "category": "sql-transform",
+      "description": "SqlTransform allows forbidden words inside single-quoted string literals and scalar REPLACE() while blocking real PRAGMA statements",
+      "fixture": "fixtures/335_sql_transform_sandbox_blocks_pragma_while_allowing_string_literals_and_replace.json"
+    },
+    {
+      "id": "336_schema_validate_type_required_properties_dual_output",
+      "category": "schema-validate",
+      "description": "SchemaValidate routes valid items to output 0 untouched and invalid items with RFC 6901 JSON-Pointer errors to output 1",
+      "fixture": "fixtures/336_schema_validate_type_required_properties_dual_output.json"
+    },
+    {
+      "id": "337_schema_validate_additional_properties_false_and_schema",
+      "category": "schema-validate",
+      "description": "SchemaValidate enforces additionalProperties:false rejecting unknown fields with JSON-Pointer path and subschema additionalProperties",
+      "fixture": "fixtures/337_schema_validate_additional_properties_false_and_schema.json"
+    },
+    {
+      "id": "338_schema_validate_numeric_bounds_min_max_exclusive_multiple_of",
+      "category": "schema-validate",
+      "description": "SchemaValidate validates minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf, and integer vs float",
+      "fixture": "fixtures/338_schema_validate_numeric_bounds_min_max_exclusive_multiple_of.json"
+    },
+    {
+      "id": "339_schema_validate_string_unicode_lengths_pattern_and_format",
+      "category": "schema-validate",
+      "description": "SchemaValidate validates minLength/maxLength on Unicode code points, regex pattern, and opt-in validateFormat",
+      "fixture": "fixtures/339_schema_validate_string_unicode_lengths_pattern_and_format.json"
+    },
+    {
+      "id": "340_schema_validate_enum_and_const_exact_matching",
+      "category": "schema-validate",
+      "description": "SchemaValidate enforces enum and const keywords with JSON Schema structural equality",
+      "fixture": "fixtures/340_schema_validate_enum_and_const_exact_matching.json"
+    },
+    {
+      "id": "341_schema_validate_combinators_oneof_anyof_allof_not",
+      "category": "schema-validate",
+      "description": "SchemaValidate evaluates oneOf (exact 1 match), anyOf, allOf, and not combinators",
+      "fixture": "fixtures/341_schema_validate_combinators_oneof_anyof_allof_not.json"
+    },
+    {
+      "id": "342_schema_validate_arrays_items_prefix_items_unique_and_rfc6901_escaping",
+      "category": "schema-validate",
+      "description": "SchemaValidate validates array items, prefixItems, uniqueItems, and emits RFC 6901 escaped nested pointers",
+      "fixture": "fixtures/342_schema_validate_arrays_items_prefix_items_unique_and_rfc6901_escaping.json"
+    },
+    {
+      "id": "343_schema_validate_local_defs_ref_and_if_then_else",
+      "category": "schema-validate",
+      "description": "SchemaValidate resolves Draft-2020-12 $defs/#/$defs $ref and conditional if/then/else schemas",
+      "fixture": "fixtures/343_schema_validate_local_defs_ref_and_if_then_else.json"
+    },
+    {
+      "id": "344_schema_validate_target_field_merge_mode_and_fail_on_invalid",
+      "category": "schema-validate",
+      "description": "SchemaValidate validates nested targetField with outputMode:merge and enforces failOnInvalid hard gate",
+      "fixture": "fixtures/344_schema_validate_target_field_merge_mode_and_fail_on_invalid.json"
+    },
+    {
+      "id": "345_schema_validate_external_ref_blocked_and_boolean_schema",
+      "category": "schema-validate",
+      "description": "SchemaValidate strictly blocks external HTTP $ref (SSRF defense) cleanly without panicking",
+      "fixture": "fixtures/345_schema_validate_external_ref_blocked_and_boolean_schema.json"
+    },
+    {
+      "id": "346_e2e_pass14_schema_gate_to_sql_transform_analytical_pipeline",
+      "category": "e2e-pass14",
+      "description": "End-to-end SchemaValidate dual-output contract gate feeding valid items into SqlTransform GROUP BY + WINDOW analytics and invalid items into quarantine branch",
+      "fixture": "fixtures/346_e2e_pass14_schema_gate_to_sql_transform_analytical_pipeline.json"
+    },
+    {
+      "id": "347_e2e_pass14_live_webhook_canary_schema_sql_pipeline_promote",
+      "category": "e2e-pass14",
+      "description": "End-to-end live WebhookServer canary rollout splitting deterministic webhook traffic between stable v1 and canary v2 (SchemaValidate + SqlTransform analytics), followed by promotion to v2",
+      "fixture": "fixtures/347_e2e_pass14_live_webhook_canary_schema_sql_pipeline_promote.json"
+    },
+    {
+      "id": "348_e2e_pass14_live_canary_auto_rollback_dlq_and_otlp_trace",
+      "category": "e2e-pass14",
+      "description": "End-to-end live WebhookServer canary error-budget breach capturing DLQ + OTLP spans (n8n.canary.track / auto_rolled_back) -> tripping 0% auto-rollback -> automatic retry recovery on stable v1",
+      "fixture": "fixtures/348_e2e_pass14_live_canary_auto_rollback_dlq_and_otlp_trace.json"
+    },
+    {
+      "id": "349_e2e_pass14_canary_sql_sandbox_defense_and_multi_tenant_metrics",
+      "category": "e2e-pass14",
+      "description": "End-to-end multi-tenant WebhookServer proving canary RBAC + cross-tenant isolation + SqlTransform ATTACH/PRAGMA sandbox rejection + Prometheus canary metrics",
+      "fixture": "fixtures/349_e2e_pass14_canary_sql_sandbox_defense_and_multi_tenant_metrics.json"
+    },
+    {
+      "id": "350_e2e_pass14_flagship_canary_sql_schema_full_stack",
+      "category": "e2e-pass14",
+      "description": "Flagship Pass 14 full-stack scenario: v1 stable -> buggy v2 canary auto-rollback at min_samples -> stable recovery -> inline fixed v3 canary (SchemaValidate + SqlTransform Window/CTE + OTLP) -> sticky split -> promote v3 -> SQLite restart durability",
+      "fixture": "fixtures/350_e2e_pass14_flagship_canary_sql_schema_full_stack.json"
     }
   ]
 }

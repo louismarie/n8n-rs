@@ -1,0 +1,5 @@
+{
+  "canary_scenario": {
+    "mode": "weight_boundaries_0_and_100"
+  }
+}

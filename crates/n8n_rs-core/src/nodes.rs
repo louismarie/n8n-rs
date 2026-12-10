@@ -33,7 +33,9 @@ use crate::nodes_pass8::{
 };
 use crate::oauth2::{is_oauth2_cred_type, OAuth2RuntimeState};
 use crate::protobuf::exec_protobuf_node;
+use crate::schema_validate::exec_schema_validate;
 use crate::secrets::SecretsManager;
+use crate::sql_transform::exec_sql_transform;
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::telemetry::{
     now_unix_nanos, OtlpAnyValue, OtlpSpan, OtlpSpanKind, OtlpStatusCode, TraceCollector,
@@ -260,6 +262,13 @@ pub(crate) fn execute_builtin_node_with_runtime(
         "n8n-nodes-base.protobuf" | "n8n-nodes-base.proto" => {
             exec_protobuf_node(node, &primary_items)
         }
+        "n8n-nodes-base.sqlTransform" | "n8n-nodes-base.sqltransform" | "SqlTransform" => {
+            exec_sql_transform(node, inputs, node_outputs, meta, max_items)
+        }
+        "n8n-nodes-base.schemaValidate"
+        | "n8n-nodes-base.schemavalidate"
+        | "n8n-nodes-base.jsonSchemaValidate"
+        | "SchemaValidate" => exec_schema_validate(node, &primary_items, node_outputs, meta),
 
         "n8n-nodes-base.set" | "n8n-nodes-base.editFields" => {
             exec_set(node, &primary_items, node_outputs, meta)
