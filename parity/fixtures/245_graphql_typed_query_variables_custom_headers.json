@@ -1,0 +1,115 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "status": 200,
+      "body": {
+        "data": {
+          "account": {
+            "id": "acc-101",
+            "name": "Northwind",
+            "tier": "enterprise"
+          }
+        }
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "name": "GraphQL Typed Query + Custom Headers",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "QueryAccount",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "operationName": "GetAccount",
+          "query": "query GetAccount($id: ID!, $includeTier: Boolean!) { account(id: $id) { id name tier @include(if: $includeTier) } }",
+          "variables": {
+            "id": "={{ $json.accountId }}",
+            "includeTier": true
+          },
+          "headerParametersUi": {
+            "parameter": [
+              {
+                "name": "X-Client-Name",
+                "value": "n8n-rs-pass12"
+              },
+              {
+                "name": "X-Request-Trace",
+                "value": "={{ $json.traceId }}"
+              }
+            ]
+          },
+          "options": {
+            "timeout": 5000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "QueryAccount",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "accountId": "acc-101",
+      "traceId": "tr-9001"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "QueryAccount": [
+        [
+          {
+            "data": {
+              "account": {
+                "id": "acc-101",
+                "name": "Northwind",
+                "tier": "enterprise"
+              }
+            }
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "headers": {
+          "Content-Type": "application/json",
+          "X-Client-Name": "n8n-rs-pass12",
+          "X-Request-Trace": "tr-9001"
+        },
+        "body": {
+          "operationName": "GetAccount",
+          "query": "query GetAccount($id: ID!, $includeTier: Boolean!) { account(id: $id) { id name tier @include(if: $includeTier) } }",
+          "variables": {
+            "id": "acc-101",
+            "includeTier": true
+          }
+        },
+        "status": 200
+      }
+    ]
+  }
+}

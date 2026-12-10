@@ -1,0 +1,116 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "artifact_uri": "workflows/production_orders.json",
+        "workflow": {
+          "name": "Hardened Production Order Pipeline",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "SignedWebhook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "httpMethod": "POST",
+                "path": "orders/v2",
+                "authentication": "hmacAuth"
+              },
+              "credentials": {
+                "httpHeaderAuth": {
+                  "id": "wh-hmac",
+                  "name": "Orders HMAC"
+                }
+              }
+            },
+            {
+              "id": "2",
+              "name": "FetchGraphQL",
+              "type": "n8n-nodes-base.graphql",
+              "retryOnFail": true,
+              "maxTries": 3,
+              "waitBetweenTries": 200,
+              "credentials": {
+                "oAuth2Api": {
+                  "id": "gql-oauth",
+                  "name": "GraphQL OAuth"
+                }
+              },
+              "parameters": {
+                "endpoint": "https://api.example.com/graphql",
+                "query": "query { orders { id } }",
+                "options": {
+                  "timeout": 10000
+                }
+              }
+            },
+            {
+              "id": "3",
+              "name": "EncodeProto",
+              "type": "n8n-nodes-base.protobuf",
+              "parameters": {
+                "mode": "encode",
+                "schema": {
+                  "fields": [
+                    {
+                      "number": 1,
+                      "name": "id",
+                      "type": "string"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "id": "4",
+              "name": "Reply",
+              "type": "n8n-nodes-base.respondToWebhook",
+              "parameters": {
+                "respondWith": "json",
+                "responseBody": "={{ $json }}"
+              }
+            }
+          ],
+          "connections": {
+            "SignedWebhook": {
+              "main": [
+                [
+                  {
+                    "node": "FetchGraphQL",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "FetchGraphQL": {
+              "main": [
+                [
+                  {
+                    "node": "EncodeProto",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "EncodeProto": {
+              "main": [
+                [
+                  {
+                    "node": "Reply",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 0
+      }
+    ]
+  }
+}

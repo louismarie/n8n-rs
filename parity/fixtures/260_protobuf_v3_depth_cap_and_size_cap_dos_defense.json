@@ -1,0 +1,87 @@
+{
+  "workflow": {
+    "name": "Protobuf Depth & Size Cap Guards",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "DepthGuarded",
+        "type": "n8n-nodes-base.protobuf",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "decode",
+          "inputFormat": "hex",
+          "maxDepth": 2,
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "child",
+                "type": "message",
+                "message": "Rec"
+              }
+            ],
+            "messages": {
+              "Rec": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "child",
+                    "type": "message",
+                    "message": "Rec"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "SizeGuarded",
+        "type": "n8n-nodes-base.protobuf",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "decode",
+          "inputFormat": "hex",
+          "maxBytes": 6
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "DepthGuarded",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "SizeGuarded",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "protobuf": "0a080a060a040a020801"
+    }
+  ],
+  "expected": {
+    "errors_count": 2,
+    "error_substrings": [
+      "nesting depth",
+      "exceeds limit of 6 bytes"
+    ]
+  }
+}

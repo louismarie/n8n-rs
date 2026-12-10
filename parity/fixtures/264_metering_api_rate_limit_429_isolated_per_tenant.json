@@ -1,0 +1,196 @@
+{
+  "server_now_override_unix": 1796900000,
+  "api_keys": [
+    {
+      "key": "api_rl_a",
+      "tenant_id": "tenant-a",
+      "role": "admin",
+      "subject": "a",
+      "scopes": []
+    },
+    {
+      "key": "api_rl_b",
+      "tenant_id": "tenant-b",
+      "role": "admin",
+      "subject": "b",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "tenant-a": [
+      {
+        "id": "wf-a",
+        "name": "A",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "a-hook"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ],
+    "tenant-b": [
+      {
+        "id": "wf-b",
+        "name": "B",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "b-hook"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "tenant-a": {
+      "apiRateLimitPerMin": 60,
+      "apiBurst": 2
+    },
+    "tenant-b": {
+      "apiRateLimitPerMin": 60,
+      "apiBurst": 5
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_a"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_a"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_a"
+      },
+      "expected_status": 429,
+      "expected_headers_present": [
+        "retry-after"
+      ],
+      "expected_headers": {
+        "x-ratelimit-scope": "tenant-api",
+        "x-ratelimit-remaining": "0"
+      },
+      "expected_json_eq": {
+        "kind": "api_rate_limit"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/workflows",
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_b"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "advance_clock_secs": 2,
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_a"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "tenant-a",
+        "totals.rateLimitedApi": 1
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "api_rl_b"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "tenant-b",
+        "totals.rateLimitedApi": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,188 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "status": 200,
+      "body": {
+        "data": {
+          "shipment": {
+            "code": "SHP-77",
+            "weightDelta": -12
+          }
+        }
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "Insecure Draft",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Hook",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "path": "ship"
+              }
+            },
+            {
+              "id": "2",
+              "name": "BadGql",
+              "type": "n8n-nodes-base.graphql",
+              "parameters": {
+                "endpoint": "http://169.254.169.254/graphql",
+                "headers": {
+                  "Authorization": "Bearer {{SYNTH_GH_TOKEN}}"
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Hook": {
+              "main": [
+                [
+                  {
+                    "node": "BadGql",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": false,
+        "expected_rules": [
+          "N8N-SEC-001",
+          "N8N-SEC-002",
+          "N8N-SEC-003",
+          "N8N-REL-001",
+          "N8N-REL-002"
+        ]
+      }
+    ],
+    "execute_clean_workflow": {
+      "name": "Remediated Production Shipment Sync",
+      "active": true,
+      "nodes": [
+        {
+          "id": "1",
+          "name": "Start",
+          "type": "n8n-nodes-base.manualTrigger",
+          "parameters": {}
+        },
+        {
+          "id": "2",
+          "name": "SafeGql",
+          "type": "n8n-nodes-base.graphql",
+          "retryOnFail": true,
+          "maxTries": 2,
+          "parameters": {
+            "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+            "query": "query { shipment { code weightDelta } }",
+            "dataPath": "data.shipment",
+            "options": {
+              "timeout": 5000
+            }
+          }
+        },
+        {
+          "id": "3",
+          "name": "PbEnc",
+          "type": "n8n-nodes-base.protobuf",
+          "parameters": {
+            "mode": "encode",
+            "schema": {
+              "fields": [
+                {
+                  "number": 1,
+                  "name": "code",
+                  "type": "string"
+                },
+                {
+                  "number": 2,
+                  "name": "weightDelta",
+                  "type": "sint32"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "4",
+          "name": "PbDec",
+          "type": "n8n-nodes-base.protobuf",
+          "parameters": {
+            "mode": "decode",
+            "schema": {
+              "fields": [
+                {
+                  "number": 1,
+                  "name": "code",
+                  "type": "string"
+                },
+                {
+                  "number": 2,
+                  "name": "weightDelta",
+                  "type": "sint32"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "connections": {
+        "Start": {
+          "main": [
+            [
+              {
+                "node": "SafeGql",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        },
+        "SafeGql": {
+          "main": [
+            [
+              {
+                "node": "PbEnc",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        },
+        "PbEnc": {
+          "main": [
+            [
+              {
+                "node": "PbDec",
+                "type": "main",
+                "index": 0
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "expected_execution": {
+      "node_outputs": {
+        "PbDec": [
+          [
+            {
+              "code": "SHP-77",
+              "weightDelta": -12
+            }
+          ]
+        ]
+      }
+    }
+  }
+}

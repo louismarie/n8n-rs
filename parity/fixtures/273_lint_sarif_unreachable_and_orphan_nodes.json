@@ -1,0 +1,103 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "Dead Nodes Workflow",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "ActiveStep",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "3",
+              "name": "DisabledOld",
+              "type": "n8n-nodes-base.set",
+              "disabled": true,
+              "parameters": {}
+            },
+            {
+              "id": "4",
+              "name": "OrphanStep",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "5",
+              "name": "DeadA",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "6",
+              "name": "DeadB",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "7",
+              "name": "OnErr",
+              "type": "n8n-nodes-base.errorTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "8",
+              "name": "HandleErr",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "ActiveStep",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "DeadA": {
+              "main": [
+                [
+                  {
+                    "node": "DeadB",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "OnErr": {
+              "main": [
+                [
+                  {
+                    "node": "HandleErr",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_warning_count": 3,
+        "expected_rules": [
+          "N8N-REL-003"
+        ]
+      }
+    ]
+  }
+}

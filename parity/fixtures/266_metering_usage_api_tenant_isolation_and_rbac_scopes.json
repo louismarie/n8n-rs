@@ -1,0 +1,187 @@
+{
+  "server_now_override_unix": 1796900000,
+  "api_keys": [
+    {
+      "key": "key_viewer_usage",
+      "tenant_id": "t-one",
+      "role": "viewer",
+      "subject": "v1",
+      "scopes": [
+        "usage:read"
+      ]
+    },
+    {
+      "key": "key_no_usage_scope",
+      "tenant_id": "t-one",
+      "role": "editor",
+      "subject": "e1",
+      "scopes": [
+        "workflow:read"
+      ]
+    },
+    {
+      "key": "key_tenant_two",
+      "tenant_id": "t-two",
+      "role": "viewer",
+      "subject": "v2",
+      "scopes": [
+        "usage:read"
+      ]
+    }
+  ],
+  "tenant_workflows": {
+    "t-one": [
+      {
+        "id": "wf-one",
+        "name": "One",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "one"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ],
+    "t-two": [
+      {
+        "id": "wf-two",
+        "name": "Two",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "two"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/t-one/one",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "expected_status": 401
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "key_no_usage_scope"
+      },
+      "expected_status": 403
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage?period=bad-date",
+      "headers": {
+        "X-N8N-API-KEY": "key_viewer_usage"
+      },
+      "expected_status": 400
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "key_viewer_usage"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "t-one",
+        "totals.executionsTotal": 1
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "key_tenant_two"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "t-two",
+        "totals.executionsTotal": 0
+      },
+      "expected_body_not_contains": [
+        "wf-one",
+        "t-one"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "Prod Open Webhook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "OpenWh",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "path": "orders"
+              }
+            }
+          ],
+          "connections": {}
+        },
+        "expected_valid": false,
+        "expected_error_count": 1,
+        "expected_rules": [
+          "N8N-SEC-003"
+        ]
+      },
+      {
+        "workflow": {
+          "name": "Draft Open Webhook",
+          "active": false,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "DraftWh",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "path": "orders",
+                "authentication": "none"
+              }
+            }
+          ],
+          "connections": {}
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 1,
+        "expected_rules": [
+          "N8N-SEC-003"
+        ]
+      },
+      {
+        "workflow": {
+          "name": "Authenticated Webhook",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "HmacWh",
+              "type": "n8n-nodes-base.webhook",
+              "parameters": {
+                "path": "orders",
+                "authentication": "hmacAuth"
+              },
+              "credentials": {
+                "httpHeaderAuth": {
+                  "id": "c1",
+                  "name": "HMAC"
+                }
+              }
+            }
+          ],
+          "connections": {}
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 0
+      }
+    ]
+  }
+}

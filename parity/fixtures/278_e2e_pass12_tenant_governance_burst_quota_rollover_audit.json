@@ -1,0 +1,135 @@
+{
+  "server_now_override_unix": 1798761540,
+  "api_keys": [
+    {
+      "key": "gov_key",
+      "tenant_id": "gov-co",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "gov-co": [
+      {
+        "id": "wf-gov",
+        "name": "Gov Flow",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "gov-in"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "gov-co": {
+      "monthlyExecutionQuota": 2,
+      "webhookRateLimitPerMin": 60,
+      "webhookBurst": 1
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/gov-co/gov-in",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/gov-co/gov-in",
+      "body": {},
+      "expected_status": 429,
+      "expected_json_eq": {
+        "kind": "webhook_rate_limit"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/gov-co/gov-in",
+      "advance_clock_secs": 2,
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/gov-co/gov-in",
+      "advance_clock_secs": 2,
+      "body": {},
+      "expected_status": 429,
+      "expected_json_eq": {
+        "kind": "monthly_quota"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/gov-co/gov-in",
+      "advance_clock_secs": 120,
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage?period=2026-12",
+      "headers": {
+        "X-N8N-API-KEY": "gov_key"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "totals.executionsTotal": 2,
+        "totals.rateLimitedWebhook": 1,
+        "totals.quotaRejected": 1
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage?period=2027-01",
+      "headers": {
+        "X-N8N-API-KEY": "gov_key"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "totals.executionsTotal": 1,
+        "quota.monthlyExecutionsRemaining": 1
+      }
+    }
+  ]
+}

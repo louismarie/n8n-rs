@@ -1,0 +1,46 @@
+{
+  "options": {
+    "http_security_policy": {
+      "ssrf_protection": true
+    }
+  },
+  "workflow": {
+    "name": "GraphQL SSRF Protection",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "MetaGql",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "http://169.254.169.254/graphql",
+          "query": "query { secrets }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "MetaGql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "expect_error_contains": "SSRF blocked"
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "viewer": null
+            },
+            "errors": [
+              {
+                "message": "Permission denied on billing"
+              },
+              {
+                "message": "Audit scope required"
+              }
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "viewer": {
+                "name": "Grace"
+              },
+              "secretField": null
+            },
+            "errors": [
+              {
+                "message": "Partial field restricted"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "name": "GraphQL Error Detection Modes",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "StrictFail",
+        "type": "n8n-nodes-base.graphql",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "query": "query { viewer { billing } }",
+          "failOnErrors": true
+        }
+      },
+      {
+        "id": "3",
+        "name": "PartialOk",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "query": "query { viewer { name } secretField }",
+          "failOnErrors": false
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "StrictFail",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "StrictFail": {
+        "main": [
+          [],
+          [
+            {
+              "node": "PartialOk",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "StrictFail": [
+        [],
+        [
+          {
+            "error": "GraphQL error: Permission denied on billing; Audit scope required"
+          }
+        ]
+      ],
+      "PartialOk": [
+        [
+          {
+            "data": {
+              "viewer": {
+                "name": "Grace"
+              },
+              "secretField": null
+            },
+            "errors": [
+              {
+                "message": "Partial field restricted"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "errors_count": 1,
+    "error_substrings": [
+      "Permission denied on billing"
+    ]
+  }
+}

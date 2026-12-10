@@ -8,13 +8,15 @@ use mock_services::{spawn_mock_redis_server, spawn_mock_s3_server, MockRedisConf
 use n8n_rs_core::{
     build_multipart_form_data, compute_hmac_sha256_hex, compute_shopify_webhook_signature,
     debug_workflow, execute_http_request, execute_http_request_bytes_with_policy,
-    execute_workflow_capturing_failure, execute_workflow_with_options, parse_sse_frames,
-    profile_workflow, validate_workflow, verify_aws_v4_authorization, ApiKeySpec, CredentialCipher,
-    CredentialRecord, CronSchedule, DebugOptions, EnvSecretsConfig, ExecutionOptions,
-    ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy, MisfirePolicy,
-    MultipartOutPart, QueueConfig, ResilienceController, ScheduleTimezone, SecretsConfig,
-    SecretsManager, ServerConfig, Storage, TenantApiToken, TenantRole, WebhookRateLimitConfig,
-    WebhookServer, Workflow, DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS,
+    execute_workflow_capturing_failure, execute_workflow_with_options, lint_workflow_json,
+    parse_sse_frames, profile_workflow, validate_workflow, verify_aws_v4_authorization, ApiKeySpec,
+    CredentialCipher, CredentialRecord, CronSchedule, DebugOptions, EnvSecretsConfig,
+    ExecutionOptions, ExecutionQueue, ExecutionResult, HttpRequestSpec, HttpSecurityPolicy,
+    LintOptions, MisfirePolicy, MultipartOutPart, QueueConfig, ResilienceController,
+    ScheduleTimezone, SecretsConfig, SecretsManager, ServerConfig, Storage, TenantApiToken,
+    TenantQuotaConfig, TenantRole, WebhookRateLimitConfig, WebhookServer, Workflow,
+    DEFAULT_MULTIPART_BOUNDARY, DEFAULT_WEBHOOK_IDEMPOTENCY_TTL_SECS, SARIF_2_1_0_SCHEMA,
+    SARIF_2_1_0_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -185,6 +187,8 @@ struct LiveWebhookRequestSpec {
     advance_resilience_clock_ms: Option<u64>,
     #[serde(default)]
     advance_secrets_clock_ms: Option<u64>,
+    #[serde(default)]
+    hold_concurrency_slots: BTreeMap<String, usize>,
     #[serde(default)]
     follow_redirects: Option<bool>,
     #[serde(default)]
@@ -1010,19 +1014,49 @@ fn eval_live_server_fixture(
         None
     };
 
+    let default_tenant_quota: Option<TenantQuotaConfig> = fixture
+        .get("default_tenant_quota")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?;
+
+    let tenant_quotas: BTreeMap<String, TenantQuotaConfig> = fixture
+        .get("tenant_quotas")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+
+    let persist_db_path: Option<PathBuf> = if fixture
+        .get("server_persist_db")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(std::env::temp_dir().join(format!(
+            "n8n-rs-parity-persist-{}-{ts}.db",
+            std::process::id()
+        )))
+    } else {
+        None
+    };
+
     let is_multi_tenant = !tenant_tokens.is_empty() || !api_keys.is_empty();
     let server = WebhookServer::start(ServerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         workflows_dir: None,
-        inline_workflows: workflows,
-        tenant_workflows,
-        tenant_tokens,
-        api_keys,
+        inline_workflows: workflows.clone(),
+        tenant_workflows: tenant_workflows.clone(),
+        tenant_tokens: tenant_tokens.clone(),
+        api_keys: api_keys.clone(),
         resilience: Some(Arc::clone(&resilience)),
         secrets: secrets_mgr.clone(),
-        db_path: None,
-        encryption_key,
+        default_tenant_quota: default_tenant_quota.clone(),
+        tenant_quotas: tenant_quotas.clone(),
+        db_path: persist_db_path.clone(),
+        encryption_key: encryption_key.clone(),
         enable_cron_runner: false,
         max_upload_bytes,
         default_webhook_rate_limit,
@@ -1212,7 +1246,16 @@ fn eval_live_server_fixture(
         if let Some(follow) = req_spec.follow_redirects {
             client_policy.follow_redirects = follow;
         }
+        let mut held_guards = Vec::new();
+        for (hold_tenant, count) in &req_spec.hold_concurrency_slots {
+            for _ in 0..*count {
+                if let Ok(g) = server.metering().acquire_concurrency_guard(hold_tenant) {
+                    held_guards.push(g);
+                }
+            }
+        }
         let resp = execute_http_request_bytes_with_policy(&spec, raw_ref, &client_policy)?;
+        drop(held_guards);
         if resp.status != req_spec.expected_status {
             server.shutdown();
             return Ok((
@@ -1432,6 +1475,112 @@ fn eval_live_server_fixture(
         let _ = handle.join();
     }
 
+    if let Some(restart_reqs_val) = fixture.get("live_webhook_requests_after_restart") {
+        let restart_reqs: Vec<LiveWebhookRequestSpec> =
+            serde_json::from_value(restart_reqs_val.clone())?;
+        server.shutdown();
+        let server2 = WebhookServer::start(ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workflows_dir: None,
+            inline_workflows: workflows,
+            tenant_workflows,
+            tenant_tokens,
+            api_keys,
+            resilience: Some(Arc::clone(&resilience)),
+            secrets: secrets_mgr,
+            default_tenant_quota,
+            tenant_quotas,
+            db_path: persist_db_path.clone(),
+            encryption_key,
+            enable_cron_runner: false,
+            max_upload_bytes,
+            default_webhook_rate_limit,
+            webhook_idempotency_ttl_secs,
+            now_override_unix: current_clock_unix,
+            ..ServerConfig::default()
+        })?;
+        let base2 = server2.base_url();
+        for (ridx, rspec) in restart_reqs.iter().enumerate() {
+            let mut hdrs = BTreeMap::new();
+            for (hk, hv) in &rspec.headers {
+                hdrs.insert(hk.clone(), hv.clone());
+            }
+            let body_s = rspec
+                .body
+                .as_ref()
+                .map(|b| serde_json::to_string(b).unwrap_or_default());
+            if body_s.is_some() && !hdrs.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+                hdrs.insert("Content-Type".into(), "application/json".into());
+            }
+            let rresp = execute_http_request(&HttpRequestSpec {
+                method: rspec.method.clone(),
+                url: format!("{base2}{}", rspec.path),
+                headers: hdrs,
+                query: rspec.query.clone(),
+                body: body_s,
+                body_json: rspec.body.clone(),
+                timeout_ms: 5_000,
+            })?;
+            if rresp.status != rspec.expected_status {
+                server2.shutdown();
+                if let Some(ref p) = persist_db_path {
+                    let _ = fs::remove_file(p);
+                }
+                return Ok((
+                    false,
+                    ridx,
+                    format!(
+                        "post-restart req {ridx} status mismatch: expected {}, got {}",
+                        rspec.expected_status, rresp.status
+                    ),
+                ));
+            }
+            for (dot_path, exp_v) in &rspec.expected_json_eq {
+                let actual_v = resolve_dot_path(&rresp.body_json, dot_path);
+                if actual_v != Some(exp_v) {
+                    server2.shutdown();
+                    if let Some(ref p) = persist_db_path {
+                        let _ = fs::remove_file(p);
+                    }
+                    return Ok((
+                        false,
+                        ridx,
+                        format!(
+                            "post-restart req {ridx} json path '{dot_path}' mismatch: expected {exp_v}, got {actual_v:?}"
+                        ),
+                    ));
+                }
+            }
+            for needle in &rspec.expected_body_contains {
+                if !rresp.body_text.contains(needle) {
+                    server2.shutdown();
+                    if let Some(ref p) = persist_db_path {
+                        let _ = fs::remove_file(p);
+                    }
+                    return Ok((
+                        false,
+                        ridx,
+                        format!("post-restart req {ridx} body missing '{needle}'"),
+                    ));
+                }
+            }
+        }
+        server2.shutdown();
+        if let Some(ref p) = persist_db_path {
+            let _ = fs::remove_file(p);
+        }
+        return Ok((
+            true,
+            requests.len() + restart_reqs.len(),
+            format!(
+                "{} pre-restart + {} post-restart persisted HTTP round-trip(s) verified",
+                requests.len(),
+                restart_reqs.len()
+            ),
+        ));
+    }
+
     if is_multi_tenant
         || fixture
             .get("skip_default_executions_check")
@@ -1439,6 +1588,9 @@ fn eval_live_server_fixture(
             .unwrap_or(false)
     {
         server.shutdown();
+        if let Some(ref p) = persist_db_path {
+            let _ = fs::remove_file(p);
+        }
         return Ok((
             true,
             requests.len(),
@@ -3680,7 +3832,252 @@ fn eval_schedule_engine_scenario_fixture(
     ))
 }
 
+fn eval_lint_scenario_fixture(
+    fixture: Value,
+) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    let scen = &fixture["lint_scenario"];
+    let cases = scen["cases"]
+        .as_array()
+        .ok_or("lint_scenario missing 'cases' array")?;
+
+    // Assemble synthetic secret test vectors dynamically so zero forbidden literals live in fixtures
+    let synth_gh = format!("{}{}SyntheticTok998877", "gh", "p_");
+    let synth_live = format!("{}{}SyntheticKey554433", "sk_", "live_");
+    let synth_iam = format!("{}{}EXAMPLE123456789", "AK", "IA");
+    let synth_hook = format!(
+        "https://{}{}/T00000/B00000/SynthHookSecret88",
+        "hooks.example.test", "/services"
+    );
+    let synth_secrets = [
+        ("{{SYNTH_GH_TOKEN}}", synth_gh.as_str()),
+        ("{{SYNTH_LIVE_KEY}}", synth_live.as_str()),
+        ("{{SYNTH_IAM_KEY}}", synth_iam.as_str()),
+        ("{{SYNTH_WEBHOOK_URL}}", synth_hook.as_str()),
+    ];
+
+    let mut verified = 0usize;
+    for (idx, case) in cases.iter().enumerate() {
+        let mut wf_val = case["workflow"].clone();
+        let mut injected_secrets: Vec<String> = Vec::new();
+        for (placeholder, actual) in &synth_secrets {
+            let before = serde_json::to_string(&wf_val).unwrap_or_default();
+            if before.contains(placeholder) {
+                replace_placeholder(&mut wf_val, placeholder, actual);
+                injected_secrets.push((*actual).to_string());
+            }
+        }
+        if let Some(extra_redacts) = case
+            .get("assert_redacted_secrets")
+            .and_then(Value::as_array)
+        {
+            for s in extra_redacts.iter().filter_map(Value::as_str) {
+                injected_secrets.push(s.to_string());
+            }
+        }
+
+        let raw_json = serde_json::to_string_pretty(&wf_val)?;
+        let opts: LintOptions = case
+            .get("options")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default();
+
+        let report = lint_workflow_json(&raw_json, &opts)?;
+        let sarif = report.to_sarif_json(
+            case.get("artifact_uri")
+                .and_then(Value::as_str)
+                .unwrap_or("workflows/sample.json"),
+        );
+
+        // Validate OASIS SARIF 2.1.0 schema envelope invariants on EVERY case
+        if sarif["$schema"] != json!(SARIF_2_1_0_SCHEMA)
+            || sarif["version"] != json!(SARIF_2_1_0_VERSION)
+            || sarif["runs"][0]["tool"]["driver"]["name"] != json!("n8n-rs")
+        {
+            return Ok((
+                false,
+                idx,
+                format!("lint case {idx} invalid SARIF 2.1.0 envelope"),
+            ));
+        }
+        let rules_len = sarif["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0);
+        let results_arr = sarif["runs"][0]["results"]
+            .as_array()
+            .ok_or("SARIF runs[0].results missing")?;
+        if results_arr.len() != report.findings.len() {
+            return Ok((
+                false,
+                idx,
+                format!(
+                    "lint case {idx} SARIF results count {} != report findings {}",
+                    results_arr.len(),
+                    report.findings.len()
+                ),
+            ));
+        }
+        for res_item in results_arr {
+            let ridx = res_item["ruleIndex"].as_u64().unwrap_or(u64::MAX) as usize;
+            let start_line = res_item["locations"][0]["physicalLocation"]["region"]["startLine"]
+                .as_u64()
+                .unwrap_or(0);
+            let fp = res_item["partialFingerprints"]["primaryLocationLineHash"]
+                .as_str()
+                .unwrap_or("");
+            if ridx >= rules_len || start_line < 1 || fp.len() < 16 {
+                return Ok((
+                    false,
+                    idx,
+                    format!("lint case {idx} malformed SARIF result metadata: {res_item}"),
+                ));
+            }
+        }
+
+        // Strict zero-leak check across BOTH JSON report and SARIF 2.1.0 output
+        let report_str = serde_json::to_string(&report)?;
+        let sarif_str = serde_json::to_string(&sarif)?;
+        for sec in &injected_secrets {
+            if report_str.contains(sec) || sarif_str.contains(sec) {
+                return Ok((
+                    false,
+                    idx,
+                    format!("lint case {idx} leaked secret literal into lint/SARIF output"),
+                ));
+            }
+        }
+
+        if let Some(exp_valid) = case.get("expected_valid").and_then(Value::as_bool) {
+            if report.valid != exp_valid {
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "lint case {idx} valid mismatch: expected {exp_valid}, got {} (findings: {:?})",
+                        report.valid, report.summary_by_rule
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_errs) = case.get("expected_error_count").and_then(Value::as_u64) {
+            if report.error_count != exp_errs as usize {
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "lint case {idx} error_count mismatch: expected {exp_errs}, got {} ({:?})",
+                        report.error_count, report.summary_by_rule
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_warns) = case.get("expected_warning_count").and_then(Value::as_u64) {
+            if report.warning_count != exp_warns as usize {
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "lint case {idx} warning_count mismatch: expected {exp_warns}, got {} ({:?})",
+                        report.warning_count, report.summary_by_rule
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_rules) = case.get("expected_rules").and_then(Value::as_array) {
+            let actual_rules: BTreeSet<&str> =
+                report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+            let expected_set: BTreeSet<&str> = exp_rules.iter().filter_map(Value::as_str).collect();
+            if actual_rules != expected_set {
+                return Ok((
+                    false,
+                    idx,
+                    format!(
+                        "lint case {idx} rule set mismatch: expected {expected_set:?}, got {actual_rules:?}"
+                    ),
+                ));
+            }
+        }
+        if let Some(exp_rule_counts) = case.get("expected_rule_counts").and_then(Value::as_object) {
+            for (rid, cnt_val) in exp_rule_counts {
+                let exp_c = cnt_val.as_u64().unwrap_or(0) as usize;
+                let act_c = report.summary_by_rule.get(rid).copied().unwrap_or(0);
+                if act_c != exp_c {
+                    return Ok((
+                        false,
+                        idx,
+                        format!(
+                            "lint case {idx} rule '{rid}' count mismatch: expected {exp_c}, got {act_c}"
+                        ),
+                    ));
+                }
+            }
+        }
+        verified += 1;
+    }
+
+    // Optional execution of a verified clean workflow after lint gate passes
+    if let Some(exec_wf_val) = scen.get("execute_clean_workflow") {
+        let mut wf_val = exec_wf_val.clone();
+        let mock_srv = if let Some(routes_val) = fixture.get("mock_http") {
+            let routes: Vec<MockHttpRoute> = serde_json::from_value(routes_val.clone())?;
+            let expected_n = fixture
+                .get("mock_http_expected_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(routes.len());
+            let srv = spawn_mock_http_server(routes, expected_n)?;
+            replace_placeholder(&mut wf_val, "{{MOCK_SERVER_URL}}", &srv.base_url);
+            Some(srv.handle)
+        } else {
+            None
+        };
+        let lint_opts = LintOptions {
+            allowed_hosts: BTreeSet::from(["127.0.0.1".to_string()]),
+            ..LintOptions::default()
+        };
+        let clean_raw = serde_json::to_string_pretty(&wf_val)?;
+        let clean_rep = lint_workflow_json(&clean_raw, &lint_opts)?;
+        if !clean_rep.valid || clean_rep.warning_count > 0 {
+            return Ok((
+                false,
+                verified,
+                format!(
+                    "remediated workflow failed strict lint gate: {:?}",
+                    clean_rep.findings
+                ),
+            ));
+        }
+        let wf: Workflow = serde_json::from_value(wf_val)?;
+        let input_items: Vec<Value> = scen
+            .get("input_items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![json!({})]);
+        let res = execute_workflow_with_options(&wf, input_items, &ExecutionOptions::default())?;
+        if let Some(h) = mock_srv {
+            let _ = h.join();
+        }
+        if let Some(exp_val) = scen.get("expected_execution") {
+            let exp: ExpectedAssertions = serde_json::from_value(exp_val.clone())?;
+            if let Err(msg) = verify_assertions(&res, &exp, None) {
+                return Ok((false, verified, msg));
+            }
+        }
+        verified += 1;
+    }
+
+    Ok((
+        true,
+        verified,
+        format!("{verified} SARIF 2.1.0 workflow security & reliability lint case(s) verified"),
+    ))
+}
+
 fn eval_fixture(mut fixture: Value) -> Result<(bool, usize, String), Box<dyn std::error::Error>> {
+    if fixture.get("lint_scenario").is_some() {
+        return eval_lint_scenario_fixture(fixture);
+    }
     if fixture.get("secrets_rotation_scenario").is_some() {
         return eval_secrets_rotation_scenario_fixture(fixture);
     }
@@ -5452,7 +5849,281 @@ fn run_live_pg16_docker_oracle_check() -> Result<(), Box<dyn std::error::Error>>
         );
     }
 
-    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay verified, container cleaned up)");
+    // Pass 12 live PG16 verification:
+    // Loopback GraphQL cursor-paginated server + OAuth2 401 refresh -> Pure-Rust Protobuf wire
+    // encode/decode -> Live PG16 UPSERT RETURNING * inside multi-tenant metered WebhookServer ->
+    // Monthly quota 429 + GET /api/v1/usage + GET /metrics + SARIF 2.1.0 workflow lint pass!
+    let p12_gql_routes: Vec<MockHttpRoute> = serde_json::from_value(json!([
+        {
+            "method": "POST",
+            "path_prefix": "/oauth/token",
+            "status": 200,
+            "body": {
+                "access_token": "gql_p12_fresh_tok_8899",
+                "refresh_token": "gql_p12_rot_ref_7766",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            }
+        },
+        {
+            "method": "POST",
+            "path_prefix": "/graphql",
+            "sequence": [
+                {
+                    "status": 401,
+                    "status_text": "Unauthorized",
+                    "body": {"error": "token_expired"}
+                },
+                {
+                    "status": 200,
+                    "body": {
+                        "data": {
+                            "items": {
+                                "nodes": [{"sku": "PB-1", "delta": -42}],
+                                "pageInfo": {"hasNextPage": true, "endCursor": "cur-p1"}
+                            }
+                        }
+                    }
+                },
+                {
+                    "status": 200,
+                    "body": {
+                        "data": {
+                            "items": {
+                                "nodes": [{"sku": "PB-2", "delta": 99}],
+                                "pageInfo": {"hasNextPage": false, "endCursor": "cur-p2"}
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    ]))?;
+    let p12_gql_mock = spawn_mock_http_server(p12_gql_routes, 4)?;
+    let p12_wf_json = json!({
+        "id": "wf-p12-oracle",
+        "name": "Pass12 PG16 GraphQL Protobuf Metered Pipeline",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": {
+                    "httpMethod": "POST",
+                    "path": "p12-sync",
+                    "authentication": "headerAuth"
+                },
+                "credentials": {"httpHeaderAuth": {"id": "wh-p12", "name": "WH P12"}}
+            },
+            {
+                "id": "2",
+                "name": "FetchGraphQL",
+                "type": "n8n-nodes-base.graphql",
+                "retryOnFail": true,
+                "maxTries": 2,
+                "credentials": {"oAuth2Api": {"id": "gql-p12-oauth", "name": "GQL OAuth"}},
+                "parameters": {
+                    "endpoint": format!("{}/graphql", p12_gql_mock.base_url),
+                    "query": "query ListItems($after: String) { items(after: $after) { nodes { sku delta } pageInfo { hasNextPage endCursor } } }",
+                    "options": {"timeout": 5000},
+                    "pagination": {
+                        "enabled": true,
+                        "cursorVariable": "after",
+                        "nodesPath": "data.items.nodes",
+                        "pageInfoPath": "data.items.pageInfo",
+                        "splitItems": true
+                    }
+                }
+            },
+            {
+                "id": "3",
+                "name": "PbEncode",
+                "type": "n8n-nodes-base.protobuf",
+                "parameters": {
+                    "mode": "encode",
+                    "schema": {
+                        "fields": [
+                            {"number": 1, "name": "sku", "type": "string"},
+                            {"number": 2, "name": "delta", "type": "sint32"}
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "4",
+                "name": "PbDecode",
+                "type": "n8n-nodes-base.protobuf",
+                "parameters": {
+                    "mode": "decode",
+                    "schema": {
+                        "fields": [
+                            {"number": 1, "name": "sku", "type": "string"},
+                            {"number": 2, "name": "delta", "type": "sint32"}
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "5",
+                "name": "SavePg16",
+                "type": "n8n-nodes-base.postgres",
+                "credentials": {"postgres": {"id": "pg16-p12", "name": "PG16 P12"}},
+                "parameters": {
+                    "operation": "executeQuery",
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS p12_oracle_items",
+                        "CREATE TABLE p12_oracle_items (sku TEXT PRIMARY KEY, delta INTEGER NOT NULL)"
+                    ],
+                    "query": "INSERT INTO p12_oracle_items (sku, delta) VALUES ($1, $2) ON CONFLICT (sku) DO UPDATE SET delta = EXCLUDED.delta RETURNING sku, delta",
+                    "queryParams": ["={{ $json.sku }}", "={{ $json.delta }}"]
+                }
+            }
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "FetchGraphQL", "type": "main", "index": 0}]]},
+            "FetchGraphQL": {"main": [[{"node": "PbEncode", "type": "main", "index": 0}]]},
+            "PbEncode": {"main": [[{"node": "PbDecode", "type": "main", "index": 0}]]},
+            "PbDecode": {"main": [[{"node": "SavePg16", "type": "main", "index": 0}]]}
+        }
+    });
+    let p12_lint = lint_workflow_json(
+        &serde_json::to_string_pretty(&p12_wf_json)?,
+        &LintOptions {
+            allowed_hosts: BTreeSet::from(["127.0.0.1".to_string()]),
+            ..LintOptions::default()
+        },
+    )?;
+    if !p12_lint.valid || p12_lint.warning_count > 0 {
+        return Err(format!(
+            "Pass 12 live workflow failed SARIF lint gate: {:?}",
+            p12_lint.findings
+        )
+        .into());
+    }
+    let p12_wf: Workflow = serde_json::from_value(p12_wf_json)?;
+    let mut p12_quotas = BTreeMap::new();
+    p12_quotas.insert(
+        "default".to_string(),
+        TenantQuotaConfig {
+            monthly_execution_quota: Some(1),
+            max_concurrent_executions: Some(2),
+            webhook_rate_limit_per_min: Some(60),
+            webhook_burst: Some(10),
+            api_rate_limit_per_min: Some(120),
+            api_burst: Some(20),
+        },
+    );
+    let p12_api_key = "n8n_api_p12_oracle_key";
+    let p12_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p12_wf],
+        api_keys: vec![ApiKeySpec {
+            key: p12_api_key.to_string(),
+            tenant_id: "default".to_string(),
+            role: TenantRole::Admin,
+            subject: "p12-oracle".to_string(),
+            scopes: vec![],
+        }],
+        tenant_quotas: p12_quotas,
+        encryption_key: Some("p12-oracle-enc-key".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })?;
+    p12_srv.save_credential(
+        "pg16-p12",
+        "PG16 P12",
+        "postgres",
+        &json!({"connectionString": conn_url}),
+    )?;
+    p12_srv.save_credential(
+        "wh-p12",
+        "WH P12",
+        "httpHeaderAuth",
+        &json!({"name": "X-Webhook-Key", "value": "p12_wh_secret_ok"}),
+    )?;
+    p12_srv.save_credential(
+        "gql-p12-oauth",
+        "GQL OAuth",
+        "oAuth2Api",
+        &json!({
+            "access_token": "gql_p12_stale_tok_1111",
+            "refresh_token": "gql_p12_init_ref_2222",
+            "tokenUrl": format!("{}/oauth/token", p12_gql_mock.base_url),
+            "clientId": "p12-client",
+            "clientSecret": "p12-secret"
+        }),
+    )?;
+
+    let mut p12_wh_hdrs = BTreeMap::new();
+    p12_wh_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+    p12_wh_hdrs.insert("X-Webhook-Key".to_string(), "p12_wh_secret_ok".to_string());
+    let p12_r1 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p12-sync", p12_srv.base_url()),
+        headers: p12_wh_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some("{}".to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p12_r2 = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p12-sync", p12_srv.base_url()),
+        headers: p12_wh_hdrs,
+        query: BTreeMap::new(),
+        body: Some("{}".to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let mut p12_api_hdrs = BTreeMap::new();
+    p12_api_hdrs.insert("X-N8N-API-KEY".to_string(), p12_api_key.to_string());
+    let p12_usage = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/usage", p12_srv.base_url()),
+        headers: p12_api_hdrs,
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    let p12_metrics = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/metrics", p12_srv.base_url()),
+        headers: BTreeMap::new(),
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })?;
+    p12_srv.shutdown();
+    let _ = p12_gql_mock.handle.join();
+
+    if p12_r1.status != 200
+        || p12_r1.body_json != json!([{"sku": "PB-1", "delta": -42}, {"sku": "PB-2", "delta": 99}])
+        || p12_r2.status != 429
+        || !p12_r2.headers.contains_key("retry-after")
+        || p12_usage.status != 200
+        || p12_usage.body_json["totals"]["executionsTotal"] != json!(1)
+        || p12_usage.body_json["totals"]["nodeStepsTotal"] != json!(5)
+        || p12_usage.body_json["totals"]["quotaRejected"] != json!(1)
+        || !p12_metrics
+            .body_text
+            .contains("n8n_rs_tenant_executions_total")
+        || !p12_metrics
+            .body_text
+            .contains("n8n_rs_tenant_rate_limited_total")
+    {
+        return Err(format!(
+            "Pass 12 live PG16 GraphQL/Protobuf/Metering oracle check failed: r1={} {}, r2={}, usage={}",
+            p12_r1.status, p12_r1.body_json, p12_r2.status, p12_usage.body_json
+        )
+        .into());
+    }
+
+    println!("Live PostgreSQL 16 Docker Oracle: PASS (RETURNING * + SQLi + tx + batch UPSERT + JOIN ETL + errorTrigger DLQ + Multi-Integration Webhook->Stripe->PG16->Redis->S3->AI->Slack + Pass 7 Persistent DLQ Recovery + Pass 8 Multi-Tenant Isolation & Webhook Idempotency + Pass 9 Shopify HMAC->YAML->TOML->PG16->FTS5 Search->Debugger/Profiler + Pass 10 Public REST API v1 + Circuit Breaker/Bulkhead + Idempotent DLQ Replay + Pass 11 External Secrets + Atomic Key Rotation + SSE Stream/Resume + Redacted Webhook Replay + Pass 12 GraphQL OAuth2/Pagination -> Protobuf Wire Codec -> Metered PG16 -> 429 Quota + /api/v1/usage + SARIF 2.1.0 Lint verified, container cleaned up)");
     Ok(())
 }
 

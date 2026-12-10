@@ -1,0 +1,197 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "Unbounded Cycles",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "CycleA",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "3",
+              "name": "CycleB",
+              "type": "n8n-nodes-base.noOp",
+              "parameters": {}
+            },
+            {
+              "id": "4",
+              "name": "SelfLoop",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "CycleA",
+                    "type": "main",
+                    "index": 0
+                  },
+                  {
+                    "node": "SelfLoop",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "CycleA": {
+              "main": [
+                [
+                  {
+                    "node": "CycleB",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "CycleB": {
+              "main": [
+                [
+                  {
+                    "node": "CycleA",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "SelfLoop": {
+              "main": [
+                [
+                  {
+                    "node": "SelfLoop",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": false,
+        "expected_error_count": 2,
+        "expected_rules": [
+          "N8N-REL-004"
+        ]
+      },
+      {
+        "workflow": {
+          "name": "Bounded SplitInBatches + Conditional Exit",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Batch",
+              "type": "n8n-nodes-base.splitInBatches",
+              "parameters": {
+                "batchSize": 10
+              }
+            },
+            {
+              "id": "3",
+              "name": "Process",
+              "type": "n8n-nodes-base.set",
+              "parameters": {}
+            },
+            {
+              "id": "4",
+              "name": "CheckDone",
+              "type": "n8n-nodes-base.if",
+              "parameters": {}
+            },
+            {
+              "id": "5",
+              "name": "Finish",
+              "type": "n8n-nodes-base.noOp",
+              "parameters": {}
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Batch",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "Batch": {
+              "main": [
+                [
+                  {
+                    "node": "CheckDone",
+                    "type": "main",
+                    "index": 0
+                  }
+                ],
+                [
+                  {
+                    "node": "Process",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "Process": {
+              "main": [
+                [
+                  {
+                    "node": "Batch",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "CheckDone": {
+              "main": [
+                [
+                  {
+                    "node": "Finish",
+                    "type": "main",
+                    "index": 0
+                  }
+                ],
+                [
+                  {
+                    "node": "CheckDone",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 0
+      }
+    ]
+  }
+}

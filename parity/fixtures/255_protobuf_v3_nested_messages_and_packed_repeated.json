@@ -1,0 +1,253 @@
+{
+  "workflow": {
+    "name": "Protobuf Nested + Packed Repeated",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Encode",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "batchId",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "deltas",
+                "type": "sint32",
+                "repeated": true,
+                "packed": true
+              },
+              {
+                "number": 3,
+                "name": "fixedTags",
+                "type": "fixed32",
+                "repeated": true,
+                "packed": true
+              },
+              {
+                "number": 4,
+                "name": "meta",
+                "type": "message",
+                "message": "Meta"
+              },
+              {
+                "number": 5,
+                "name": "events",
+                "type": "message",
+                "message": "Event",
+                "repeated": true
+              }
+            ],
+            "messages": {
+              "Meta": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "region",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "priority",
+                    "type": "uint32"
+                  }
+                ]
+              },
+              "Event": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "code",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "offset",
+                    "type": "sint64"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Decode",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "batchId",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "deltas",
+                "type": "sint32",
+                "repeated": true,
+                "packed": true
+              },
+              {
+                "number": 3,
+                "name": "fixedTags",
+                "type": "fixed32",
+                "repeated": true,
+                "packed": true
+              },
+              {
+                "number": 4,
+                "name": "meta",
+                "type": "message",
+                "message": "Meta"
+              },
+              {
+                "number": 5,
+                "name": "events",
+                "type": "message",
+                "message": "Event",
+                "repeated": true
+              }
+            ],
+            "messages": {
+              "Meta": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "region",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "priority",
+                    "type": "uint32"
+                  }
+                ]
+              },
+              "Event": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "code",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "offset",
+                    "type": "sint64"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Encode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Encode": {
+        "main": [
+          [
+            {
+              "node": "Decode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "batchId": "B-2026",
+      "deltas": [
+        -50,
+        0,
+        25,
+        -1,
+        999
+      ],
+      "fixedTags": [
+        100,
+        200,
+        300
+      ],
+      "meta": {
+        "region": "eu-west-1",
+        "priority": 3
+      },
+      "events": [
+        {
+          "code": "EV_OPEN",
+          "offset": -10
+        },
+        {
+          "code": "EV_CLOSE",
+          "offset": 4200
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Decode": [
+        [
+          {
+            "batchId": "B-2026",
+            "deltas": [
+              -50,
+              0,
+              25,
+              -1,
+              999
+            ],
+            "fixedTags": [
+              100,
+              200,
+              300
+            ],
+            "meta": {
+              "region": "eu-west-1",
+              "priority": 3
+            },
+            "events": [
+              {
+                "code": "EV_OPEN",
+                "offset": -10
+              },
+              {
+                "code": "EV_CLOSE",
+                "offset": 4200
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

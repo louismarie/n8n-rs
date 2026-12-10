@@ -1,0 +1,141 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "Unbounded HTTP",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "RawHttp",
+              "type": "n8n-nodes-base.httpRequest",
+              "parameters": {
+                "url": "https://api.example.com/v1"
+              }
+            },
+            {
+              "id": "3",
+              "name": "RawGql",
+              "type": "n8n-nodes-base.graphql",
+              "parameters": {
+                "endpoint": "https://api.example.com/graphql",
+                "options": {
+                  "timeout": 0
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "RawHttp",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "RawHttp": {
+              "main": [
+                [
+                  {
+                    "node": "RawGql",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_warning_count": 4,
+        "expected_rules": [
+          "N8N-REL-001",
+          "N8N-REL-002"
+        ],
+        "expected_rule_counts": {
+          "N8N-REL-001": 2,
+          "N8N-REL-002": 2
+        }
+      },
+      {
+        "workflow": {
+          "name": "Resilient HTTP",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "CbHttp",
+              "type": "n8n-nodes-base.httpRequest",
+              "parameters": {
+                "url": "https://api.example.com/v1",
+                "options": {
+                  "timeout": 5000,
+                  "circuitBreaker": {
+                    "failureThreshold": 3,
+                    "resetTimeoutMs": 10000
+                  }
+                }
+              }
+            },
+            {
+              "id": "3",
+              "name": "ErrBranchGql",
+              "type": "n8n-nodes-base.graphql",
+              "onError": "continueErrorOutput",
+              "parameters": {
+                "endpoint": "https://api.example.com/graphql",
+                "options": {
+                  "timeout": 8000
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "CbHttp",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "CbHttp": {
+              "main": [
+                [
+                  {
+                    "node": "ErrBranchGql",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 0
+      }
+    ]
+  }
+}

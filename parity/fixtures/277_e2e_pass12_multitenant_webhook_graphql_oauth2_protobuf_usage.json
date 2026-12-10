@@ -1,0 +1,251 @@
+{
+  "server_now_override_unix": 1796900000,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "e2e_p12_fresh_tok_4433",
+        "refresh_token": "e2e_p12_rot_ref_2211",
+        "token_type": "Bearer",
+        "expires_in": 3600
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "error": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "device": {
+                "id": "dev-9",
+                "offset": -33
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "api_keys": [
+    {
+      "key": "e2e_p12_api_key",
+      "tenant_id": "iot-corp",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "server_encryption_key": "e2e-p12-master-key",
+  "tenant_credentials": {
+    "iot-corp": [
+      {
+        "id": "wh-auth",
+        "name": "WH Auth",
+        "cred_type": "httpHeaderAuth",
+        "data": {
+          "name": "X-Hook-Token",
+          "value": "e2e_wh_tok_8877"
+        }
+      },
+      {
+        "id": "gql-auth",
+        "name": "GQL OAuth",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "e2e_p12_stale_tok_1100",
+          "refresh_token": "e2e_p12_init_ref_9900",
+          "tokenUrl": "{{MOCK_SERVER_URL}}/oauth/token",
+          "clientId": "iot-cli",
+          "clientSecret": "e2e_client_sec_5544"
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "iot-corp": {
+      "monthlyExecutionQuota": 10,
+      "maxConcurrentExecutions": 4
+    }
+  },
+  "tenant_workflows": {
+    "iot-corp": [
+      {
+        "id": "wf-iot-sync",
+        "name": "IoT GraphQL Protobuf Sync",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "iot-sync",
+              "authentication": "headerAuth"
+            },
+            "credentials": {
+              "httpHeaderAuth": {
+                "id": "wh-auth",
+                "name": "WH Auth"
+              }
+            }
+          },
+          {
+            "id": "2",
+            "name": "FetchDev",
+            "type": "n8n-nodes-base.graphql",
+            "credentials": {
+              "oAuth2Api": {
+                "id": "gql-auth",
+                "name": "GQL OAuth"
+              }
+            },
+            "parameters": {
+              "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+              "query": "query { device { id offset } }",
+              "dataPath": "data.device"
+            }
+          },
+          {
+            "id": "3",
+            "name": "PbEnc",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "encode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "offset",
+                    "type": "sint32"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "4",
+            "name": "PbDec",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "decode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "string"
+                  },
+                  {
+                    "number": 2,
+                    "name": "offset",
+                    "type": "sint32"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "FetchDev",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "FetchDev": {
+            "main": [
+              [
+                {
+                  "node": "PbEnc",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "PbEnc": {
+            "main": [
+              [
+                {
+                  "node": "PbDec",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/iot-corp/iot-sync",
+      "headers": {
+        "X-Hook-Token": "e2e_wh_tok_8877"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body": {
+        "id": "dev-9",
+        "offset": -33
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "e2e_p12_api_key"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "iot-corp",
+        "totals.executionsTotal": 1,
+        "totals.nodeStepsTotal": 4,
+        "quota.monthlyExecutionsRemaining": 9
+      },
+      "expected_body_not_contains": [
+        "e2e_p12_fresh_tok_4433",
+        "e2e_wh_tok_8877",
+        "e2e_client_sec_5544"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "n8n_rs_tenant_executions_total{tenant=\"iot-corp\",workflow_id=\"wf-iot-sync\",status=\"success\"} 1",
+        "n8n_rs_tenant_node_steps_total{tenant=\"iot-corp\",workflow_id=\"wf-iot-sync\"} 4"
+      ],
+      "expected_body_not_contains": [
+        "e2e_p12_fresh_tok_4433",
+        "e2e_p12_api_key"
+      ]
+    }
+  ]
+}

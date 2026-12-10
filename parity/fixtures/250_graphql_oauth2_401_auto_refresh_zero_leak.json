@@ -1,0 +1,124 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/oauth/token",
+      "status": 200,
+      "body": {
+        "access_token": "gql_fresh_tok_p12_9988",
+        "refresh_token": "gql_rot_ref_p12_7766",
+        "token_type": "Bearer",
+        "expires_in": 3600
+      }
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 401,
+          "status_text": "Unauthorized",
+          "body": {
+            "error": "expired"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "me": {
+                "id": "u-7",
+                "role": "admin",
+                "leaked": "gql_fresh_tok_p12_9988"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "encrypted_credentials": {
+    "encryption_key": "p12-gql-oauth-master-key",
+    "assert_zero_leak_secrets": [
+      "gql_stale_tok_p12_1122",
+      "gql_fresh_tok_p12_9988",
+      "gql_init_ref_p12_3344",
+      "gql_rot_ref_p12_7766",
+      "gql_client_sec_p12_5566"
+    ],
+    "items": [
+      {
+        "id": "cred-gql-oauth",
+        "name": "GraphQL OAuth2",
+        "cred_type": "oAuth2Api",
+        "data": {
+          "access_token": "gql_stale_tok_p12_1122",
+          "refresh_token": "gql_init_ref_p12_3344",
+          "tokenUrl": "{{MOCK_SERVER_URL}}/oauth/token",
+          "clientId": "gql-cid",
+          "clientSecret": "gql_client_sec_p12_5566"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "name": "GraphQL OAuth2 Auto Refresh",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "MeQuery",
+        "type": "n8n-nodes-base.graphql",
+        "credentials": {
+          "oAuth2Api": {
+            "id": "cred-gql-oauth",
+            "name": "GraphQL OAuth2"
+          }
+        },
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "query": "query { me { id role leaked } }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "MeQuery",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "MeQuery": [
+        [
+          {
+            "data": {
+              "me": {
+                "id": "u-7",
+                "role": "admin",
+                "leaked": "[REDACTED]"
+              }
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

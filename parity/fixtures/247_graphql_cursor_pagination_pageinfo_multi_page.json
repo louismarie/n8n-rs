@@ -1,0 +1,203 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "products": {
+                "nodes": [
+                  {
+                    "sku": "A1",
+                    "price": 10
+                  },
+                  {
+                    "sku": "A2",
+                    "price": 20
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "cur-page-1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "products": {
+                "nodes": [
+                  {
+                    "sku": "A3",
+                    "price": 30
+                  },
+                  {
+                    "sku": "A4",
+                    "price": 40
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "cur-page-2"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "products": {
+                "nodes": [
+                  {
+                    "sku": "A5",
+                    "price": 50
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "cur-page-3"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "workflow": {
+    "name": "GraphQL Multi-Page Cursor Pagination",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "FetchAllProducts",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "operationName": "ListProducts",
+          "query": "query ListProducts($first: Int!, $after: String) { products(first: $first, after: $after) { nodes { sku price } pageInfo { hasNextPage endCursor } } }",
+          "variables": {
+            "first": 2
+          },
+          "pagination": {
+            "enabled": true,
+            "cursorVariable": "after",
+            "nodesPath": "data.products.nodes",
+            "pageInfoPath": "data.products.pageInfo",
+            "maxPages": 10
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "FetchAllProducts",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "FetchAllProducts": [
+        [
+          {
+            "items": [
+              {
+                "sku": "A1",
+                "price": 10
+              },
+              {
+                "sku": "A2",
+                "price": 20
+              },
+              {
+                "sku": "A3",
+                "price": 30
+              },
+              {
+                "sku": "A4",
+                "price": 40
+              },
+              {
+                "sku": "A5",
+                "price": 50
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false,
+              "endCursor": "cur-page-3"
+            },
+            "pagesFetched": 3,
+            "stopReason": "complete",
+            "totalItems": 5,
+            "truncated": false
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "body": {
+          "operationName": "ListProducts",
+          "query": "query ListProducts($first: Int!, $after: String) { products(first: $first, after: $after) { nodes { sku price } pageInfo { hasNextPage endCursor } } }",
+          "variables": {
+            "first": 2
+          }
+        },
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "body": {
+          "operationName": "ListProducts",
+          "query": "query ListProducts($first: Int!, $after: String) { products(first: $first, after: $after) { nodes { sku price } pageInfo { hasNextPage endCursor } } }",
+          "variables": {
+            "after": "cur-page-1",
+            "first": 2
+          }
+        },
+        "status": 200
+      },
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "body": {
+          "operationName": "ListProducts",
+          "query": "query ListProducts($first: Int!, $after: String) { products(first: $first, after: $after) { nodes { sku price } pageInfo { hasNextPage endCursor } } }",
+          "variables": {
+            "after": "cur-page-2",
+            "first": 2
+          }
+        },
+        "status": 200
+      }
+    ]
+  }
+}

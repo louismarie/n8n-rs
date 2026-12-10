@@ -1,0 +1,101 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "status": 200,
+      "body": {
+        "data": {
+          "createInvoice": {
+            "invoice": {
+              "id": "INV-55",
+              "status": "ISSUED",
+              "totalCents": 14900
+            }
+          }
+        }
+      }
+    }
+  ],
+  "mock_http_expected_count": 1,
+  "workflow": {
+    "name": "GraphQL Mutation + dataPath",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CreateInvoice",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "operationName": "CreateInvoice",
+          "query": "mutation CreateInvoice($input: InvoiceInput!) { createInvoice(input: $input) { invoice { id status totalCents } } }",
+          "variables": {
+            "input": {
+              "customerId": "={{ $json.customerId }}",
+              "amountCents": "={{ $json.amountCents }}"
+            }
+          },
+          "dataPath": "data.createInvoice.invoice",
+          "options": {
+            "timeout": 5000
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CreateInvoice",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "customerId": "cust-7",
+      "amountCents": 14900
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "CreateInvoice": [
+        [
+          {
+            "id": "INV-55",
+            "status": "ISSUED",
+            "totalCents": 14900
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "body": {
+          "operationName": "CreateInvoice",
+          "query": "mutation CreateInvoice($input: InvoiceInput!) { createInvoice(input: $input) { invoice { id status totalCents } } }",
+          "variables": {
+            "input": {
+              "customerId": "cust-7",
+              "amountCents": 14900
+            }
+          }
+        },
+        "status": 200
+      }
+    ]
+  }
+}

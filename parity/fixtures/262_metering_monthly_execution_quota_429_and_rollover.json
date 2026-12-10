@@ -1,0 +1,132 @@
+{
+  "server_now_override_unix": 1798761540,
+  "api_keys": [
+    {
+      "key": "quota_key_1",
+      "tenant_id": "starter",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "starter": [
+      {
+        "id": "wf-q",
+        "name": "Quota Flow",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "quota-go"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "starter": {
+      "monthlyExecutionQuota": 2
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/starter/quota-go",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/starter/quota-go",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/starter/quota-go",
+      "body": {},
+      "expected_status": 429,
+      "expected_headers_present": [
+        "retry-after"
+      ],
+      "expected_headers": {
+        "x-quota-limit": "2",
+        "x-quota-used": "2",
+        "x-quota-remaining": "0",
+        "x-quota-period": "2026-12"
+      },
+      "expected_json_eq": {
+        "kind": "monthly_quota"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage?period=2026-12",
+      "headers": {
+        "X-N8N-API-KEY": "quota_key_1"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "totals.executionsTotal": 2,
+        "totals.quotaRejected": 1,
+        "quota.monthlyExecutionsRemaining": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/starter/quota-go",
+      "advance_clock_secs": 120,
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage?period=2027-01",
+      "headers": {
+        "X-N8N-API-KEY": "quota_key_1"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "period": "2027-01",
+        "totals.executionsTotal": 1,
+        "quota.monthlyExecutionsRemaining": 1
+      }
+    }
+  ]
+}

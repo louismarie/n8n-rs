@@ -27,6 +27,7 @@ pub const SCOPE_TAG_WRITE: &str = "tag:write";
 pub const SCOPE_AUDIT_READ: &str = "audit:read";
 pub const SCOPE_DLQ_READ: &str = "dlq:read";
 pub const SCOPE_DLQ_WRITE: &str = "dlq:write";
+pub const SCOPE_USAGE_READ: &str = "usage:read";
 
 /// Scoped API key compatible with `X-N8N-API-KEY` header authentication.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,7 +69,8 @@ pub fn authorize_scope(
         | SCOPE_EXECUTION_READ
         | SCOPE_CREDENTIAL_READ
         | SCOPE_TAG_READ
-        | SCOPE_DLQ_READ => role.can_read(),
+        | SCOPE_DLQ_READ
+        | SCOPE_USAGE_READ => role.can_read(),
         SCOPE_EXECUTION_WRITE => role.can_execute(),
         SCOPE_AUDIT_READ => role.can_write() || scopes.contains(SCOPE_AUDIT_READ),
         SCOPE_WORKFLOW_WRITE | SCOPE_CREDENTIAL_WRITE | SCOPE_TAG_WRITE | SCOPE_DLQ_WRITE => {

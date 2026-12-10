@@ -1,0 +1,121 @@
+{
+  "workflow": {
+    "name": "Protobuf Schemaless + Inspect",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "EncodeRaw",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode"
+        }
+      },
+      {
+        "id": "3",
+        "name": "InspectRaw",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "inspect"
+        }
+      },
+      {
+        "id": "4",
+        "name": "DecodeRaw",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "EncodeRaw",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EncodeRaw": {
+        "main": [
+          [
+            {
+              "node": "InspectRaw",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "DecodeRaw",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "1": 150,
+      "2": "testing",
+      "3": {
+        "wireType": "fixed32",
+        "value": 99
+      }
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "DecodeRaw": [
+        [
+          {
+            "1": 150,
+            "2": "testing",
+            "3": 99
+          }
+        ]
+      ],
+      "InspectRaw": [
+        [
+          {
+            "byteLength": 17,
+            "fieldCount": 3,
+            "fields": [
+              {
+                "number": 1,
+                "value": 150,
+                "wireType": 0,
+                "wireTypeName": "varint"
+              },
+              {
+                "number": 2,
+                "value": {
+                  "base64": "dGVzdGluZw==",
+                  "byteLength": 7,
+                  "utf8": "testing"
+                },
+                "wireType": 2,
+                "wireTypeName": "lengthDelimited"
+              },
+              {
+                "number": 3,
+                "value": 99,
+                "wireType": 5,
+                "wireTypeName": "fixed32"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

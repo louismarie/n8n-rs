@@ -1,0 +1,118 @@
+{
+  "server_now_override_unix": 1796900000,
+  "api_keys": [
+    {
+      "key": "wh_rl_key",
+      "tenant_id": "bursty",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "bursty": [
+      {
+        "id": "wf-rl",
+        "name": "Burst Flow",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "burst"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "bursty": {
+      "webhookRateLimitPerMin": 60,
+      "webhookBurst": 2
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/bursty/burst",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/bursty/burst",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/bursty/burst",
+      "body": {},
+      "expected_status": 429,
+      "expected_headers_present": [
+        "retry-after"
+      ],
+      "expected_headers": {
+        "x-ratelimit-scope": "tenant-webhook",
+        "x-ratelimit-limit": "2",
+        "x-ratelimit-remaining": "0"
+      },
+      "expected_json_eq": {
+        "kind": "webhook_rate_limit"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/bursty/burst",
+      "advance_clock_secs": 2,
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "wh_rl_key"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "totals.executionsTotal": 3,
+        "totals.rateLimitedWebhook": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,197 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/gql-cap",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "rows": {
+                "nodes": [
+                  {
+                    "n": 1
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "c1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "rows": {
+                "nodes": [
+                  {
+                    "n": 2
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "c2"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path_prefix": "/gql-dup",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "rows": {
+                "nodes": [
+                  {
+                    "n": 10
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "same-cur"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "rows": {
+                "nodes": [
+                  {
+                    "n": 20
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "same-cur"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 4,
+  "workflow": {
+    "name": "GraphQL Pagination Guards",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "CappedPages",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/gql-cap",
+          "query": "query($after: String) { rows(after: $after) { nodes { n } pageInfo { hasNextPage endCursor } } }",
+          "pagination": {
+            "enabled": true,
+            "nodesPath": "data.rows.nodes",
+            "maxPages": 2
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "DupCursorGuard",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/gql-dup",
+          "query": "query($after: String) { rows(after: $after) { nodes { n } pageInfo { hasNextPage endCursor } } }",
+          "pagination": {
+            "enabled": true,
+            "nodesPath": "data.rows.nodes",
+            "maxPages": 10
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "CappedPages",
+              "type": "main",
+              "index": 0
+            },
+            {
+              "node": "DupCursorGuard",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "CappedPages": [
+        [
+          {
+            "items": [
+              {
+                "n": 1
+              },
+              {
+                "n": 2
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": true,
+              "endCursor": "c2"
+            },
+            "pagesFetched": 2,
+            "stopReason": "maxPages",
+            "totalItems": 2,
+            "truncated": true
+          }
+        ]
+      ],
+      "DupCursorGuard": [
+        [
+          {
+            "items": [
+              {
+                "n": 10
+              },
+              {
+                "n": 20
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": true,
+              "endCursor": "same-cur"
+            },
+            "pagesFetched": 2,
+            "stopReason": "duplicateCursor",
+            "totalItems": 2,
+            "truncated": true
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,177 @@
+{
+  "server_now_override_unix": 1796900000,
+  "api_keys": [
+    {
+      "key": "usage_key_a",
+      "tenant_id": "acme",
+      "role": "admin",
+      "subject": "admin-a",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "acme": [
+      {
+        "id": "wf-alpha",
+        "name": "Alpha Flow",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "alpha"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      },
+      {
+        "id": "wf-beta",
+        "name": "Beta Failing Flow",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "beta"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "Boom",
+            "type": "n8n-nodes-base.stopAndError",
+            "parameters": {
+              "errorMessage": "intentional failure"
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "StepA": {
+            "main": [
+              [
+                {
+                  "node": "Boom",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "acme": {
+      "monthlyExecutionQuota": 50
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/acme/alpha",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/acme/alpha",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/acme/beta",
+      "body": {},
+      "expected_status": 500
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "usage_key_a"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "acme",
+        "period": "2026-12",
+        "quota.monthlyExecutionQuota": 50,
+        "quota.monthlyExecutionsUsed": 3,
+        "quota.monthlyExecutionsRemaining": 47,
+        "totals.executionsTotal": 3,
+        "totals.executionsSuccess": 2,
+        "totals.executionsError": 1,
+        "totals.nodeStepsTotal": 7,
+        "workflows.0.workflowId": "wf-alpha",
+        "workflows.0.executionsTotal": 2,
+        "workflows.0.nodeStepsTotal": 4,
+        "workflows.1.workflowId": "wf-beta",
+        "workflows.1.executionsError": 1,
+        "workflows.1.nodeStepsTotal": 3
+      }
+    }
+  ]
+}

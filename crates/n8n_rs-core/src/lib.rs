@@ -12,6 +12,8 @@ pub mod event_stream;
 pub mod expr;
 pub mod http_client;
 pub mod jmespath;
+pub mod lint;
+pub mod metering;
 pub mod metrics;
 pub mod multipart;
 pub mod nodes;
@@ -24,6 +26,7 @@ pub mod nodes_pass7;
 pub mod nodes_pass8;
 pub mod oauth2;
 pub mod postgres_wire;
+pub mod protobuf;
 pub mod queue;
 pub mod redis_resp;
 pub mod resilience;
@@ -42,7 +45,7 @@ pub use api_v1::{
     AuditRequest, AuditSection, AuditSummary, CursorPage, DEFAULT_API_V1_LIMIT, MAX_API_V1_LIMIT,
     SCOPE_AUDIT_READ, SCOPE_CREDENTIAL_READ, SCOPE_CREDENTIAL_WRITE, SCOPE_DLQ_READ,
     SCOPE_DLQ_WRITE, SCOPE_EXECUTION_READ, SCOPE_EXECUTION_WRITE, SCOPE_TAG_READ, SCOPE_TAG_WRITE,
-    SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
+    SCOPE_USAGE_READ, SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
 };
 pub use aws_sigv4::{
     aws_uri_encode, derive_sigv4_signing_key, sha256_hex, sign_aws_v4, verify_aws_v4_authorization,
@@ -81,6 +84,17 @@ pub use http_client::{
     DEFAULT_MAX_HTTP_REDIRECTS, DEFAULT_MAX_HTTP_RESPONSE_BYTES,
 };
 pub use jmespath::evaluate_jmespath;
+pub use lint::{
+    builtin_lint_rules, lint_workflow, lint_workflow_json, LintFinding, LintOptions, LintReport,
+    LintRuleMetadata, LintSeverity, RULE_HARDCODED_SECRET, RULE_MISSING_HTTP_RETRY,
+    RULE_MISSING_HTTP_TIMEOUT, RULE_SSRF_TARGET, RULE_UNAUTHENTICATED_WEBHOOK,
+    RULE_UNBOUNDED_CYCLE, RULE_UNREACHABLE_NODE, SARIF_2_1_0_SCHEMA, SARIF_2_1_0_VERSION,
+};
+pub use metering::{
+    period_ym_from_unix, seconds_until_next_month, QuotaRejection, StoredTenantUsage,
+    TenantExecutionGuard, TenantMeteringController, TenantQuotaConfig, TenantQuotaStatus,
+    TenantUsageReport, TenantUsageTotals, WorkflowUsageSummary,
+};
 pub use metrics::{normalize_metric_route, MetricsRegistry};
 pub use multipart::{
     build_multipart_form_data, extract_multipart_boundary, parse_multipart_form_data,
@@ -130,6 +144,15 @@ pub use oauth2::{
     is_oauth2_cred_type, OAuth2CredentialBinding, OAuth2RefreshResult, OAuth2RuntimeState,
 };
 pub use postgres_wire::{redact_postgres_url, rewrite_named_params_to_pg};
+pub use protobuf::{
+    decode_protobuf_schemaless, decode_protobuf_with_schema, decode_raw_wire_fields, decode_varint,
+    decode_zigzag_i32, decode_zigzag_i64, encode_protobuf_schemaless, encode_protobuf_with_schema,
+    encode_raw_wire_fields, encode_varint, encode_zigzag_i32, encode_zigzag_i64,
+    inspect_protobuf_wire, ProtoDecodeOptions, ProtoEncodeOptions, ProtoFieldDescriptor,
+    ProtoFieldType, ProtoMessageDescriptor, ProtoSchema, ProtoUnknownField, ProtoWireType,
+    ProtobufLimits, RawWireField, RawWireValue, MAX_PROTOBUF_BYTES, MAX_PROTOBUF_DEPTH,
+    MAX_PROTOBUF_FIELDS, MAX_PROTOBUF_FIELD_NUMBER,
+};
 pub use queue::{ExecutionQueue, QueueConfig};
 pub use redis_resp::{
     decode_resp_slice, encode_resp_command, encode_resp_value, read_resp_value, RedisClient,

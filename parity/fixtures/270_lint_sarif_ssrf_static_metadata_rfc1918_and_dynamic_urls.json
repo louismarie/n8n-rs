@@ -1,0 +1,196 @@
+{
+  "lint_scenario": {
+    "cases": [
+      {
+        "workflow": {
+          "name": "SSRF Targets",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "Meta",
+              "type": "n8n-nodes-base.httpRequest",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "url": "http://169.254.169.254/latest/meta-data/",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            },
+            {
+              "id": "3",
+              "name": "Rfc1918",
+              "type": "n8n-nodes-base.graphql",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "endpoint": "http://10.0.1.50:8080/graphql",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            },
+            {
+              "id": "4",
+              "name": "ObfIp",
+              "type": "n8n-nodes-base.httpRequest",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "url": "http://0x7f000001/admin",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            },
+            {
+              "id": "5",
+              "name": "DynUrl",
+              "type": "n8n-nodes-base.httpRequest",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "url": "={{ $json.targetUrl }}",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "Meta",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "Meta": {
+              "main": [
+                [
+                  {
+                    "node": "Rfc1918",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "Rfc1918": {
+              "main": [
+                [
+                  {
+                    "node": "ObfIp",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "ObfIp": {
+              "main": [
+                [
+                  {
+                    "node": "DynUrl",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": false,
+        "expected_error_count": 3,
+        "expected_warning_count": 1,
+        "expected_rules": [
+          "N8N-SEC-002"
+        ]
+      },
+      {
+        "options": {
+          "allowed_hosts": [
+            "10.0.1.50"
+          ]
+        },
+        "workflow": {
+          "name": "Allowlisted & Static Public Origin",
+          "active": true,
+          "nodes": [
+            {
+              "id": "1",
+              "name": "Start",
+              "type": "n8n-nodes-base.manualTrigger",
+              "parameters": {}
+            },
+            {
+              "id": "2",
+              "name": "InternalOk",
+              "type": "n8n-nodes-base.graphql",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "endpoint": "http://10.0.1.50:8080/graphql",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            },
+            {
+              "id": "3",
+              "name": "PublicPathInterp",
+              "type": "n8n-nodes-base.httpRequest",
+              "retryOnFail": true,
+              "maxTries": 2,
+              "parameters": {
+                "url": "https://api.example.com/users/{{ $json.userId }}",
+                "options": {
+                  "timeout": 3000
+                }
+              }
+            }
+          ],
+          "connections": {
+            "Start": {
+              "main": [
+                [
+                  {
+                    "node": "InternalOk",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            },
+            "InternalOk": {
+              "main": [
+                [
+                  {
+                    "node": "PublicPathInterp",
+                    "type": "main",
+                    "index": 0
+                  }
+                ]
+              ]
+            }
+          }
+        },
+        "expected_valid": true,
+        "expected_error_count": 0,
+        "expected_warning_count": 0
+      }
+    ]
+  }
+}

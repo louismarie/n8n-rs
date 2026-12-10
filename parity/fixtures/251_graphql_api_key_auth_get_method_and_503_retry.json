@@ -1,0 +1,188 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 503,
+          "status_text": "Service Unavailable",
+          "body": {
+            "error": "overloaded"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "ping": "pong"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path_prefix": "/graphql",
+      "status": 200,
+      "body": {
+        "data": {
+          "version": "2.4.0"
+        }
+      }
+    }
+  ],
+  "mock_http_expected_count": 3,
+  "encrypted_credentials": {
+    "encryption_key": "p12-gql-apikey-master",
+    "assert_zero_leak_secrets": [
+      "gql_api_key_secret_4455"
+    ],
+    "items": [
+      {
+        "id": "cred-gql-api",
+        "name": "GraphQL API Key",
+        "cred_type": "apiKeyAuth",
+        "data": {
+          "headerName": "X-GraphQL-Key",
+          "apiKey": "gql_api_key_secret_4455"
+        }
+      }
+    ]
+  },
+  "workflow": {
+    "name": "GraphQL API Key + 503 Retry + GET",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "PingPost",
+        "type": "n8n-nodes-base.graphql",
+        "retryOnFail": true,
+        "maxTries": 3,
+        "waitBetweenTries": 1,
+        "credentials": {
+          "apiKeyAuth": {
+            "id": "cred-gql-api",
+            "name": "GraphQL API Key"
+          }
+        },
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "requestMethod": "POST",
+          "query": "query { ping }"
+        }
+      },
+      {
+        "id": "3",
+        "name": "VersionGet",
+        "type": "n8n-nodes-base.graphql",
+        "credentials": {
+          "apiKeyAuth": {
+            "id": "cred-gql-api",
+            "name": "GraphQL API Key"
+          }
+        },
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "requestMethod": "GET",
+          "operationName": "GetVersion",
+          "query": "query GetVersion { version }"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "PingPost",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PingPost": {
+        "main": [
+          [
+            {
+              "node": "VersionGet",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "PingPost": [
+        [
+          {
+            "data": {
+              "ping": "pong"
+            }
+          }
+        ]
+      ],
+      "VersionGet": [
+        [
+          {
+            "data": {
+              "version": "2.4.0"
+            }
+          }
+        ]
+      ]
+    },
+    "http_requests": [
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "headers": {
+          "X-GraphQL-Key": "[REDACTED]"
+        },
+        "wire_headers": {
+          "X-GraphQL-Key": "gql_api_key_secret_4455"
+        },
+        "status": 503
+      },
+      {
+        "method": "POST",
+        "url_contains": "/graphql",
+        "headers": {
+          "X-GraphQL-Key": "[REDACTED]"
+        },
+        "wire_headers": {
+          "X-GraphQL-Key": "gql_api_key_secret_4455"
+        },
+        "status": 200
+      },
+      {
+        "method": "GET",
+        "url_contains": "/graphql",
+        "headers": {
+          "X-GraphQL-Key": "[REDACTED]"
+        },
+        "wire_headers": {
+          "X-GraphQL-Key": "gql_api_key_secret_4455"
+        },
+        "query": {
+          "operationName": "GetVersion",
+          "query": "query GetVersion { version }"
+        },
+        "status": 200
+      }
+    ]
+  }
+}

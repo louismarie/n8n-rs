@@ -1,0 +1,63 @@
+{
+  "workflow": {
+    "name": "Protobuf Malformed Wire Rejection",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "DecodeStrict",
+        "type": "n8n-nodes-base.protobuf",
+        "onError": "continueErrorOutput",
+        "parameters": {
+          "mode": "decode",
+          "inputFormat": "hex"
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "DecodeStrict",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "protobuf": "088080808080808080808001"
+    },
+    {
+      "protobuf": "0881"
+    },
+    {
+      "protobuf": "0a056162"
+    },
+    {
+      "protobuf": "0e01"
+    },
+    {
+      "protobuf": "0001"
+    }
+  ],
+  "expected": {
+    "errors_count": 5,
+    "error_substrings": [
+      "overlong varint",
+      "truncated protobuf varint",
+      "truncated protobuf length-delimited",
+      "invalid protobuf wire type 6",
+      "invalid protobuf field number 0"
+    ]
+  }
+}

@@ -1466,6 +1466,222 @@
       "category": "e2e-pass11",
       "description": "Flagship Pass 11 control-plane suite: X-N8N-API-KEY + secrets rotate + schedule next (DST/misfire) + webhook capture + SSE stream/resume + replay + audit + /metrics",
       "fixture": "fixtures/244_e2e_pass11_full_control_plane_sse_replay_rotate_schedule_audit.json"
+    },
+    {
+      "id": "245_graphql_typed_query_variables_custom_headers",
+      "category": "graphql-client",
+      "description": "GraphQL client executes typed query with expression variables, operationName, and custom headers over live loopback server",
+      "fixture": "fixtures/245_graphql_typed_query_variables_custom_headers.json"
+    },
+    {
+      "id": "246_graphql_mutation_nested_input_and_data_path",
+      "category": "graphql-client",
+      "description": "GraphQL mutation sends nested input variables and extracts nested payload via dataPath",
+      "fixture": "fixtures/246_graphql_mutation_nested_input_and_data_path.json"
+    },
+    {
+      "id": "247_graphql_cursor_pagination_pageinfo_multi_page",
+      "category": "graphql-client",
+      "description": "GraphQL cursor pagination follows pageInfo.hasNextPage and endCursor across 3 pages combining all nodes",
+      "fixture": "fixtures/247_graphql_cursor_pagination_pageinfo_multi_page.json"
+    },
+    {
+      "id": "248_graphql_pagination_max_pages_and_duplicate_cursor_guard",
+      "category": "graphql-client",
+      "description": "GraphQL pagination enforces maxPages cap and duplicate endCursor infinite-loop guard cleanly",
+      "fixture": "fixtures/248_graphql_pagination_max_pages_and_duplicate_cursor_guard.json"
+    },
+    {
+      "id": "249_graphql_errors_detection_fail_vs_partial_data",
+      "category": "graphql-client",
+      "description": "GraphQL detects errors[] array routing errors on failOnErrors=true and preserving partial data+errors on failOnErrors=false",
+      "fixture": "fixtures/249_graphql_errors_detection_fail_vs_partial_data.json"
+    },
+    {
+      "id": "250_graphql_oauth2_401_auto_refresh_zero_leak",
+      "category": "graphql-client",
+      "description": "GraphQL client automatically refreshes expired OAuth2 token on 401 Unauthorized and redacts old and new tokens everywhere",
+      "fixture": "fixtures/250_graphql_oauth2_401_auto_refresh_zero_leak.json"
+    },
+    {
+      "id": "251_graphql_api_key_auth_get_method_and_503_retry",
+      "category": "graphql-client",
+      "description": "GraphQL client authenticates with apiKeyAuth credential, retries transient HTTP 503, and supports GET query mode",
+      "fixture": "fixtures/251_graphql_api_key_auth_get_method_and_503_retry.json"
+    },
+    {
+      "id": "252_graphql_ssrf_metadata_and_private_ip_blocked",
+      "category": "graphql-client",
+      "description": "GraphQL client enforces strict SSRF policy blocking cloud metadata and RFC1918 private endpoints",
+      "fixture": "fixtures/252_graphql_ssrf_metadata_and_private_ip_blocked.json"
+    },
+    {
+      "id": "253_protobuf_v3_all_scalar_wire_types_roundtrip",
+      "category": "protobuf-codec",
+      "description": "Pure-Rust Protobuf v3 encodes and decodes all varint, 64-bit, 32-bit, length-delimited, enum, bool, bytes, float, and double scalar wire types losslessly",
+      "fixture": "fixtures/253_protobuf_v3_all_scalar_wire_types_roundtrip.json"
+    },
+    {
+      "id": "254_protobuf_v3_zigzag_sint32_sint64_wire_bytes",
+      "category": "protobuf-codec",
+      "description": "Pure-Rust Protobuf v3 produces exact canonical Google Protobuf zig-zag wire bytes for sint32 and sint64",
+      "fixture": "fixtures/254_protobuf_v3_zigzag_sint32_sint64_wire_bytes.json"
+    },
+    {
+      "id": "255_protobuf_v3_nested_messages_and_packed_repeated",
+      "category": "protobuf-codec",
+      "description": "Pure-Rust Protobuf v3 encodes and decodes nested messages, repeated submessages, and packed repeated numeric fields",
+      "fixture": "fixtures/255_protobuf_v3_nested_messages_and_packed_repeated.json"
+    },
+    {
+      "id": "256_protobuf_v3_unknown_field_preservation_roundtrip",
+      "category": "protobuf-codec",
+      "description": "Pure-Rust Protobuf v3 preserves unknown wire fields across v2->v1 decode, known-field update, and v1->v2 re-encode",
+      "fixture": "fixtures/256_protobuf_v3_unknown_field_preservation_roundtrip.json"
+    },
+    {
+      "id": "257_protobuf_v3_binary_property_and_webhook_pipeline",
+      "category": "protobuf-codec",
+      "description": "Protobuf node converts seamlessly between JSON items and n8n $binary application/x-protobuf payloads inside live webhook server",
+      "fixture": "fixtures/257_protobuf_v3_binary_property_and_webhook_pipeline.json"
+    },
+    {
+      "id": "258_protobuf_v3_schemaless_raw_wire_and_inspect",
+      "category": "protobuf-codec",
+      "description": "Protobuf node supports schemaless field-number encode/decode and wire-level inspect breakdown",
+      "fixture": "fixtures/258_protobuf_v3_schemaless_raw_wire_and_inspect.json"
+    },
+    {
+      "id": "259_protobuf_v3_malformed_varint_and_wire_rejection",
+      "category": "protobuf-codec",
+      "description": "Protobuf decoder cleanly rejects overlong varints, truncated varints, truncated length-delimited fields, invalid wire types, and field number 0",
+      "fixture": "fixtures/259_protobuf_v3_malformed_varint_and_wire_rejection.json"
+    },
+    {
+      "id": "260_protobuf_v3_depth_cap_and_size_cap_dos_defense",
+      "category": "protobuf-codec",
+      "description": "Protobuf decoder enforces maxDepth nesting cap and maxBytes payload size cap against DoS bombs",
+      "fixture": "fixtures/260_protobuf_v3_depth_cap_and_size_cap_dos_defense.json"
+    },
+    {
+      "id": "261_metering_usage_api_per_tenant_and_per_workflow_counters",
+      "category": "tenant-metering",
+      "description": "GET /api/v1/usage exposes exact per-tenant and per-workflow execution counts, success/error splits, and node-step totals",
+      "fixture": "fixtures/261_metering_usage_api_per_tenant_and_per_workflow_counters.json"
+    },
+    {
+      "id": "262_metering_monthly_execution_quota_429_and_rollover",
+      "category": "tenant-metering",
+      "description": "Per-tenant monthly execution quota rejects overflow with 429 + Retry-After + X-Quota-* headers and resets on UTC month rollover",
+      "fixture": "fixtures/262_metering_monthly_execution_quota_429_and_rollover.json"
+    },
+    {
+      "id": "263_metering_webhook_token_bucket_429_and_refill",
+      "category": "tenant-metering",
+      "description": "Per-tenant webhook token-bucket burst limit returns 429 + Retry-After and refills deterministically over time",
+      "fixture": "fixtures/263_metering_webhook_token_bucket_429_and_refill.json"
+    },
+    {
+      "id": "264_metering_api_rate_limit_429_isolated_per_tenant",
+      "category": "tenant-metering",
+      "description": "Per-tenant /api/v1/* burst rate limit returns 429 for throttled tenant without affecting other tenants",
+      "fixture": "fixtures/264_metering_api_rate_limit_429_isolated_per_tenant.json"
+    },
+    {
+      "id": "265_metering_concurrency_cap_429_and_raii_release",
+      "category": "tenant-metering",
+      "description": "Per-tenant maxConcurrentExecutions cap rejects saturated tenant with 429 + Retry-After and releases cleanly via RAII drop",
+      "fixture": "fixtures/265_metering_concurrency_cap_429_and_raii_release.json"
+    },
+    {
+      "id": "266_metering_usage_api_tenant_isolation_and_rbac_scopes",
+      "category": "tenant-metering",
+      "description": "GET /api/v1/usage enforces authentication (401), usage:read RBAC scope (403), period validation (400), and strict tenant isolation",
+      "fixture": "fixtures/266_metering_usage_api_tenant_isolation_and_rbac_scopes.json"
+    },
+    {
+      "id": "267_metering_prometheus_metrics_tenant_counters_and_gauges",
+      "category": "tenant-metering",
+      "description": "Prometheus GET /metrics exposes tenant executions, node steps, quota remaining, rate-limit rejections, and normalized /api/v1/usage route without leaking API keys",
+      "fixture": "fixtures/267_metering_prometheus_metrics_tenant_counters_and_gauges.json"
+    },
+    {
+      "id": "268_metering_persisted_sqlite_counters_survive_server_restart",
+      "category": "tenant-metering",
+      "description": "SQLite-persisted per-tenant usage counters and monthly quota enforcement survive WebhookServer restart",
+      "fixture": "fixtures/268_metering_persisted_sqlite_counters_survive_server_restart.json"
+    },
+    {
+      "id": "269_lint_sarif_hardcoded_secrets_and_zero_leak",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter detects hardcoded tokens, API keys, webhook URLs, and URL passwords while passing $secrets.* references with zero secret leak",
+      "fixture": "fixtures/269_lint_sarif_hardcoded_secrets_and_zero_leak.json"
+    },
+    {
+      "id": "270_lint_sarif_ssrf_static_metadata_rfc1918_and_dynamic_urls",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter flags metadata, localhost, RFC1918, obfuscated IP, and unvalidated dynamic URL targets while honoring allowed_hosts and static public origins",
+      "fixture": "fixtures/270_lint_sarif_ssrf_static_metadata_rfc1918_and_dynamic_urls.json"
+    },
+    {
+      "id": "271_lint_sarif_unauthenticated_production_webhook",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter flags unauthenticated production webhooks as error, draft webhooks as warning, and passes authenticated webhooks",
+      "fixture": "fixtures/271_lint_sarif_unauthenticated_production_webhook.json"
+    },
+    {
+      "id": "272_lint_sarif_missing_http_timeout_and_retry",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter detects missing timeouts and retries on HTTP/GraphQL nodes and passes nodes protected by timeout+retry or circuitBreaker",
+      "fixture": "fixtures/272_lint_sarif_missing_http_timeout_and_retry.json"
+    },
+    {
+      "id": "273_lint_sarif_unreachable_and_orphan_nodes",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter flags orphan and unreachable nodes while permitting disabled nodes and errorTrigger paths",
+      "fixture": "fixtures/273_lint_sarif_unreachable_and_orphan_nodes.json"
+    },
+    {
+      "id": "274_lint_sarif_unbounded_loop_cycles_vs_bounded_loops",
+      "category": "workflow-lint-sarif",
+      "description": "SARIF 2.1.0 linter detects direct self-loops and unbounded SCC cycles while allowing splitInBatches and conditional exit loops",
+      "fixture": "fixtures/274_lint_sarif_unbounded_loop_cycles_vs_bounded_loops.json"
+    },
+    {
+      "id": "275_lint_sarif_clean_hardened_workflow_and_schema_envelope",
+      "category": "workflow-lint-sarif",
+      "description": "Clean hardened production workflow passes all security and reliability rules with valid OASIS SARIF 2.1.0 schema envelope",
+      "fixture": "fixtures/275_lint_sarif_clean_hardened_workflow_and_schema_envelope.json"
+    },
+    {
+      "id": "276_e2e_pass12_graphql_pagination_protobuf_sqlite_pipeline",
+      "category": "e2e-pass12",
+      "description": "End-to-end GraphQL cursor pagination (splitItems) -> pure-Rust Protobuf encode/decode -> SQLite UPSERT and query verification",
+      "fixture": "fixtures/276_e2e_pass12_graphql_pagination_protobuf_sqlite_pipeline.json"
+    },
+    {
+      "id": "277_e2e_pass12_multitenant_webhook_graphql_oauth2_protobuf_usage",
+      "category": "e2e-pass12",
+      "description": "End-to-end multi-tenant live server: authenticated webhook -> GraphQL OAuth2 401 refresh -> Protobuf packet -> GET /api/v1/usage + GET /metrics zero-leak audit",
+      "fixture": "fixtures/277_e2e_pass12_multitenant_webhook_graphql_oauth2_protobuf_usage.json"
+    },
+    {
+      "id": "278_e2e_pass12_tenant_governance_burst_quota_rollover_audit",
+      "category": "e2e-pass12",
+      "description": "End-to-end tenant governance lifecycle: webhook burst 429 -> refill -> monthly quota 429 -> UTC month rollover -> multi-period /api/v1/usage + /metrics reconciliation",
+      "fixture": "fixtures/278_e2e_pass12_tenant_governance_burst_quota_rollover_audit.json"
+    },
+    {
+      "id": "279_e2e_pass12_sarif_security_gate_remediation_and_execution",
+      "category": "e2e-pass12",
+      "description": "End-to-end SARIF 2.1.0 security gate catches violations in draft workflow, validates remediated workflow cleanly, and executes GraphQL + Protobuf pipeline",
+      "fixture": "fixtures/279_e2e_pass12_sarif_security_gate_remediation_and_execution.json"
+    },
+    {
+      "id": "280_e2e_pass12_flagship_control_plane_graphql_protobuf_metering_metrics",
+      "category": "e2e-pass12",
+      "description": "Flagship Pass 12 control-plane suite combining multi-tenant webhooks, GraphQL cursor pagination, pure-Rust Protobuf wire codec (unknown-field preservation + zig-zag), SSE stream, 429 quota/rate limits, /api/v1/usage, and /metrics",
+      "fixture": "fixtures/280_e2e_pass12_flagship_control_plane_graphql_protobuf_metering_metrics.json"
     }
   ]
 }

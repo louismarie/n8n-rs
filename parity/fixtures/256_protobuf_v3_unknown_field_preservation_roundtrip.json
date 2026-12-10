@@ -1,0 +1,218 @@
+{
+  "workflow": {
+    "name": "Protobuf Unknown Field Preservation",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "EncodeV2",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "id",
+                "type": "uint64"
+              },
+              {
+                "number": 2,
+                "name": "title",
+                "type": "string"
+              },
+              {
+                "number": 50,
+                "name": "futureCode",
+                "type": "fixed32"
+              },
+              {
+                "number": 51,
+                "name": "futureNote",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "DecodeV1",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "id",
+                "type": "uint64"
+              },
+              {
+                "number": 2,
+                "name": "title",
+                "type": "string"
+              }
+            ]
+          },
+          "preserveUnknownFields": true
+        }
+      },
+      {
+        "id": "4",
+        "name": "UpdateTitle",
+        "type": "n8n-nodes-base.set",
+        "parameters": {
+          "assignments": {
+            "assignments": [
+              {
+                "id": "a1",
+                "name": "title",
+                "value": "Updated-V1",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "ReencodeV1",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "id",
+                "type": "uint64"
+              },
+              {
+                "number": 2,
+                "name": "title",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6",
+        "name": "DecodeV2",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "id",
+                "type": "uint64"
+              },
+              {
+                "number": 2,
+                "name": "title",
+                "type": "string"
+              },
+              {
+                "number": 50,
+                "name": "futureCode",
+                "type": "fixed32"
+              },
+              {
+                "number": 51,
+                "name": "futureNote",
+                "type": "string"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "EncodeV2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "EncodeV2": {
+        "main": [
+          [
+            {
+              "node": "DecodeV1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "DecodeV1": {
+        "main": [
+          [
+            {
+              "node": "UpdateTitle",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "UpdateTitle": {
+        "main": [
+          [
+            {
+              "node": "ReencodeV1",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ReencodeV1": {
+        "main": [
+          [
+            {
+              "node": "DecodeV2",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "id": 77,
+      "title": "Original",
+      "futureCode": 424242,
+      "futureNote": "keep-me-intact"
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "DecodeV2": [
+        [
+          {
+            "id": 77,
+            "title": "Updated-V1",
+            "futureCode": 424242,
+            "futureNote": "keep-me-intact"
+          }
+        ]
+      ]
+    }
+  }
+}

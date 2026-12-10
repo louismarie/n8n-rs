@@ -4,6 +4,7 @@ use crate::engine::{
 };
 use crate::error::EngineError;
 use crate::event_stream::ExecutionStreamEvent;
+use crate::metering::{StoredTenantUsage, WorkflowUsageSummary};
 use crate::nodes_ext::WebhookResponseSpec;
 use crate::postgres_wire::redact_postgres_url;
 use crate::secrets::{
@@ -873,6 +874,33 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_captured_webhooks_workflow
                     ON captured_webhooks (tenant_id, workflow_id, captured_at DESC);
+
+                CREATE TABLE IF NOT EXISTS tenant_usage_monthly (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    period_ym TEXT NOT NULL,
+                    workflow_id TEXT NOT NULL,
+                    workflow_name TEXT NOT NULL,
+                    executions_total INTEGER NOT NULL DEFAULT 0,
+                    executions_success INTEGER NOT NULL DEFAULT 0,
+                    executions_error INTEGER NOT NULL DEFAULT 0,
+                    executions_waiting INTEGER NOT NULL DEFAULT 0,
+                    node_steps_total INTEGER NOT NULL DEFAULT 0,
+                    duration_us_total INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, period_ym, workflow_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tenant_usage_monthly_lookup
+                    ON tenant_usage_monthly (tenant_id, period_ym, workflow_id);
+
+                CREATE TABLE IF NOT EXISTS tenant_usage_rejections (
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    period_ym TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (tenant_id, period_ym, kind)
+                );
                 ",
             )
             .map_err(|e| EngineError::Storage(format!("schema init failed: {e}")))?;
@@ -4236,6 +4264,209 @@ impl Storage {
                     .map_err(|e| EngineError::Storage(format!("FTS5 execution search failed: {e}")))
             }
         }
+    }
+
+    // =========================================================================
+    // Multi-Tenant Usage Metering & Quota Audit Persistence (`tenant_usage_*`)
+    // =========================================================================
+
+    /// Atomically increments auditable per-tenant/per-workflow execution & node-step counters
+    /// for the given UTC `period_ym` (`YYYY-MM`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tenant_usage_execution(
+        &self,
+        tenant_id: &str,
+        period_ym: &str,
+        workflow_id: &str,
+        workflow_name: &str,
+        status: &str,
+        node_steps: u64,
+        duration_us: u64,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let succ_inc: i64 = if status == "success" { 1 } else { 0 };
+        let err_inc: i64 = if status == "error" { 1 } else { 0 };
+        let wait_inc: i64 = if status == "waiting" { 1 } else { 0 };
+        self.conn
+            .execute(
+                "INSERT INTO tenant_usage_monthly (
+                     tenant_id, period_ym, workflow_id, workflow_name,
+                     executions_total, executions_success, executions_error, executions_waiting,
+                     node_steps_total, duration_us_total, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(tenant_id, period_ym, workflow_id) DO UPDATE SET
+                     workflow_name = excluded.workflow_name,
+                     executions_total = tenant_usage_monthly.executions_total + 1,
+                     executions_success = tenant_usage_monthly.executions_success + excluded.executions_success,
+                     executions_error = tenant_usage_monthly.executions_error + excluded.executions_error,
+                     executions_waiting = tenant_usage_monthly.executions_waiting + excluded.executions_waiting,
+                     node_steps_total = tenant_usage_monthly.node_steps_total + excluded.node_steps_total,
+                     duration_us_total = tenant_usage_monthly.duration_us_total + excluded.duration_us_total,
+                     updated_at = excluded.updated_at",
+                params![
+                    tid,
+                    period_ym,
+                    workflow_id,
+                    workflow_name,
+                    succ_inc,
+                    err_inc,
+                    wait_inc,
+                    node_steps.min(i64::MAX as u64) as i64,
+                    duration_us.min(i64::MAX as u64) as i64,
+                    now,
+                ],
+            )
+            .map_err(|e| EngineError::Storage(format!("record_tenant_usage_execution failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Atomically increments a tenant quota/rate-limit rejection counter for auditing.
+    pub fn record_tenant_usage_rejection(
+        &self,
+        tenant_id: &str,
+        period_ym: &str,
+        kind: &str,
+    ) -> Result<(), EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.conn
+            .execute(
+                "INSERT INTO tenant_usage_rejections (tenant_id, period_ym, kind, count, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(tenant_id, period_ym, kind) DO UPDATE SET
+                     count = tenant_usage_rejections.count + 1,
+                     updated_at = excluded.updated_at",
+                params![tid, period_ym, kind, now],
+            )
+            .map_err(|e| EngineError::Storage(format!("record_tenant_usage_rejection failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Returns total persisted executions for `(tenant_id, period_ym)`.
+    pub fn get_tenant_monthly_execution_count(
+        &self,
+        tenant_id: &str,
+        period_ym: &str,
+    ) -> Result<u64, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let total: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(executions_total), 0)
+                 FROM tenant_usage_monthly
+                 WHERE tenant_id = ?1 AND period_ym = ?2",
+                params![tid, period_ym],
+                |r| r.get(0),
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("get_tenant_monthly_execution_count failed: {e}"))
+            })?;
+        Ok(total.max(0) as u64)
+    }
+
+    /// Returns all persisted per-tenant execution totals for `period_ym` (for startup hydration).
+    pub fn list_tenant_monthly_execution_counts(
+        &self,
+        period_ym: &str,
+    ) -> Result<BTreeMap<String, u64>, EngineError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT tenant_id, COALESCE(SUM(executions_total), 0)
+                 FROM tenant_usage_monthly
+                 WHERE period_ym = ?1
+                 GROUP BY tenant_id
+                 ORDER BY tenant_id ASC",
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("list_tenant_monthly_execution_counts prepare: {e}"))
+            })?;
+        let rows = stmt
+            .query_map(params![period_ym], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            })
+            .map_err(|e| {
+                EngineError::Storage(format!("list_tenant_monthly_execution_counts query: {e}"))
+            })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (tid, cnt) = row.map_err(|e| {
+                EngineError::Storage(format!("list_tenant_monthly_execution_counts row: {e}"))
+            })?;
+            out.insert(tid, cnt);
+        }
+        Ok(out)
+    }
+
+    /// Loads per-workflow usage and rejection counters for `(tenant_id, period_ym)`.
+    pub fn get_tenant_usage(
+        &self,
+        tenant_id: &str,
+        period_ym: &str,
+    ) -> Result<StoredTenantUsage, EngineError> {
+        let tid = normalize_tenant_id(tenant_id);
+        let mut wf_stmt = self
+            .conn
+            .prepare(
+                "SELECT workflow_id, workflow_name, executions_total, executions_success,
+                        executions_error, executions_waiting, node_steps_total, duration_us_total
+                 FROM tenant_usage_monthly
+                 WHERE tenant_id = ?1 AND period_ym = ?2
+                 ORDER BY workflow_id ASC",
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("get_tenant_usage workflows prepare: {e}"))
+            })?;
+        let wf_rows = wf_stmt
+            .query_map(params![tid, period_ym], |r| {
+                Ok(WorkflowUsageSummary {
+                    workflow_id: r.get(0)?,
+                    workflow_name: r.get(1)?,
+                    executions_total: r.get::<_, i64>(2)?.max(0) as u64,
+                    executions_success: r.get::<_, i64>(3)?.max(0) as u64,
+                    executions_error: r.get::<_, i64>(4)?.max(0) as u64,
+                    executions_waiting: r.get::<_, i64>(5)?.max(0) as u64,
+                    node_steps_total: r.get::<_, i64>(6)?.max(0) as u64,
+                    duration_us_total: r.get::<_, i64>(7)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| EngineError::Storage(format!("get_tenant_usage workflows query: {e}")))?;
+        let mut workflows = Vec::new();
+        for row in wf_rows {
+            workflows.push(row.map_err(|e| {
+                EngineError::Storage(format!("get_tenant_usage workflows row: {e}"))
+            })?);
+        }
+
+        let mut rej_stmt = self
+            .conn
+            .prepare(
+                "SELECT kind, count
+                 FROM tenant_usage_rejections
+                 WHERE tenant_id = ?1 AND period_ym = ?2
+                 ORDER BY kind ASC",
+            )
+            .map_err(|e| {
+                EngineError::Storage(format!("get_tenant_usage rejections prepare: {e}"))
+            })?;
+        let rej_rows = rej_stmt
+            .query_map(params![tid, period_ym], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            })
+            .map_err(|e| EngineError::Storage(format!("get_tenant_usage rejections query: {e}")))?;
+        let mut rejections = BTreeMap::new();
+        for row in rej_rows {
+            let (kind, count) = row.map_err(|e| {
+                EngineError::Storage(format!("get_tenant_usage rejections row: {e}"))
+            })?;
+            rejections.insert(kind, count);
+        }
+
+        Ok(StoredTenantUsage {
+            workflows,
+            rejections,
+        })
     }
 }
 

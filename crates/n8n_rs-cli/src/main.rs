@@ -3,10 +3,10 @@
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use n8n_rs_core::{
-    compute_workflow_diff, debug_workflow, execute_workflow_with_options, parse_workflow,
-    profile_workflow, validate_workflow, CredentialCipher, CronSchedule, DebugOptions,
-    ExecutionOptions, MisfirePolicy, ScheduleTimezone, ServerConfig, Storage, WebhookServer,
-    DEFAULT_TENANT_ID,
+    compute_workflow_diff, debug_workflow, execute_workflow_with_options, lint_workflow_json,
+    parse_workflow, profile_workflow, validate_workflow, CredentialCipher, CronSchedule,
+    DebugOptions, ExecutionOptions, LintOptions, MisfirePolicy, ScheduleTimezone, ServerConfig,
+    Storage, WebhookServer, DEFAULT_TENANT_ID,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,6 +200,36 @@ enum Command {
     Schedule {
         #[command(subcommand)]
         action: ScheduleAction,
+    },
+
+    /// Static security & reliability workflow linter emitting text, JSON, or OASIS SARIF 2.1.0
+    Lint {
+        /// Path to the n8n workflow JSON file
+        workflow: PathBuf,
+
+        /// Output format: text | json | sarif
+        #[arg(long, default_value = "text")]
+        format: String,
+
+        /// Explicit outbound hostname(s)/IP(s) allowlisted for SSRF checks (repeatable)
+        #[arg(long = "allow-host")]
+        allow_hosts: Vec<String>,
+
+        /// Rule ID(s) to suppress (repeatable, e.g. N8N-REL-002)
+        #[arg(long = "disable-rule")]
+        disable_rules: Vec<String>,
+
+        /// Treat workflow as production even if `active` is false
+        #[arg(long)]
+        production: bool,
+
+        /// Exit with non-zero status on: error (default) | warning | none
+        #[arg(long, default_value = "error")]
+        fail_on: String,
+
+        /// Optional output file path (writes to stdout if omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -962,9 +992,38 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some(Command::Lint {
+            workflow,
+            format,
+            allow_hosts,
+            disable_rules,
+            production,
+            fail_on,
+            output,
+        }) => match run_lint_cmd(
+            workflow,
+            &format,
+            allow_hosts,
+            disable_rules,
+            production,
+            &fail_on,
+            output,
+        ) {
+            Ok(passed) => {
+                if passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         None => {
             println!(
-                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
+                "n8n-rs v{} — run `n8n-rs execute`, `n8n-rs lint`, `n8n-rs debug`, `n8n-rs profile`, `n8n-rs executions`, `n8n-rs webhooks`, `n8n-rs secrets`, `n8n-rs schedule`, `n8n-rs validate`, `n8n-rs serve`, `n8n-rs credentials`, `n8n-rs dlq`, or `n8n-rs workflow`.",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -1947,4 +2006,82 @@ fn run_schedule_cmd(action: ScheduleAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn run_lint_cmd(
+    workflow: PathBuf,
+    format: &str,
+    allow_hosts: Vec<String>,
+    disable_rules: Vec<String>,
+    production: bool,
+    fail_on: &str,
+    output: Option<PathBuf>,
+) -> Result<bool, String> {
+    let raw = fs::read_to_string(&workflow)
+        .map_err(|e| format!("failed reading workflow '{}': {e}", workflow.display()))?;
+    let opts = LintOptions {
+        allowed_hosts: allow_hosts.into_iter().collect(),
+        disabled_rules: disable_rules.into_iter().collect(),
+        treat_as_production: production,
+    };
+    let report = lint_workflow_json(&raw, &opts).map_err(|e| e.to_string())?;
+    let artifact_uri = workflow.to_string_lossy().replace('\\', "/");
+
+    let rendered = match format.trim().to_ascii_lowercase().as_str() {
+        "json" => serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed serializing lint report JSON: {e}"))?,
+        "sarif" => {
+            let sarif = report.to_sarif_json(&artifact_uri);
+            serde_json::to_string_pretty(&sarif)
+                .map_err(|e| format!("failed serializing SARIF 2.1.0 JSON: {e}"))?
+        }
+        "text" => {
+            let mut lines = Vec::new();
+            lines.push(format!(
+                "Lint '{}' ({} nodes): {} error(s), {} warning(s), {} note(s)",
+                report.workflow_name,
+                report.node_count,
+                report.error_count,
+                report.warning_count,
+                report.note_count
+            ));
+            for f in &report.findings {
+                lines.push(format!(
+                    "  [{}] {} (line {}, node='{}', path={}): {}",
+                    f.severity.as_sarif_level().to_uppercase(),
+                    f.rule_id,
+                    f.line,
+                    f.node_name,
+                    f.json_path,
+                    f.message
+                ));
+                lines.push(format!("    remediation: {}", f.remediation));
+            }
+            lines.join("\n")
+        }
+        other => {
+            return Err(format!(
+                "unsupported --format '{other}' (expected text | json | sarif)"
+            ));
+        }
+    };
+
+    if let Some(out_path) = output {
+        fs::write(&out_path, format!("{rendered}\n"))
+            .map_err(|e| format!("failed writing lint report '{}': {e}", out_path.display()))?;
+    } else {
+        println!("{rendered}");
+    }
+
+    let passed = match fail_on.trim().to_ascii_lowercase().as_str() {
+        "none" => true,
+        "warning" => report.error_count == 0 && report.warning_count == 0,
+        "error" => report.error_count == 0,
+        other => {
+            return Err(format!(
+                "unsupported --fail-on '{other}' (expected error | warning | none)"
+            ));
+        }
+    };
+    Ok(passed)
 }

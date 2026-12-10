@@ -16,6 +16,11 @@ pub struct MetricsRegistry {
     registered_workflows: AtomicUsize,
     registered_webhooks: AtomicUsize,
     registered_schedules: AtomicUsize,
+    tenant_executions: Mutex<BTreeMap<(String, String, String), u64>>,
+    tenant_node_steps: Mutex<BTreeMap<(String, String), u64>>,
+    tenant_rate_limited: Mutex<BTreeMap<(String, String), u64>>,
+    tenant_active_executions: Mutex<BTreeMap<String, usize>>,
+    tenant_quota_remaining: Mutex<BTreeMap<String, u64>>,
 }
 
 impl MetricsRegistry {
@@ -92,6 +97,57 @@ impl MetricsRegistry {
                 .entry((norm_method, norm_route.to_string(), status))
                 .or_insert(0);
             *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Records a tenant-scoped workflow execution and its executed node steps.
+    pub fn record_tenant_execution(
+        &self,
+        tenant_id: &str,
+        workflow_id: &str,
+        status: &str,
+        node_steps: u64,
+    ) {
+        if let Ok(mut guard) = self.tenant_executions.lock() {
+            let entry = guard
+                .entry((
+                    tenant_id.to_string(),
+                    workflow_id.to_string(),
+                    status.to_string(),
+                ))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        if let Ok(mut guard) = self.tenant_node_steps.lock() {
+            let entry = guard
+                .entry((tenant_id.to_string(), workflow_id.to_string()))
+                .or_insert(0);
+            *entry = entry.saturating_add(node_steps);
+        }
+    }
+
+    /// Records a tenant rate-limit or quota rejection (`webhook_rate_limit`, `api_rate_limit`,
+    /// `monthly_quota`, `concurrency_cap`).
+    pub fn record_tenant_rate_limit(&self, tenant_id: &str, kind: &str) {
+        if let Ok(mut guard) = self.tenant_rate_limited.lock() {
+            let entry = guard
+                .entry((tenant_id.to_string(), kind.to_string()))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Updates a tenant's active concurrent executions gauge.
+    pub fn set_tenant_active_executions(&self, tenant_id: &str, active: usize) {
+        if let Ok(mut guard) = self.tenant_active_executions.lock() {
+            guard.insert(tenant_id.to_string(), active);
+        }
+    }
+
+    /// Updates a tenant's remaining monthly execution quota gauge.
+    pub fn set_tenant_quota_remaining(&self, tenant_id: &str, remaining: u64) {
+        if let Ok(mut guard) = self.tenant_quota_remaining.lock() {
+            guard.insert(tenant_id.to_string(), remaining);
         }
     }
 
@@ -174,6 +230,67 @@ impl MetricsRegistry {
             }
         }
 
+        out.push_str("# HELP n8n_rs_tenant_executions_total Total workflow executions partitioned by tenant, workflow, and status.\n");
+        out.push_str("# TYPE n8n_rs_tenant_executions_total counter\n");
+        if let Ok(guard) = self.tenant_executions.lock() {
+            for ((tenant, wf_id, status), count) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let w = escape_prom_label(wf_id);
+                let s = escape_prom_label(status);
+                out.push_str(&format!(
+                    "n8n_rs_tenant_executions_total{{tenant=\"{t}\",workflow_id=\"{w}\",status=\"{s}\"}} {count}\n"
+                ));
+            }
+        }
+
+        out.push_str("# HELP n8n_rs_tenant_node_steps_total Total executed workflow node steps partitioned by tenant and workflow.\n");
+        out.push_str("# TYPE n8n_rs_tenant_node_steps_total counter\n");
+        if let Ok(guard) = self.tenant_node_steps.lock() {
+            for ((tenant, wf_id), count) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let w = escape_prom_label(wf_id);
+                out.push_str(&format!(
+                    "n8n_rs_tenant_node_steps_total{{tenant=\"{t}\",workflow_id=\"{w}\"}} {count}\n"
+                ));
+            }
+        }
+
+        out.push_str("# HELP n8n_rs_tenant_active_executions Current active concurrent executions per tenant.\n");
+        out.push_str("# TYPE n8n_rs_tenant_active_executions gauge\n");
+        if let Ok(guard) = self.tenant_active_executions.lock() {
+            for (tenant, active) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                out.push_str(&format!(
+                    "n8n_rs_tenant_active_executions{{tenant=\"{t}\"}} {active}\n"
+                ));
+            }
+        }
+
+        out.push_str("# HELP n8n_rs_tenant_rate_limited_total Total tenant quota and rate-limit rejections by tenant and kind.\n");
+        out.push_str("# TYPE n8n_rs_tenant_rate_limited_total counter\n");
+        if let Ok(guard) = self.tenant_rate_limited.lock() {
+            for ((tenant, kind), count) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                let k = escape_prom_label(kind);
+                out.push_str(&format!(
+                    "n8n_rs_tenant_rate_limited_total{{tenant=\"{t}\",kind=\"{k}\"}} {count}\n"
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP n8n_rs_tenant_quota_remaining Remaining monthly execution quota per tenant.\n",
+        );
+        out.push_str("# TYPE n8n_rs_tenant_quota_remaining gauge\n");
+        if let Ok(guard) = self.tenant_quota_remaining.lock() {
+            for (tenant, rem) in guard.iter() {
+                let t = escape_prom_label(tenant);
+                out.push_str(&format!(
+                    "n8n_rs_tenant_quota_remaining{{tenant=\"{t}\"}} {rem}\n"
+                ));
+            }
+        }
+
         out
     }
 }
@@ -226,6 +343,8 @@ pub fn normalize_metric_route(path: &str) -> &'static str {
         "/api/v1/tags/:id"
     } else if path == "/api/v1/audit" {
         "/api/v1/audit"
+    } else if path == "/api/v1/usage" {
+        "/api/v1/usage"
     } else if path == "/api/v1/resilience" {
         "/api/v1/resilience"
     } else if path == "/api/v1/schedules" {

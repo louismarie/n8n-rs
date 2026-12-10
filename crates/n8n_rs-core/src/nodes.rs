@@ -31,6 +31,7 @@ use crate::nodes_pass8::{
     exec_dedupe, exec_durable_queue_node, exec_filter_sql, exec_merge_sql, exec_template,
 };
 use crate::oauth2::{is_oauth2_cred_type, OAuth2RuntimeState};
+use crate::protobuf::exec_protobuf_node;
 use crate::storage::{redact_credential_secrets, redact_secrets_in_value, CredentialRecord};
 use crate::webhooks_verify::exec_webhook_verify_node;
 use crate::workflow::{OnErrorMode, WorkflowNode};
@@ -234,14 +235,19 @@ pub(crate) fn execute_builtin_node_with_runtime(
             options.resume_webhook_payload.as_ref(),
         ),
         "n8n-nodes-base.compareDatasets" => exec_compare_datasets(node, inputs),
-        "n8n-nodes-base.graphql" => exec_graphql(
+        "n8n-nodes-base.graphql" | "n8n-nodes-base.graphQl" => exec_graphql(
             node,
             &primary_items,
             node_outputs,
             meta,
-            &options.credentials,
+            active_creds,
             &options.http_security_policy,
+            oauth2_state,
+            max_items,
         ),
+        "n8n-nodes-base.protobuf" | "n8n-nodes-base.proto" => {
+            exec_protobuf_node(node, &primary_items)
+        }
 
         "n8n-nodes-base.set" | "n8n-nodes-base.editFields" => {
             exec_set(node, &primary_items, node_outputs, meta)
@@ -1805,6 +1811,7 @@ fn exec_http_request(
 // GraphQL Node (`n8n-nodes-base.graphql`)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn exec_graphql(
     node: &WorkflowNode,
     items: &[Value],
@@ -1812,16 +1819,64 @@ fn exec_graphql(
     meta: Option<&ExprRuntimeMeta>,
     credentials: &BTreeMap<String, CredentialRecord>,
     security_policy: &HttpSecurityPolicy,
+    oauth2_state: Option<&OAuth2RuntimeState>,
+    max_items: usize,
 ) -> Result<NodeExecOutcome, EngineError> {
     let params = &node.parameters;
     let on_error = node.effective_on_error();
-    let injected_auth_headers = resolve_http_credential_headers(node, credentials);
+    let max_tries: u32 = if node.retry_on_fail {
+        node.max_tries.unwrap_or(3).clamp(1, 10)
+    } else {
+        1
+    };
+    let base_wait_ms: u64 = node.wait_between_tries.unwrap_or(0).min(10_000);
 
     let run_items: Vec<Value> = if items.is_empty() {
         vec![Value::Object(Map::new())]
     } else {
         items.to_vec()
     };
+
+    let pagination_cfg = params
+        .get("pagination")
+        .or_else(|| params.get("options").and_then(|o| o.get("pagination")));
+    let paginate_enabled = params
+        .get("paginate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || pagination_cfg
+            .and_then(|p| p.as_object())
+            .is_some_and(|m| m.get("enabled").and_then(Value::as_bool).unwrap_or(true));
+    let cursor_variable = pagination_cfg
+        .and_then(|p| p.get("cursorVariable"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("after");
+    let page_info_path = pagination_cfg
+        .and_then(|p| p.get("pageInfoPath"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let nodes_path = pagination_cfg
+        .and_then(|p| p.get("nodesPath").or_else(|| p.get("itemsPath")))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let max_pages = pagination_cfg
+        .and_then(|p| p.get("maxPages"))
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 500))
+        .unwrap_or(100);
+    let split_items = pagination_cfg
+        .and_then(|p| p.get("splitItems"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let output_mode = pagination_cfg
+        .and_then(|p| p.get("outputMode"))
+        .and_then(Value::as_str)
+        .unwrap_or(if split_items { "items" } else { "combined" });
+    let fail_on_loop = pagination_cfg
+        .and_then(|p| p.get("failOnLoop"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut regular_out = Vec::new();
     let mut error_out = Vec::new();
@@ -1861,7 +1916,7 @@ fn exec_graphql(
             .map(|v| value_to_string(&v))
             .filter(|s| !s.trim().is_empty());
 
-        let variables_val: Option<Value> = match params.get("variables") {
+        let base_variables_val: Option<Value> = match params.get("variables") {
             Some(v) => {
                 let ev = evaluate_value(v, &ctx)?;
                 match ev {
@@ -1881,7 +1936,7 @@ fn exec_graphql(
             None => None,
         };
 
-        let mut headers = BTreeMap::new();
+        let mut base_headers = BTreeMap::new();
         if let Some(hlist) = params
             .get("headerParametersUi")
             .or_else(|| params.get("headerParameters"))
@@ -1898,55 +1953,14 @@ fn exec_graphql(
                     &ctx,
                 )?);
                 if !k.is_empty() {
-                    headers.insert(k, v);
+                    base_headers.insert(k, v);
                 }
             }
         } else if let Some(hmap) = params.get("headers").and_then(Value::as_object) {
             for (k, v) in hmap {
-                headers.insert(k.clone(), value_to_string(&evaluate_value(v, &ctx)?));
+                base_headers.insert(k.clone(), value_to_string(&evaluate_value(v, &ctx)?));
             }
         }
-
-        let mut wire_headers = headers.clone();
-        let mut logged_headers = headers;
-        for (hk, hv) in &injected_auth_headers {
-            wire_headers.insert(hk.clone(), hv.clone());
-            logged_headers.insert(hk.clone(), "[REDACTED]".to_string());
-        }
-
-        let (query_params, body_str, body_json) = if method == "GET" {
-            let mut qp = BTreeMap::new();
-            qp.insert("query".to_string(), query_str.clone());
-            if let Some(ref vars) = variables_val {
-                qp.insert(
-                    "variables".to_string(),
-                    serde_json::to_string(vars).unwrap_or_default(),
-                );
-            }
-            if let Some(ref op) = operation_name {
-                qp.insert("operationName".to_string(), op.clone());
-            }
-            (qp, None, None)
-        } else {
-            if !wire_headers
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("content-type"))
-            {
-                wire_headers.insert("Content-Type".to_string(), "application/json".to_string());
-                logged_headers.insert("Content-Type".to_string(), "application/json".to_string());
-            }
-            let mut gql_payload = Map::new();
-            gql_payload.insert("query".to_string(), Value::String(query_str.clone()));
-            if let Some(vars) = variables_val {
-                gql_payload.insert("variables".to_string(), vars);
-            }
-            if let Some(op) = operation_name {
-                gql_payload.insert("operationName".to_string(), Value::String(op));
-            }
-            let payload_val = Value::Object(gql_payload);
-            let serialized = serde_json::to_string(&payload_val).unwrap_or_default();
-            (BTreeMap::new(), Some(serialized), Some(payload_val))
-        };
 
         let timeout_ms = params
             .get("options")
@@ -1958,58 +1972,251 @@ fn exec_graphql(
             .or_else(|| params.get("options").and_then(|o| o.get("failOnErrors")))
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let data_path = params
+            .get("dataPath")
+            .or_else(|| params.get("responsePath"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let data_prop = params
+            .get("dataPropertyName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
 
-        let spec = HttpRequestSpec {
-            method: method.clone(),
-            url: endpoint.clone(),
-            headers: wire_headers,
-            query: query_params.clone(),
-            body: body_str,
-            body_json: body_json.clone(),
-            timeout_ms,
-        };
-        let logged_url = redact_credential_secrets(&endpoint, credentials);
+        let page_limit = if paginate_enabled { max_pages } else { 1 };
+        let mut current_cursor: Option<String> = None;
+        let mut seen_cursors: BTreeSet<String> = BTreeSet::new();
+        let mut collected_items: Vec<Value> = Vec::new();
+        let mut collected_pages: Vec<Value> = Vec::new();
+        let mut last_page_info: Value = Value::Null;
+        let mut pages_fetched = 0usize;
+        let mut truncated = false;
+        let mut stop_reason = "complete";
+        let mut item_failed = false;
 
-        match execute_http_request_with_policy(&spec, security_policy) {
-            Ok(resp) if resp.status < 400 => {
-                let safe_resp_body = redact_secrets_in_value(&resp.body_json, credentials);
-                let gql_errors = resp
-                    .body_json
-                    .get("errors")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty());
+        for page_num in 1..=page_limit {
+            let live_creds = oauth2_state
+                .map(OAuth2RuntimeState::snapshot_credentials)
+                .unwrap_or_else(|| credentials.clone());
+            let injected_auth_headers = resolve_http_credential_headers(node, &live_creds);
 
-                if let Some(err_arr) = gql_errors {
-                    let joined: Vec<String> = err_arr
-                        .iter()
-                        .map(|e| {
-                            e.get("message")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .unwrap_or_else(|| e.to_string())
-                        })
-                        .collect();
-                    let err_msg = redact_credential_secrets(
-                        &format!("GraphQL error: {}", joined.join("; ")),
-                        credentials,
+            let mut wire_headers = base_headers.clone();
+            let mut logged_headers = base_headers.clone();
+            for (hk, hv) in &injected_auth_headers {
+                wire_headers.insert(hk.clone(), hv.clone());
+                logged_headers.insert(hk.clone(), "[REDACTED]".to_string());
+            }
+
+            let variables_val = match (&base_variables_val, &current_cursor) {
+                (Some(Value::Object(map)), Some(cursor)) => {
+                    let mut m = map.clone();
+                    m.insert(cursor_variable.to_string(), Value::String(cursor.clone()));
+                    Some(Value::Object(m))
+                }
+                (None, Some(cursor)) => {
+                    let mut m = Map::new();
+                    m.insert(cursor_variable.to_string(), Value::String(cursor.clone()));
+                    Some(Value::Object(m))
+                }
+                (other, _) => other.clone(),
+            };
+
+            let (query_params, body_str, body_json) = if method == "GET" {
+                let mut qp = BTreeMap::new();
+                qp.insert("query".to_string(), query_str.clone());
+                if let Some(ref vars) = variables_val {
+                    qp.insert(
+                        "variables".to_string(),
+                        serde_json::to_string(vars).unwrap_or_default(),
                     );
-                    recorded.push(RecordedHttpRequest {
-                        node_name: node.name.clone(),
-                        item_index: idx,
-                        method: spec.method.clone(),
-                        url: logged_url,
-                        headers: logged_headers,
-                        query: query_params,
-                        body: body_json,
-                        status: Some(resp.status),
-                        response_body: Some(safe_resp_body),
-                        error: if fail_on_gql_errors {
-                            Some(err_msg.clone())
+                }
+                if let Some(ref op) = operation_name {
+                    qp.insert("operationName".to_string(), op.clone());
+                }
+                (qp, None, None)
+            } else {
+                if !wire_headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("content-type"))
+                {
+                    wire_headers.insert("Content-Type".to_string(), "application/json".to_string());
+                    logged_headers
+                        .insert("Content-Type".to_string(), "application/json".to_string());
+                }
+                let mut gql_payload = Map::new();
+                gql_payload.insert("query".to_string(), Value::String(query_str.clone()));
+                if let Some(vars) = variables_val {
+                    gql_payload.insert("variables".to_string(), vars);
+                }
+                if let Some(ref op) = operation_name {
+                    gql_payload.insert("operationName".to_string(), Value::String(op.clone()));
+                }
+                let payload_val = Value::Object(gql_payload);
+                let serialized = serde_json::to_string(&payload_val).unwrap_or_default();
+                (BTreeMap::new(), Some(serialized), Some(payload_val))
+            };
+
+            let mut spec = HttpRequestSpec {
+                method: method.clone(),
+                url: endpoint.clone(),
+                headers: wire_headers,
+                query: query_params.clone(),
+                body: body_str,
+                body_json: body_json.clone(),
+                timeout_ms,
+            };
+            let logged_url = redact_credential_secrets(&endpoint, &live_creds);
+            let mut oauth2_refreshed_for_page = false;
+
+            let mut page_response_opt: Option<Value> = None;
+
+            for attempt in 1..=max_tries {
+                let mut resp_res = execute_http_request_with_policy(&spec, security_policy);
+
+                // Automatic OAuth2 refresh_token rotation on 401 Unauthorized (at most once per request)
+                if !oauth2_refreshed_for_page {
+                    if let Ok(ref resp) = resp_res {
+                        if resp.status == 401 {
+                            if let Some(oauth_rt) = oauth2_state {
+                                if let Some(binding) = oauth_rt.find_oauth2_binding(node) {
+                                    if binding.refresh_token.is_some()
+                                        && binding.token_url.is_some()
+                                    {
+                                        oauth2_refreshed_for_page = true;
+                                        match oauth_rt
+                                            .refresh_token_on_401(&binding, security_policy)
+                                        {
+                                            Ok((new_auth_header, _)) => {
+                                                spec.headers.insert(
+                                                    "Authorization".to_string(),
+                                                    new_auth_header,
+                                                );
+                                                logged_headers.insert(
+                                                    "Authorization".to_string(),
+                                                    "[REDACTED]".to_string(),
+                                                );
+                                                resp_res = execute_http_request_with_policy(
+                                                    &spec,
+                                                    security_policy,
+                                                );
+                                            }
+                                            Err(refresh_err) => {
+                                                resp_res = Err(refresh_err);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let active_redact_creds = oauth2_state
+                    .map(OAuth2RuntimeState::snapshot_credentials)
+                    .unwrap_or_else(|| live_creds.clone());
+
+                match resp_res {
+                    Ok(resp) if resp.status < 400 => {
+                        let safe_resp_body =
+                            redact_secrets_in_value(&resp.body_json, &active_redact_creds);
+                        let gql_errors = resp
+                            .body_json
+                            .get("errors")
+                            .and_then(Value::as_array)
+                            .filter(|arr| !arr.is_empty());
+
+                        if let Some(err_arr) = gql_errors {
+                            let joined: Vec<String> = err_arr
+                                .iter()
+                                .map(|e| {
+                                    e.get("message")
+                                        .and_then(Value::as_str)
+                                        .map(String::from)
+                                        .unwrap_or_else(|| e.to_string())
+                                })
+                                .collect();
+                            let err_msg = redact_credential_secrets(
+                                &format!("GraphQL error: {}", joined.join("; ")),
+                                &active_redact_creds,
+                            );
+                            recorded.push(RecordedHttpRequest {
+                                node_name: node.name.clone(),
+                                item_index: idx,
+                                method: spec.method.clone(),
+                                url: logged_url.clone(),
+                                headers: logged_headers.clone(),
+                                query: query_params.clone(),
+                                body: body_json.clone(),
+                                status: Some(resp.status),
+                                response_body: Some(safe_resp_body.clone()),
+                                error: if fail_on_gql_errors {
+                                    Some(err_msg.clone())
+                                } else {
+                                    None
+                                },
+                            });
+                            if fail_on_gql_errors {
+                                item_failed = true;
+                                handle_item_error(
+                                    node,
+                                    on_error,
+                                    idx,
+                                    err_msg,
+                                    &mut regular_out,
+                                    &mut error_out,
+                                    &mut errors,
+                                )?;
+                                break;
+                            } else {
+                                page_response_opt = Some(safe_resp_body);
+                                break;
+                            }
                         } else {
-                            None
-                        },
-                    });
-                    if fail_on_gql_errors {
+                            recorded.push(RecordedHttpRequest {
+                                node_name: node.name.clone(),
+                                item_index: idx,
+                                method: spec.method.clone(),
+                                url: logged_url.clone(),
+                                headers: logged_headers.clone(),
+                                query: query_params.clone(),
+                                body: body_json.clone(),
+                                status: Some(resp.status),
+                                response_body: Some(safe_resp_body.clone()),
+                                error: None,
+                            });
+                            page_response_opt = Some(safe_resp_body);
+                            break;
+                        }
+                    }
+                    Ok(resp) => {
+                        let err_msg = redact_credential_secrets(
+                            &format!("GraphQL HTTP request failed with status {}", resp.status),
+                            &active_redact_creds,
+                        );
+                        recorded.push(RecordedHttpRequest {
+                            node_name: node.name.clone(),
+                            item_index: idx,
+                            method: spec.method.clone(),
+                            url: logged_url.clone(),
+                            headers: logged_headers.clone(),
+                            query: query_params.clone(),
+                            body: body_json.clone(),
+                            status: Some(resp.status),
+                            response_body: Some(redact_secrets_in_value(
+                                &resp.body_json,
+                                &active_redact_creds,
+                            )),
+                            error: Some(err_msg.clone()),
+                        });
+                        if attempt < max_tries && is_retryable_http_status(resp.status) {
+                            let delay_ms = base_wait_ms
+                                .saturating_mul(1u64 << (attempt - 1).min(10))
+                                .min(30_000);
+                            if delay_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                            }
+                            continue;
+                        }
+                        item_failed = true;
                         handle_item_error(
                             node,
                             on_error,
@@ -2019,97 +2226,225 @@ fn exec_graphql(
                             &mut error_out,
                             &mut errors,
                         )?;
-                    } else {
-                        regular_out.push(resp.body_json);
+                        break;
                     }
+                    Err(e) => {
+                        let is_policy_block = matches!(
+                            e,
+                            EngineError::SsrfBlocked { .. }
+                                | EngineError::HttpResponseLimitExceeded { .. }
+                        );
+                        let err_msg =
+                            redact_credential_secrets(&e.to_string(), &active_redact_creds);
+                        recorded.push(RecordedHttpRequest {
+                            node_name: node.name.clone(),
+                            item_index: idx,
+                            method: spec.method.clone(),
+                            url: logged_url.clone(),
+                            headers: logged_headers.clone(),
+                            query: query_params.clone(),
+                            body: body_json.clone(),
+                            status: None,
+                            response_body: None,
+                            error: Some(err_msg.clone()),
+                        });
+                        if !is_policy_block && attempt < max_tries {
+                            let delay_ms = base_wait_ms
+                                .saturating_mul(1u64 << (attempt - 1).min(10))
+                                .min(30_000);
+                            if delay_ms > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                            }
+                            continue;
+                        }
+                        if is_policy_block && matches!(on_error, OnErrorMode::StopWorkflow) {
+                            return Err(e);
+                        }
+                        item_failed = true;
+                        handle_item_error(
+                            node,
+                            on_error,
+                            idx,
+                            err_msg,
+                            &mut regular_out,
+                            &mut error_out,
+                            &mut errors,
+                        )?;
+                        break;
+                    }
+                }
+            }
+
+            if item_failed {
+                break;
+            }
+            let Some(page_resp) = page_response_opt else {
+                break;
+            };
+            pages_fetched += 1;
+
+            if !paginate_enabled {
+                let extracted = if let Some(dp) = data_path {
+                    get_dot_path(&page_resp, dp)
+                        .or_else(|| page_resp.get("data").and_then(|d| get_dot_path(d, dp)))
+                        .cloned()
+                        .unwrap_or(Value::Null)
                 } else {
-                    recorded.push(RecordedHttpRequest {
-                        node_name: node.name.clone(),
-                        item_index: idx,
-                        method: spec.method.clone(),
-                        url: logged_url,
-                        headers: logged_headers,
-                        query: query_params,
-                        body: body_json,
-                        status: Some(resp.status),
-                        response_body: Some(safe_resp_body),
-                        error: None,
-                    });
-                    let data_prop = params
-                        .get("dataPropertyName")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty());
-                    let out_item = if let Some(prop) = data_prop {
-                        let mut m = Map::new();
-                        m.insert(prop.to_string(), resp.body_json);
-                        Value::Object(m)
-                    } else if resp.body_json.is_object() {
-                        resp.body_json
+                    page_resp
+                };
+                let out_item = if let Some(prop) = data_prop {
+                    let mut m = Map::new();
+                    m.insert(prop.to_string(), extracted);
+                    Value::Object(m)
+                } else if extracted.is_object() {
+                    extracted
+                } else {
+                    let mut m = Map::new();
+                    m.insert("data".to_string(), extracted);
+                    Value::Object(m)
+                };
+                regular_out.push(out_item);
+                break;
+            }
+
+            // Paginated mode: extract page items & inspect pageInfo.hasNextPage / endCursor
+            if let Some(np) = nodes_path {
+                let nodes_val = get_dot_path(&page_resp, np)
+                    .or_else(|| page_resp.get("data").and_then(|d| get_dot_path(d, np)));
+                if let Some(arr) = nodes_val.and_then(Value::as_array) {
+                    if collected_items
+                        .len()
+                        .saturating_add(arr.len())
+                        .saturating_add(regular_out.len())
+                        > max_items
+                    {
+                        return Err(EngineError::MaxItemsExceeded {
+                            max_items,
+                            actual_items: collected_items
+                                .len()
+                                .saturating_add(arr.len())
+                                .saturating_add(regular_out.len()),
+                            node: node.name.clone(),
+                        });
+                    }
+                    collected_items.extend(arr.iter().cloned());
+                }
+            }
+            let pi_opt = find_graphql_page_info(&page_resp, page_info_path, nodes_path).cloned();
+            collected_pages.push(page_resp);
+
+            let Some(pi) = pi_opt else {
+                stop_reason = "complete";
+                break;
+            };
+            last_page_info = pi.clone();
+            let has_next = pi
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_next {
+                stop_reason = "complete";
+                break;
+            }
+            if page_num >= page_limit {
+                truncated = true;
+                stop_reason = "maxPages";
+                break;
+            }
+            let next_cursor_opt = pi
+                .get("endCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            match next_cursor_opt {
+                None => {
+                    truncated = true;
+                    stop_reason = "missingCursor";
+                    if fail_on_loop {
+                        item_failed = true;
+                        handle_item_error(
+                            node,
+                            on_error,
+                            idx,
+                            "GraphQL pagination error: hasNextPage is true but endCursor is missing"
+                                .to_string(),
+                            &mut regular_out,
+                            &mut error_out,
+                            &mut errors,
+                        )?;
+                    }
+                    break;
+                }
+                Some(cursor) => {
+                    if !seen_cursors.insert(cursor.clone()) {
+                        truncated = true;
+                        stop_reason = "duplicateCursor";
+                        if fail_on_loop {
+                            item_failed = true;
+                            handle_item_error(
+                                node,
+                                on_error,
+                                idx,
+                                format!(
+                                    "GraphQL pagination loop detected: duplicate endCursor '{cursor}'"
+                                ),
+                                &mut regular_out,
+                                &mut error_out,
+                                &mut errors,
+                            )?;
+                        }
+                        break;
+                    }
+                    current_cursor = Some(cursor);
+                }
+            }
+        }
+
+        if paginate_enabled && !item_failed {
+            match output_mode {
+                "items" => {
+                    if nodes_path.is_some() {
+                        for it in collected_items {
+                            if it.is_object() {
+                                regular_out.push(it);
+                            } else {
+                                let mut m = Map::new();
+                                m.insert("value".to_string(), it);
+                                regular_out.push(Value::Object(m));
+                            }
+                        }
                     } else {
-                        let mut m = Map::new();
-                        m.insert("data".to_string(), resp.body_json);
+                        regular_out.extend(collected_pages);
+                    }
+                }
+                "pages" => {
+                    regular_out.extend(collected_pages);
+                }
+                _ => {
+                    let mut m = Map::new();
+                    if nodes_path.is_some() {
+                        let total = collected_items.len();
+                        m.insert("items".to_string(), Value::Array(collected_items));
+                        m.insert("totalItems".to_string(), Value::from(total));
+                    } else {
+                        m.insert("pages".to_string(), Value::Array(collected_pages));
+                    }
+                    m.insert("pageInfo".to_string(), last_page_info);
+                    m.insert("pagesFetched".to_string(), Value::from(pages_fetched));
+                    m.insert("truncated".to_string(), Value::Bool(truncated));
+                    m.insert(
+                        "stopReason".to_string(),
+                        Value::String(stop_reason.to_string()),
+                    );
+                    let out_item = if let Some(prop) = data_prop {
+                        let mut wrap = Map::new();
+                        wrap.insert(prop.to_string(), Value::Object(m));
+                        Value::Object(wrap)
+                    } else {
                         Value::Object(m)
                     };
                     regular_out.push(out_item);
                 }
-            }
-            Ok(resp) => {
-                let err_msg = redact_credential_secrets(
-                    &format!("GraphQL HTTP request failed with status {}", resp.status),
-                    credentials,
-                );
-                recorded.push(RecordedHttpRequest {
-                    node_name: node.name.clone(),
-                    item_index: idx,
-                    method: spec.method.clone(),
-                    url: logged_url,
-                    headers: logged_headers,
-                    query: query_params,
-                    body: body_json,
-                    status: Some(resp.status),
-                    response_body: Some(redact_secrets_in_value(&resp.body_json, credentials)),
-                    error: Some(err_msg.clone()),
-                });
-                handle_item_error(
-                    node,
-                    on_error,
-                    idx,
-                    err_msg,
-                    &mut regular_out,
-                    &mut error_out,
-                    &mut errors,
-                )?;
-            }
-            Err(e) => {
-                let is_policy_block = matches!(
-                    e,
-                    EngineError::SsrfBlocked { .. } | EngineError::HttpResponseLimitExceeded { .. }
-                );
-                let err_msg = redact_credential_secrets(&e.to_string(), credentials);
-                recorded.push(RecordedHttpRequest {
-                    node_name: node.name.clone(),
-                    item_index: idx,
-                    method: spec.method.clone(),
-                    url: logged_url,
-                    headers: logged_headers,
-                    query: query_params,
-                    body: body_json,
-                    status: None,
-                    response_body: None,
-                    error: Some(err_msg.clone()),
-                });
-                if is_policy_block && matches!(on_error, OnErrorMode::StopWorkflow) {
-                    return Err(e);
-                }
-                handle_item_error(
-                    node,
-                    on_error,
-                    idx,
-                    err_msg,
-                    &mut regular_out,
-                    &mut error_out,
-                    &mut errors,
-                )?;
             }
         }
     }
@@ -2128,6 +2463,57 @@ fn exec_graphql(
         webhook_response: None,
         pending_resume: None,
     })
+}
+
+fn find_graphql_page_info<'a>(
+    resp: &'a Value,
+    explicit_path: Option<&str>,
+    nodes_path: Option<&str>,
+) -> Option<&'a Value> {
+    if let Some(ep) = explicit_path {
+        if let Some(v) = get_dot_path(resp, ep) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+        if let Some(v) = resp.get("data").and_then(|d| get_dot_path(d, ep)) {
+            if v.is_object() {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(np) = nodes_path {
+        if let Some((parent, _)) = np.rsplit_once('.') {
+            let candidate = format!("{parent}.pageInfo");
+            if let Some(v) = get_dot_path(resp, &candidate) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+            if let Some(v) = resp.get("data").and_then(|d| get_dot_path(d, &candidate)) {
+                if v.is_object() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if let Some(data_obj) = resp.get("data").and_then(Value::as_object) {
+        if let Some(pi) = data_obj.get("pageInfo").filter(|v| v.is_object()) {
+            return Some(pi);
+        }
+        // Deterministically scan top-level data fields in sorted key order
+        let sorted_keys: BTreeSet<&String> = data_obj.keys().collect();
+        for k in sorted_keys {
+            if let Some(pi) = data_obj
+                .get(k)
+                .and_then(|v| v.get("pageInfo"))
+                .filter(|v| v.is_object())
+            {
+                return Some(pi);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_http_credential_headers(
@@ -2178,15 +2564,28 @@ fn resolve_http_credential_headers(
                     base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
                 out.push(("Authorization".to_string(), format!("Basic {encoded}")));
             }
-            "httpHeaderAuth" => {
+            "httpHeaderAuth" | "apiKeyAuth" | "graphqlApi" => {
                 let header_name = cred
                     .data
                     .get("name")
+                    .or_else(|| cred.data.get("headerName"))
                     .and_then(Value::as_str)
                     .unwrap_or("X-Api-Key");
-                let header_val = cred.data.get("value").and_then(Value::as_str).unwrap_or("");
-                if !header_name.is_empty() {
-                    out.push((header_name.to_string(), header_val.to_string()));
+                let header_val = cred
+                    .data
+                    .get("value")
+                    .or_else(|| cred.data.get("apiKey"))
+                    .or_else(|| cred.data.get("api_key"))
+                    .or_else(|| cred.data.get("key"))
+                    .and_then(Value::as_str);
+                if let Some(val) = header_val {
+                    if !header_name.is_empty() && !val.is_empty() {
+                        out.push((header_name.to_string(), val.to_string()));
+                    }
+                } else if let Some(tok) = cred.data.get("token").and_then(Value::as_str) {
+                    if !tok.is_empty() {
+                        out.push(("Authorization".to_string(), format!("Bearer {tok}")));
+                    }
                 }
             }
             other if is_oauth2_cred_type(other, &cred.data) => {

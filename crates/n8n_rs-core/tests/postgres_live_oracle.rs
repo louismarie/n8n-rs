@@ -1,12 +1,15 @@
 use n8n_rs_core::{
     compute_shopify_webhook_signature, debug_workflow, execute_http_request,
-    execute_workflow_capturing_failure, execute_workflow_with_options, parse_sse_frames,
-    profile_workflow, ApiKeySpec, CredentialCipher, DebugOptions, EnvSecretsConfig,
-    ExecutionOptions, HttpRequestSpec, ResilienceController, SecretsConfig, SecretsManager,
-    ServerConfig, Storage, TenantApiToken, TenantRole, WebhookServer, Workflow,
+    execute_workflow_capturing_failure, execute_workflow_with_options, lint_workflow_json,
+    parse_sse_frames, profile_workflow, ApiKeySpec, CredentialCipher, DebugOptions,
+    EnvSecretsConfig, ExecutionOptions, HttpRequestSpec, LintOptions, ResilienceController,
+    SecretsConfig, SecretsManager, ServerConfig, Storage, TenantApiToken, TenantQuotaConfig,
+    TenantRole, WebhookServer, Workflow,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
@@ -1749,4 +1752,316 @@ fn live_pg16_docker_oracle_etl_sqli_tx_rollback_returning_parity_and_zero_leak()
         json!("v2")
     );
     p11_srv.shutdown();
+
+    // =========================================================================
+    // Pass 12 Live PG16 Oracle: Loopback GraphQL Cursor Pagination + OAuth2 401
+    // Refresh -> Pure-Rust Protobuf Wire Encode/Decode (zig-zag + packed +
+    // unknown fields) -> Live PG16 UPSERT RETURNING * -> Multi-Tenant Metering
+    // Quota 429 + GET /api/v1/usage + GET /metrics + SARIF 2.1.0 Lint Gate
+    // =========================================================================
+    let gql_listener = TcpListener::bind("127.0.0.1:0").expect("bind p12 gql mock");
+    let gql_base = format!("http://{}", gql_listener.local_addr().expect("addr"));
+    let gql_thread = thread::spawn(move || {
+        let script = [
+            (401u16, json!({"error": "expired_token"})),
+            (
+                200u16,
+                json!({
+                    "access_token": "p12_live_fresh_tok_9001",
+                    "refresh_token": "p12_live_rot_ref_9002",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }),
+            ),
+            (
+                200u16,
+                json!({
+                    "data": {
+                        "telemetry": {
+                            "nodes": [{"sensor": "S-1", "delta": -125}],
+                            "pageInfo": {"hasNextPage": true, "endCursor": "c1"}
+                        }
+                    }
+                }),
+            ),
+            (
+                200u16,
+                json!({
+                    "data": {
+                        "telemetry": {
+                            "nodes": [{"sensor": "S-2", "delta": 340}],
+                            "pageInfo": {"hasNextPage": false, "endCursor": "c2"}
+                        }
+                    }
+                }),
+            ),
+        ];
+        for (st, body) in script {
+            let Ok((mut s, _)) = gql_listener.accept() else {
+                break;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut hend = None;
+            let mut clen = 0usize;
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if hend.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hend = Some(pos);
+                        for line in String::from_utf8_lossy(&raw[..pos]).split("\r\n") {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    clen = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(h) = hend {
+                    if raw.len() >= h + 4 + clen {
+                        break;
+                    }
+                }
+            }
+            let bs = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+            let resp = format!(
+                "HTTP/1.1 {st} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bs}",
+                bs.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+
+    let p12_wf_val = json!({
+        "id": "wf-p12-pg16",
+        "name": "Pass 12 Live PG16 GraphQL Protobuf Metered Pipeline",
+        "active": true,
+        "nodes": [
+            {
+                "id": "1",
+                "name": "Hook",
+                "type": "n8n-nodes-base.webhook",
+                "parameters": {"httpMethod": "POST", "path": "p12-telemetry", "authentication": "headerAuth"},
+                "credentials": {"httpHeaderAuth": {"id": "p12-wh-key", "name": "WH Key"}}
+            },
+            {
+                "id": "2",
+                "name": "FetchGql",
+                "type": "n8n-nodes-base.graphql",
+                "retryOnFail": true,
+                "maxTries": 2,
+                "credentials": {"oAuth2Api": {"id": "p12-gql-oauth", "name": "GQL OAuth"}},
+                "parameters": {
+                    "endpoint": format!("{gql_base}/graphql"),
+                    "query": "query($after: String) { telemetry(after: $after) { nodes { sensor delta } pageInfo { hasNextPage endCursor } } }",
+                    "options": {"timeout": 5000},
+                    "pagination": {
+                        "enabled": true,
+                        "cursorVariable": "after",
+                        "nodesPath": "data.telemetry.nodes",
+                        "pageInfoPath": "data.telemetry.pageInfo",
+                        "splitItems": true
+                    }
+                }
+            },
+            {
+                "id": "3",
+                "name": "EncodePb",
+                "type": "n8n-nodes-base.protobuf",
+                "parameters": {
+                    "mode": "encode",
+                    "schema": {
+                        "fields": [
+                            {"number": 1, "name": "sensor", "type": "string"},
+                            {"number": 2, "name": "delta", "type": "sint32"}
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "4",
+                "name": "DecodePb",
+                "type": "n8n-nodes-base.protobuf",
+                "parameters": {
+                    "mode": "decode",
+                    "schema": {
+                        "fields": [
+                            {"number": 1, "name": "sensor", "type": "string"},
+                            {"number": 2, "name": "delta", "type": "sint32"}
+                        ]
+                    }
+                }
+            },
+            {
+                "id": "5",
+                "name": "PgUpsert",
+                "type": "n8n-nodes-base.postgres",
+                "credentials": {"postgres": {"id": "pg16-p12-cred", "name": "PG16 P12"}},
+                "parameters": {
+                    "operation": "executeQuery",
+                    "setupQueries": [
+                        "DROP TABLE IF EXISTS p12_live_telemetry",
+                        "CREATE TABLE p12_live_telemetry (sensor TEXT PRIMARY KEY, delta INTEGER NOT NULL)"
+                    ],
+                    "query": "INSERT INTO p12_live_telemetry (sensor, delta) VALUES ($1, $2) ON CONFLICT (sensor) DO UPDATE SET delta = EXCLUDED.delta RETURNING sensor, delta",
+                    "queryParams": ["={{ $json.sensor }}", "={{ $json.delta }}"]
+                }
+            }
+        ],
+        "connections": {
+            "Hook": {"main": [[{"node": "FetchGql", "type": "main", "index": 0}]]},
+            "FetchGql": {"main": [[{"node": "EncodePb", "type": "main", "index": 0}]]},
+            "EncodePb": {"main": [[{"node": "DecodePb", "type": "main", "index": 0}]]},
+            "DecodePb": {"main": [[{"node": "PgUpsert", "type": "main", "index": 0}]]}
+        }
+    });
+
+    // Pass 12 SARIF 2.1.0 security lint gate on the live workflow
+    let p12_lint = lint_workflow_json(
+        &serde_json::to_string_pretty(&p12_wf_val).expect("wf json"),
+        &LintOptions {
+            allowed_hosts: BTreeSet::from(["127.0.0.1".to_string()]),
+            ..LintOptions::default()
+        },
+    )
+    .expect("p12 lint");
+    assert!(p12_lint.valid, "p12 lint errors: {:?}", p12_lint.findings);
+    assert_eq!(p12_lint.warning_count, 0);
+    let p12_sarif = p12_lint.to_sarif_json("p12_live_pg16.json");
+    assert_eq!(p12_sarif["version"], json!("2.1.0"));
+
+    let p12_wf: Workflow = serde_json::from_value(p12_wf_val).expect("parse p12 wf");
+    let mut p12_quotas = BTreeMap::new();
+    p12_quotas.insert(
+        "default".to_string(),
+        TenantQuotaConfig {
+            monthly_execution_quota: Some(1),
+            max_concurrent_executions: Some(2),
+            webhook_rate_limit_per_min: Some(60),
+            webhook_burst: Some(10),
+            api_rate_limit_per_min: Some(120),
+            api_burst: Some(20),
+        },
+    );
+    let p12_api_key = "n8n_api_p12_live_pg16";
+    let p12_srv = WebhookServer::start(ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        inline_workflows: vec![p12_wf],
+        api_keys: vec![ApiKeySpec {
+            key: p12_api_key.to_string(),
+            tenant_id: "default".to_string(),
+            role: TenantRole::Admin,
+            subject: "p12-live".to_string(),
+            scopes: vec![],
+        }],
+        tenant_quotas: p12_quotas,
+        encryption_key: Some("p12-live-pg16-enc-key".to_string()),
+        enable_cron_runner: false,
+        live_postgres: true,
+        ..ServerConfig::default()
+    })
+    .unwrap_or_else(|e| panic!("p12_srv: {e}"));
+
+    p12_srv
+        .save_credential(
+            "pg16-p12-cred",
+            "PG16 P12",
+            "postgres",
+            &json!({"connectionString": url}),
+        )
+        .expect("save pg12");
+    p12_srv
+        .save_credential(
+            "p12-wh-key",
+            "WH Key",
+            "httpHeaderAuth",
+            &json!({"name": "X-Hook-Key", "value": "p12_hook_secret_ok"}),
+        )
+        .expect("save wh key");
+    p12_srv
+        .save_credential(
+            "p12-gql-oauth",
+            "GQL OAuth",
+            "oAuth2Api",
+            &json!({
+                "access_token": "p12_live_stale_tok_1111",
+                "refresh_token": "p12_live_init_ref_2222",
+                "tokenUrl": format!("{gql_base}/oauth/token"),
+                "clientId": "p12-cid",
+                "clientSecret": "p12-csec"
+            }),
+        )
+        .expect("save gql oauth");
+
+    let mut p12_wh_hdrs = BTreeMap::new();
+    p12_wh_hdrs.insert("Content-Type".to_string(), "application/json".to_string());
+    p12_wh_hdrs.insert("X-Hook-Key".to_string(), "p12_hook_secret_ok".to_string());
+
+    let p12_ok = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p12-telemetry", p12_srv.base_url()),
+        headers: p12_wh_hdrs.clone(),
+        query: BTreeMap::new(),
+        body: Some("{}".to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .expect("p12 webhook 1");
+    assert_eq!(p12_ok.status, 200);
+    assert_eq!(
+        p12_ok.body_json,
+        json!([{"sensor": "S-1", "delta": -125}, {"sensor": "S-2", "delta": 340}])
+    );
+
+    // 2nd execution hits monthly quota (1) -> 429 Too Many Requests + Retry-After
+    let p12_quota = execute_http_request(&HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("{}/webhook/p12-telemetry", p12_srv.base_url()),
+        headers: p12_wh_hdrs,
+        query: BTreeMap::new(),
+        body: Some("{}".to_string()),
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .expect("p12 webhook 2");
+    assert_eq!(p12_quota.status, 429);
+    assert!(p12_quota.headers.contains_key("retry-after"));
+
+    let mut p12_api_hdrs = BTreeMap::new();
+    p12_api_hdrs.insert("X-N8N-API-KEY".to_string(), p12_api_key.to_string());
+    let p12_usage = execute_http_request(&HttpRequestSpec {
+        method: "GET".into(),
+        url: format!("{}/api/v1/usage", p12_srv.base_url()),
+        headers: p12_api_hdrs,
+        query: BTreeMap::new(),
+        body: None,
+        body_json: None,
+        timeout_ms: 5_000,
+    })
+    .expect("p12 usage");
+    assert_eq!(p12_usage.status, 200);
+    assert_eq!(p12_usage.body_json["totals"]["executionsTotal"], json!(1));
+    assert_eq!(p12_usage.body_json["totals"]["nodeStepsTotal"], json!(5));
+    assert_eq!(p12_usage.body_json["totals"]["quotaRejected"], json!(1));
+    assert_eq!(
+        p12_usage.body_json["quota"]["monthlyExecutionsRemaining"],
+        json!(0)
+    );
+
+    let p12_prom = p12_srv.render_prometheus();
+    assert!(p12_prom.contains("n8n_rs_tenant_executions_total"));
+    assert!(p12_prom.contains("n8n_rs_tenant_node_steps_total"));
+    assert!(p12_prom.contains("n8n_rs_tenant_rate_limited_total"));
+    assert!(!p12_prom.contains(PG_PASS));
+    assert!(!p12_prom.contains("p12_live_fresh_tok_9001"));
+
+    p12_srv.shutdown();
+    let _ = gql_thread.join();
 }

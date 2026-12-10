@@ -1,0 +1,125 @@
+{
+  "workflow": {
+    "id": "wf-pb-bin",
+    "name": "Protobuf Binary Webhook",
+    "active": true,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Hook",
+        "type": "n8n-nodes-base.webhook",
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "pb-echo"
+        }
+      },
+      {
+        "id": "2",
+        "name": "ToBinPb",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "dataPropertyName": "body",
+          "binaryPropertyName": "pbPacket",
+          "fileName": "event.pb",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "device",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "tempDelta",
+                "type": "sint32"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "FromBinPb",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "binaryPropertyName": "pbPacket",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "device",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "tempDelta",
+                "type": "sint32"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "Respond",
+        "type": "n8n-nodes-base.respondToWebhook",
+        "parameters": {
+          "respondWith": "json",
+          "responseBody": "={{ $json }}"
+        }
+      }
+    ],
+    "connections": {
+      "Hook": {
+        "main": [
+          [
+            {
+              "node": "ToBinPb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "ToBinPb": {
+        "main": [
+          [
+            {
+              "node": "FromBinPb",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "FromBinPb": {
+        "main": [
+          [
+            {
+              "node": "Respond",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/pb-echo",
+      "body": {
+        "device": "sensor-alpha",
+        "tempDelta": -17
+      },
+      "expected_status": 200,
+      "expected_body": {
+        "device": "sensor-alpha",
+        "tempDelta": -17
+      }
+    }
+  ]
+}

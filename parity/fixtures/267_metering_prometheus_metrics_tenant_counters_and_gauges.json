@@ -1,0 +1,104 @@
+{
+  "server_now_override_unix": 1796900000,
+  "api_keys": [
+    {
+      "key": "prom_secret_api_key_9944",
+      "tenant_id": "corp",
+      "role": "admin",
+      "subject": "ops",
+      "scopes": []
+    }
+  ],
+  "tenant_workflows": {
+    "corp": [
+      {
+        "id": "wf-prom",
+        "name": "Prom WF",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "prom-hook"
+            }
+          },
+          {
+            "id": "2",
+            "name": "StepA",
+            "type": "n8n-nodes-base.set",
+            "parameters": {
+              "assignments": {
+                "assignments": [
+                  {
+                    "id": "a1",
+                    "name": "step",
+                    "value": "done",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "StepA",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "corp": {
+      "monthlyExecutionQuota": 1
+    }
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/corp/prom-hook",
+      "body": {},
+      "expected_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/corp/prom-hook",
+      "body": {},
+      "expected_status": 429
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "prom_secret_api_key_9944"
+      },
+      "expected_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "n8n_rs_tenant_executions_total{tenant=\"corp\",workflow_id=\"wf-prom\",status=\"success\"} 1",
+        "n8n_rs_tenant_node_steps_total{tenant=\"corp\",workflow_id=\"wf-prom\"} 2",
+        "n8n_rs_tenant_rate_limited_total{tenant=\"corp\",kind=\"monthly_quota\"} 1",
+        "n8n_rs_tenant_quota_remaining{tenant=\"corp\"} 0",
+        "n8n_rs_http_requests_total{method=\"GET\",route=\"/api/v1/usage\",status=\"200\"} 1"
+      ],
+      "expected_body_not_contains": [
+        "prom_secret_api_key_9944"
+      ]
+    }
+  ]
+}

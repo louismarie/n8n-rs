@@ -3,7 +3,7 @@ use crate::api_v1::{
     format_workflow_v1, paginate_items, parse_limit_param, ApiKeySpec, AuditRequest,
     SCOPE_AUDIT_READ, SCOPE_CREDENTIAL_READ, SCOPE_CREDENTIAL_WRITE, SCOPE_DLQ_READ,
     SCOPE_DLQ_WRITE, SCOPE_EXECUTION_READ, SCOPE_EXECUTION_WRITE, SCOPE_TAG_READ, SCOPE_TAG_WRITE,
-    SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
+    SCOPE_USAGE_READ, SCOPE_WORKFLOW_READ, SCOPE_WORKFLOW_WRITE,
 };
 use crate::engine::{
     execute_workflow_capturing_failure, execute_workflow_from_node_capturing_failure,
@@ -14,6 +14,9 @@ use crate::event_stream::{
     format_sse_frame, synthesize_events_from_execution, ExecutionEventBus, ExecutionStreamEvent,
 };
 use crate::http_client::HttpSecurityPolicy;
+use crate::metering::{
+    QuotaRejection, TenantExecutionGuard, TenantMeteringController, TenantQuotaConfig,
+};
 use crate::metrics::MetricsRegistry;
 use crate::multipart::{
     extract_multipart_boundary, parse_multipart_form_data, DEFAULT_MAX_MULTIPART_PARTS,
@@ -220,6 +223,12 @@ pub struct ServerConfig {
     pub secrets: Option<Arc<SecretsManager>>,
     /// Optional shared real-time SSE execution event bus.
     pub event_bus: Option<Arc<ExecutionEventBus>>,
+    /// Optional default quota/rate-limit policy applied to tenants without an explicit override.
+    pub default_tenant_quota: Option<TenantQuotaConfig>,
+    /// Per-tenant quota & rate-limit governance policies keyed by `tenant_id`.
+    pub tenant_quotas: BTreeMap<String, TenantQuotaConfig>,
+    /// Optional shared multi-tenant metering & quota controller.
+    pub metering: Option<Arc<TenantMeteringController>>,
     pub db_path: Option<PathBuf>,
     pub encryption_key: Option<String>,
     pub enable_cron_runner: bool,
@@ -249,6 +258,9 @@ impl Default for ServerConfig {
             resilience: None,
             secrets: None,
             event_bus: None,
+            default_tenant_quota: None,
+            tenant_quotas: BTreeMap::new(),
+            metering: None,
             db_path: None,
             encryption_key: None,
             enable_cron_runner: true,
@@ -350,6 +362,7 @@ struct ServerState {
     resilience: Arc<ResilienceController>,
     secrets: Option<Arc<SecretsManager>>,
     event_bus: Arc<ExecutionEventBus>,
+    metering: Arc<TenantMeteringController>,
     storage: Mutex<Storage>,
     db_path: Option<String>,
     cipher: RwLock<Option<CredentialCipher>>,
@@ -413,6 +426,10 @@ impl WebhookServerHandle {
         self.state.secrets.clone()
     }
 
+    pub fn metering(&self) -> Arc<TenantMeteringController> {
+        Arc::clone(&self.state.metering)
+    }
+
     /// Atomically rotates all encrypted SQLite credentials from `old_passphrase` to `new_passphrase`
     /// and hot-swaps the running server's in-memory cipher with zero downtime.
     pub fn rotate_encryption_key(
@@ -452,11 +469,13 @@ impl WebhookServerHandle {
         self.state.workflows.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Overrides the server's clock (Unix seconds) for deterministic webhook idempotency TTL tests.
+    /// Overrides the server's clock (Unix seconds) for deterministic webhook idempotency TTL
+    /// and multi-tenant metering/quota/rate-limit tests.
     pub fn set_clock_override_unix(&self, ts_unix: Option<i64>) {
         if let Ok(mut g) = self.state.now_override_unix.lock() {
             *g = ts_unix;
         }
+        self.state.metering.set_clock_unix(ts_unix);
     }
 
     /// Renders the live Prometheus metrics text exposition snapshot.
@@ -854,6 +873,27 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         }
     }
 
+    let metering = config.metering.unwrap_or_else(|| {
+        Arc::new(TenantMeteringController::new(
+            config.default_tenant_quota.clone(),
+            config.tenant_quotas.clone(),
+            config.now_override_unix,
+        ))
+    });
+    let current_period = metering.current_period();
+    let metrics = MetricsRegistry::new(wf_count, wh_count, sc_count);
+    if let Ok(existing_counts) = storage.list_tenant_monthly_execution_counts(&current_period) {
+        for (tid, cnt) in existing_counts {
+            metering.seed_monthly_count(&tid, &current_period, cnt);
+        }
+    }
+    for (tid, qcfg) in &config.tenant_quotas {
+        if let Some(cap) = qcfg.monthly_execution_quota {
+            let used = metering.monthly_used(tid, &current_period);
+            metrics.set_tenant_quota_remaining(tid, cap.saturating_sub(used));
+        }
+    }
+
     let state = Arc::new(ServerState {
         workflows: Mutex::new(workflows_map),
         sub_workflows: Mutex::new(sub_workflows),
@@ -868,6 +908,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         event_bus: config
             .event_bus
             .unwrap_or_else(|| Arc::new(ExecutionEventBus::new())),
+        metering,
         storage: Mutex::new(storage),
         db_path: db_path_str,
         cipher: RwLock::new(cipher),
@@ -881,7 +922,7 @@ fn prepare_server(config: ServerConfig) -> Result<(TcpListener, Arc<ServerState>
         now_override_unix: Mutex::new(config.now_override_unix),
         live_postgres: config.live_postgres,
         rate_limiters: Mutex::new(rate_limiters_map),
-        metrics: MetricsRegistry::new(wf_count, wh_count, sc_count),
+        metrics,
         ready: AtomicBool::new(true),
     });
 
@@ -1002,17 +1043,69 @@ fn replay_server_captured_webhook(
         ..ExecutionOptions::default()
     };
 
-    let guard = state
-        .storage
-        .lock()
-        .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
-    guard.replay_captured_webhook_for_tenant(
-        tenant_id,
-        capture_id,
-        wf_override.as_ref(),
-        &opts,
-        dry_run,
-    )
+    let exec_guard_opt = if !dry_run {
+        match acquire_tenant_execution_slot(state, tenant_id) {
+            Ok(g) => Some(g),
+            Err(rej) => return Err(EngineError::Server(format!("429: {}", rej.message()))),
+        }
+    } else {
+        None
+    };
+
+    let t0 = Instant::now();
+    let outcome_res = {
+        let guard = state
+            .storage
+            .lock()
+            .map_err(|_| EngineError::Storage("storage lock poisoned".into()))?;
+        guard.replay_captured_webhook_for_tenant(
+            tenant_id,
+            capture_id,
+            wf_override.as_ref(),
+            &opts,
+            dry_run,
+        )
+    };
+    let duration_us = t0.elapsed().as_micros() as u64;
+
+    if let Some(exec_guard) = exec_guard_opt {
+        match &outcome_res {
+            Ok(outcome) => {
+                let status = if outcome.status == "error" {
+                    "error"
+                } else {
+                    "success"
+                };
+                let steps = outcome
+                    .trace
+                    .as_array()
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(0);
+                finish_tenant_execution(
+                    state,
+                    exec_guard,
+                    &outcome.workflow_id,
+                    &outcome.workflow_name,
+                    status,
+                    steps,
+                    duration_us,
+                );
+            }
+            Err(_) => {
+                finish_tenant_execution(
+                    state,
+                    exec_guard,
+                    &cap.workflow_id,
+                    &cap.workflow_name,
+                    "error",
+                    0,
+                    duration_us,
+                );
+            }
+        }
+    }
+
+    outcome_res
 }
 
 fn evaluate_cron_tick(
@@ -1113,6 +1206,10 @@ fn evaluate_cron_tick(
                 "trigger": "schedule",
             });
 
+            let Ok(exec_guard) = acquire_tenant_execution_slot(state, &sched.tenant_id) else {
+                continue;
+            };
+
             let started_at = fire_ts.clone();
             let t0 = Instant::now();
             state.metrics.inc_active_queue();
@@ -1120,6 +1217,20 @@ fn evaluate_cron_tick(
             state.metrics.dec_active_queue();
             let duration_us = t0.elapsed().as_micros() as u64;
             let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+            let (meter_status, meter_steps) = match &exec_res {
+                Ok(res) => ("success", res.trace.len() as u64),
+                Err(snap) => ("error", snap.trace.len() as u64),
+            };
+            finish_tenant_execution(
+                state,
+                exec_guard,
+                &sched.workflow_id,
+                &sched.workflow_name,
+                meter_status,
+                meter_steps,
+                duration_us,
+            );
 
             let exec_id = match state.storage.lock() {
                 Ok(guard) => {
@@ -1867,6 +1978,53 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             }
         };
 
+        // Enforce per-tenant `/api/v1/*` token-bucket rate limit (`429 Too Many Requests` + `Retry-After`)
+        if let Err(rej) = state.metering.check_api_rate_limit(&caller.tenant_id) {
+            record_tenant_rejection(state, &rej);
+            send_quota_rejection(&mut stream, state, &req, &rej);
+            return;
+        }
+
+        // 1b-2. REST API: GET /api/v1/usage (per-tenant/per-workflow auditable metering & quota status)
+        if req.method == "GET" && req.path == "/api/v1/usage" {
+            if let Err((st, msg)) = authorize_scope(caller.role, &caller.scopes, SCOPE_USAGE_READ) {
+                send_api_error(&mut stream, state, &req, st, &msg);
+                return;
+            }
+            let period = match req.query.get("period").map(|s| s.trim()) {
+                Some(p) if !p.is_empty() => {
+                    if !is_valid_period_ym(p) {
+                        send_api_error(
+                            &mut stream,
+                            state,
+                            &req,
+                            400,
+                            "invalid 'period' query parameter (expected YYYY-MM)",
+                        );
+                        return;
+                    }
+                    p.to_string()
+                }
+                _ => state.metering.current_period(),
+            };
+            let stored_res = match state.storage.lock() {
+                Ok(guard) => guard.get_tenant_usage(&caller.tenant_id, &period),
+                Err(_) => Err(EngineError::Storage("storage lock poisoned".into())),
+            };
+            match stored_res {
+                Ok(stored) => {
+                    let report =
+                        state
+                            .metering
+                            .build_usage_report(&caller.tenant_id, &period, stored);
+                    let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
+                    send_api_json(&mut stream, state, &req, 200, &body);
+                }
+                Err(e) => send_api_error(&mut stream, state, &req, 500, &e.to_string()),
+            }
+            return;
+        }
+
         // 1c. REST API: GET /api/v1/schedules
         if req.method == "GET" && req.path == "/api/v1/schedules" {
             if let Err((st, msg)) =
@@ -2365,6 +2523,25 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         }
                         Err(EngineError::InvalidInput(msg)) => {
                             send_api_error(&mut stream, state, &req, 404, &msg);
+                        }
+                        Err(EngineError::Server(msg)) if msg.starts_with("429:") => {
+                            let mut hdrs = BTreeMap::new();
+                            hdrs.insert("Retry-After".to_string(), "1".to_string());
+                            let body = json!({
+                                "error": "Too Many Requests",
+                                "reason": msg.trim_start_matches("429:").trim(),
+                            })
+                            .to_string();
+                            write_tracked_response(
+                                &mut stream,
+                                state,
+                                &req.method,
+                                &req.path,
+                                429,
+                                "application/json",
+                                &hdrs,
+                                &body,
+                            );
                         }
                         Err(e) => {
                             send_api_error(&mut stream, state, &req, 500, &e.to_string());
@@ -4335,6 +4512,24 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     }
 
+    // Enforce per-tenant webhook token-bucket burst rate limit (`429 Too Many Requests` + `Retry-After`)
+    match state.metering.check_webhook_rate_limit(&wh.tenant_id) {
+        Ok(Some((remaining, cap))) => {
+            rate_limit_headers
+                .entry("X-RateLimit-Limit".to_string())
+                .or_insert_with(|| cap.to_string());
+            rate_limit_headers
+                .entry("X-RateLimit-Remaining".to_string())
+                .or_insert_with(|| remaining.to_string());
+        }
+        Ok(None) => {}
+        Err(rej) => {
+            record_tenant_rejection(state, &rej);
+            send_quota_rejection(&mut stream, state, &req, &rej);
+            return;
+        }
+    }
+
     // Load decrypted credentials strictly scoped to this webhook's tenant
     let credentials = load_server_credentials_for_tenant(state, &wh.tenant_id);
 
@@ -4591,6 +4786,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         ..ExecutionOptions::default()
     };
 
+    // Enforce per-tenant concurrency cap & monthly execution quota before dispatching workflow
+    let exec_guard = match acquire_tenant_execution_slot(state, &wh.tenant_id) {
+        Ok(g) => g,
+        Err(rej) => {
+            send_quota_rejection(&mut stream, state, &req, &rej);
+            return;
+        }
+    };
+
     let started_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let t0 = Instant::now();
     state.metrics.inc_active_queue();
@@ -4598,6 +4802,27 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
     let finished_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    let (meter_status, meter_steps) = match &exec_res {
+        Ok(res) => {
+            let st = if res.pending_resume.is_some() {
+                "waiting"
+            } else {
+                "success"
+            };
+            (st, res.trace.len() as u64)
+        }
+        Err(snap) => ("error", snap.trace.len() as u64),
+    };
+    finish_tenant_execution(
+        state,
+        exec_guard,
+        &wh.workflow_id,
+        &wh.workflow_name,
+        meter_status,
+        meter_steps,
+        duration_us,
+    );
 
     match exec_res {
         Ok(res) => {
@@ -5234,6 +5459,9 @@ fn retry_server_execution(
         ..ExecutionOptions::default()
     };
 
+    let exec_guard =
+        acquire_tenant_execution_slot(state, tenant_id).map_err(|rej| (429, rej.message()))?;
+
     let t0 = Instant::now();
     state.metrics.inc_active_queue();
     let exec_res = if from_failed_node {
@@ -5249,6 +5477,20 @@ fn retry_server_execution(
     };
     state.metrics.dec_active_queue();
     let duration_us = t0.elapsed().as_micros() as u64;
+
+    let (meter_status, meter_steps) = match &exec_res {
+        Ok(res) => ("success", res.trace.len() as u64),
+        Err(snap) => ("error", snap.trace.len() as u64),
+    };
+    finish_tenant_execution(
+        state,
+        exec_guard,
+        &orig.workflow_id,
+        &orig.workflow_name,
+        meter_status,
+        meter_steps,
+        duration_us,
+    );
 
     let guard = state
         .storage
@@ -5760,4 +6002,128 @@ fn verify_stripe_style_signature(secret: &[u8], body: &[u8], sig_header: &str) -
     v1_sigs.iter().fold(false, |acc, s| {
         acc | verify_hmac_sha256_hex(secret, &signed_payload, s)
     })
+}
+
+fn record_tenant_rejection(state: &ServerState, rej: &QuotaRejection) {
+    let tenant_id = match rej {
+        QuotaRejection::WebhookRateLimited { tenant_id, .. }
+        | QuotaRejection::ApiRateLimited { tenant_id, .. }
+        | QuotaRejection::MonthlyQuotaExceeded { tenant_id, .. }
+        | QuotaRejection::ConcurrencyLimitExceeded { tenant_id, .. } => tenant_id.as_str(),
+    };
+    let period = state.metering.current_period();
+    let kind = rej.metric_kind();
+    state.metrics.record_tenant_rate_limit(tenant_id, kind);
+    if let Ok(guard) = state.storage.lock() {
+        let _ = guard.record_tenant_usage_rejection(tenant_id, &period, kind);
+    }
+}
+
+fn acquire_tenant_execution_slot(
+    state: &ServerState,
+    tenant_id: &str,
+) -> Result<TenantExecutionGuard, QuotaRejection> {
+    let period = state.metering.current_period();
+    let persisted_used = state.storage.lock().ok().and_then(|g| {
+        g.get_tenant_monthly_execution_count(tenant_id, &period)
+            .ok()
+    });
+    match state
+        .metering
+        .acquire_execution_slot(tenant_id, persisted_used)
+    {
+        Ok(exec_guard) => {
+            state
+                .metrics
+                .set_tenant_active_executions(tenant_id, exec_guard.active_count());
+            if let Some(rem) = exec_guard.monthly_remaining() {
+                state.metrics.set_tenant_quota_remaining(tenant_id, rem);
+            }
+            Ok(exec_guard)
+        }
+        Err(rej) => {
+            record_tenant_rejection(state, &rej);
+            Err(rej)
+        }
+    }
+}
+
+fn finish_tenant_execution(
+    state: &ServerState,
+    exec_guard: TenantExecutionGuard,
+    workflow_id: &str,
+    workflow_name: &str,
+    status: &str,
+    node_steps: u64,
+    duration_us: u64,
+) {
+    let tenant_id = exec_guard.tenant_id().to_string();
+    let period = exec_guard.period().to_string();
+    let rem = exec_guard.monthly_remaining();
+    drop(exec_guard);
+
+    state
+        .metrics
+        .set_tenant_active_executions(&tenant_id, state.metering.active_concurrent(&tenant_id));
+    state
+        .metrics
+        .record_tenant_execution(&tenant_id, workflow_id, status, node_steps);
+    if let Some(r) = rem {
+        state.metrics.set_tenant_quota_remaining(&tenant_id, r);
+    }
+    if let Ok(guard) = state.storage.lock() {
+        let _ = guard.record_tenant_usage_execution(
+            &tenant_id,
+            &period,
+            workflow_id,
+            workflow_name,
+            status,
+            node_steps,
+            duration_us,
+        );
+    }
+}
+
+fn send_quota_rejection(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    req: &ParsedHttpRequest,
+    rej: &QuotaRejection,
+) {
+    let hdrs = rej.http_headers();
+    let body = json!({
+        "error": "Too Many Requests",
+        "reason": rej.message(),
+        "kind": rej.metric_kind(),
+        "retryAfter": rej.retry_after_secs().max(1),
+    })
+    .to_string();
+    write_tracked_response(
+        stream,
+        state,
+        &req.method,
+        &req.path,
+        429,
+        "application/json",
+        &hdrs,
+        &body,
+    );
+}
+
+fn is_valid_period_ym(period: &str) -> bool {
+    let bytes = period.as_bytes();
+    if bytes.len() != 7 {
+        return false;
+    }
+    if bytes.get(4) != Some(&b'-') {
+        return false;
+    }
+    let year_ok = bytes
+        .get(0..4)
+        .is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let month_ok = period
+        .get(5..7)
+        .and_then(|m| m.parse::<u32>().ok())
+        .is_some_and(|m| (1..=12).contains(&m));
+    year_ok && month_ok
 }

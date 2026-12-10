@@ -1,0 +1,226 @@
+{
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "metrics": {
+                "nodes": [
+                  {
+                    "metric": "cpu",
+                    "delta": -15,
+                    "samples": [
+                      10,
+                      20
+                    ]
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "c-m1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "metrics": {
+                "nodes": [
+                  {
+                    "metric": "mem",
+                    "delta": 45,
+                    "samples": [
+                      30,
+                      40,
+                      50
+                    ]
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "c-m2"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "workflow": {
+    "name": "E2E GraphQL -> Protobuf -> SQLite",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "GqlMetrics",
+        "type": "n8n-nodes-base.graphql",
+        "parameters": {
+          "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+          "query": "query($after: String) { metrics(after: $after) { nodes { metric delta samples } pageInfo { hasNextPage endCursor } } }",
+          "pagination": {
+            "enabled": true,
+            "nodesPath": "data.metrics.nodes",
+            "pageInfoPath": "data.metrics.pageInfo",
+            "splitItems": true
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "PbEnc",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "metric",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "delta",
+                "type": "sint32"
+              },
+              {
+                "number": 3,
+                "name": "samples",
+                "type": "int32",
+                "repeated": true,
+                "packed": true
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4",
+        "name": "PbDec",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "metric",
+                "type": "string"
+              },
+              {
+                "number": 2,
+                "name": "delta",
+                "type": "sint32"
+              },
+              {
+                "number": 3,
+                "name": "samples",
+                "type": "int32",
+                "repeated": true,
+                "packed": true
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5",
+        "name": "SaveSql",
+        "type": "n8n-nodes-base.sqlite",
+        "parameters": {
+          "operation": "executeQuery",
+          "setupQueries": [
+            "CREATE TABLE IF NOT EXISTS m_ledger (metric TEXT PRIMARY KEY, delta INTEGER NOT NULL, sample_cnt INTEGER NOT NULL)"
+          ],
+          "query": "INSERT INTO m_ledger (metric, delta, sample_cnt) VALUES ($1, $2, $3) RETURNING metric, delta, sample_cnt",
+          "queryParams": [
+            "={{ $json.metric }}",
+            "={{ $json.delta }}",
+            "={{ $json.samples.length }}"
+          ]
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "GqlMetrics",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "GqlMetrics": {
+        "main": [
+          [
+            {
+              "node": "PbEnc",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PbEnc": {
+        "main": [
+          [
+            {
+              "node": "PbDec",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "PbDec": {
+        "main": [
+          [
+            {
+              "node": "SaveSql",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {}
+  ],
+  "expected": {
+    "node_outputs": {
+      "SaveSql": [
+        [
+          {
+            "delta": -15,
+            "metric": "cpu",
+            "sample_cnt": 2
+          },
+          {
+            "delta": 45,
+            "metric": "mem",
+            "sample_cnt": 3
+          }
+        ]
+      ]
+    }
+  }
+}

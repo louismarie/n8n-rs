@@ -1,0 +1,157 @@
+{
+  "workflow": {
+    "name": "Protobuf ZigZag Wire Parity",
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Encode",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "encode",
+          "outputFormat": "hex",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "z0",
+                "type": "sint32"
+              },
+              {
+                "number": 2,
+                "name": "zm1",
+                "type": "sint32"
+              },
+              {
+                "number": 3,
+                "name": "zp1",
+                "type": "sint32"
+              },
+              {
+                "number": 4,
+                "name": "zm2",
+                "type": "sint32"
+              },
+              {
+                "number": 5,
+                "name": "bigNeg",
+                "type": "sint64"
+              },
+              {
+                "number": 6,
+                "name": "bigPos",
+                "type": "sint64"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3",
+        "name": "Decode",
+        "type": "n8n-nodes-base.protobuf",
+        "parameters": {
+          "mode": "decode",
+          "inputFormat": "hex",
+          "schema": {
+            "fields": [
+              {
+                "number": 1,
+                "name": "z0",
+                "type": "sint32"
+              },
+              {
+                "number": 2,
+                "name": "zm1",
+                "type": "sint32"
+              },
+              {
+                "number": 3,
+                "name": "zp1",
+                "type": "sint32"
+              },
+              {
+                "number": 4,
+                "name": "zm2",
+                "type": "sint32"
+              },
+              {
+                "number": 5,
+                "name": "bigNeg",
+                "type": "sint64"
+              },
+              {
+                "number": 6,
+                "name": "bigPos",
+                "type": "sint64"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "connections": {
+      "Start": {
+        "main": [
+          [
+            {
+              "node": "Encode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Encode": {
+        "main": [
+          [
+            {
+              "node": "Decode",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    }
+  },
+  "input_items": [
+    {
+      "z0": 0,
+      "zm1": -1,
+      "zp1": 1,
+      "zm2": -2,
+      "bigNeg": -1000000000000,
+      "bigPos": 1000000000000
+    }
+  ],
+  "expected": {
+    "node_outputs": {
+      "Encode": [
+        [
+          {
+            "byteLength": 22,
+            "protobuf": "080010011802200328ffbfa8ca9a3a3080c0a8ca9a3a"
+          }
+        ]
+      ],
+      "Decode": [
+        [
+          {
+            "z0": 0,
+            "zm1": -1,
+            "zp1": 1,
+            "zm2": -2,
+            "bigNeg": -1000000000000,
+            "bigPos": 1000000000000
+          }
+        ]
+      ]
+    }
+  }
+}

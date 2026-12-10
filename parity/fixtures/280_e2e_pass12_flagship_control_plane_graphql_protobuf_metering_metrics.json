@@ -1,0 +1,385 @@
+{
+  "server_now_override_unix": 1796900000,
+  "mock_http": [
+    {
+      "method": "POST",
+      "path_prefix": "/graphql",
+      "sequence": [
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "events": {
+                "nodes": [
+                  {
+                    "id": 1,
+                    "delta": -9,
+                    "extra": "preserve-p1"
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": true,
+                  "endCursor": "c1"
+                }
+              }
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "data": {
+              "events": {
+                "nodes": [
+                  {
+                    "id": 2,
+                    "delta": 14,
+                    "extra": "preserve-p2"
+                  }
+                ],
+                "pageInfo": {
+                  "hasNextPage": false,
+                  "endCursor": "c2"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "mock_http_expected_count": 2,
+  "api_keys": [
+    {
+      "key": "flagship_p12_key",
+      "tenant_id": "enterprise",
+      "role": "admin",
+      "subject": "sre",
+      "scopes": []
+    }
+  ],
+  "server_encryption_key": "flagship-p12-enc",
+  "tenant_credentials": {
+    "enterprise": [
+      {
+        "id": "wh-ent",
+        "name": "WH Ent",
+        "cred_type": "httpHeaderAuth",
+        "data": {
+          "name": "X-Ent-Key",
+          "value": "ent_wh_secret_280"
+        }
+      },
+      {
+        "id": "gql-ent",
+        "name": "GQL Ent",
+        "cred_type": "apiKeyAuth",
+        "data": {
+          "headerName": "X-Gql-Key",
+          "apiKey": "ent_gql_secret_280"
+        }
+      }
+    ]
+  },
+  "tenant_quotas": {
+    "enterprise": {
+      "monthlyExecutionQuota": 1,
+      "maxConcurrentExecutions": 2,
+      "webhookRateLimitPerMin": 60,
+      "webhookBurst": 5,
+      "apiRateLimitPerMin": 120,
+      "apiBurst": 10
+    }
+  },
+  "tenant_workflows": {
+    "enterprise": [
+      {
+        "id": "wf-flagship-p12",
+        "name": "Flagship Pass12 Pipeline",
+        "active": true,
+        "nodes": [
+          {
+            "id": "1",
+            "name": "Hook",
+            "type": "n8n-nodes-base.webhook",
+            "parameters": {
+              "httpMethod": "POST",
+              "path": "flagship-p12",
+              "authentication": "headerAuth"
+            },
+            "credentials": {
+              "httpHeaderAuth": {
+                "id": "wh-ent",
+                "name": "WH Ent"
+              }
+            }
+          },
+          {
+            "id": "2",
+            "name": "PaginatedGql",
+            "type": "n8n-nodes-base.graphql",
+            "credentials": {
+              "apiKeyAuth": {
+                "id": "gql-ent",
+                "name": "GQL Ent"
+              }
+            },
+            "parameters": {
+              "endpoint": "{{MOCK_SERVER_URL}}/graphql",
+              "query": "query($after: String) { events(after: $after) { nodes { id delta extra } pageInfo { hasNextPage endCursor } } }",
+              "pagination": {
+                "enabled": true,
+                "nodesPath": "data.events.nodes",
+                "pageInfoPath": "data.events.pageInfo",
+                "splitItems": true
+              }
+            }
+          },
+          {
+            "id": "3",
+            "name": "EncV2",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "encode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "uint64"
+                  },
+                  {
+                    "number": 2,
+                    "name": "delta",
+                    "type": "sint32"
+                  },
+                  {
+                    "number": 10,
+                    "name": "extra",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "4",
+            "name": "DecV1",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "decode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "uint64"
+                  },
+                  {
+                    "number": 2,
+                    "name": "delta",
+                    "type": "sint32"
+                  }
+                ]
+              },
+              "preserveUnknownFields": true
+            }
+          },
+          {
+            "id": "5",
+            "name": "ReencV1",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "encode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "uint64"
+                  },
+                  {
+                    "number": 2,
+                    "name": "delta",
+                    "type": "sint32"
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "id": "6",
+            "name": "DecV2",
+            "type": "n8n-nodes-base.protobuf",
+            "parameters": {
+              "mode": "decode",
+              "schema": {
+                "fields": [
+                  {
+                    "number": 1,
+                    "name": "id",
+                    "type": "uint64"
+                  },
+                  {
+                    "number": 2,
+                    "name": "delta",
+                    "type": "sint32"
+                  },
+                  {
+                    "number": 10,
+                    "name": "extra",
+                    "type": "string"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "connections": {
+          "Hook": {
+            "main": [
+              [
+                {
+                  "node": "PaginatedGql",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "PaginatedGql": {
+            "main": [
+              [
+                {
+                  "node": "EncV2",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "EncV2": {
+            "main": [
+              [
+                {
+                  "node": "DecV1",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "DecV1": {
+            "main": [
+              [
+                {
+                  "node": "ReencV1",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          },
+          "ReencV1": {
+            "main": [
+              [
+                {
+                  "node": "DecV2",
+                  "type": "main",
+                  "index": 0
+                }
+              ]
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "live_webhook_requests": [
+    {
+      "method": "POST",
+      "path": "/webhook/t/enterprise/flagship-p12",
+      "headers": {
+        "X-Ent-Key": "ent_wh_secret_280"
+      },
+      "body": {},
+      "expected_status": 200,
+      "expected_body": [
+        {
+          "id": 1,
+          "delta": -9,
+          "extra": "preserve-p1"
+        },
+        {
+          "id": 2,
+          "delta": 14,
+          "extra": "preserve-p2"
+        }
+      ],
+      "capture_header": {
+        "EXEC_ID": "x-execution-id"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/executions/{{EXEC_ID}}/stream",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_p12_key"
+      },
+      "expected_status": 200,
+      "expected_body_contains": [
+        "execution.started",
+        "execution.finished"
+      ],
+      "expected_body_not_contains": [
+        "ent_wh_secret_280",
+        "ent_gql_secret_280"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/webhook/t/enterprise/flagship-p12",
+      "headers": {
+        "X-Ent-Key": "ent_wh_secret_280"
+      },
+      "body": {},
+      "expected_status": 429,
+      "expected_headers_present": [
+        "retry-after"
+      ],
+      "expected_json_eq": {
+        "kind": "monthly_quota"
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/usage",
+      "headers": {
+        "X-N8N-API-KEY": "flagship_p12_key"
+      },
+      "expected_status": 200,
+      "expected_json_eq": {
+        "tenantId": "enterprise",
+        "totals.executionsTotal": 1,
+        "totals.nodeStepsTotal": 6,
+        "totals.quotaRejected": 1,
+        "quota.monthlyExecutionsRemaining": 0
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "expected_status": 200,
+      "expected_body_contains": [
+        "n8n_rs_tenant_executions_total{tenant=\"enterprise\",workflow_id=\"wf-flagship-p12\",status=\"success\"} 1",
+        "n8n_rs_tenant_node_steps_total{tenant=\"enterprise\",workflow_id=\"wf-flagship-p12\"} 6",
+        "n8n_rs_tenant_rate_limited_total{tenant=\"enterprise\",kind=\"monthly_quota\"} 1"
+      ],
+      "expected_body_not_contains": [
+        "flagship_p12_key",
+        "ent_wh_secret_280",
+        "ent_gql_secret_280"
+      ]
+    }
+  ]
+}
