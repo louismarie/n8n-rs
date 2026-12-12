@@ -1,0 +1,82 @@
+{
+  "program": "n8n-rs",
+  "workload": "Order routing workflow",
+  "unit": "items",
+  "utc": "2026-12-12T16:54:30+00:00",
+  "source": "a1918d6f18020904175d2486912c0138a77635a3",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "system": "Linux",
+  "cpu": "AMD EPYC 9V74 80-Core Processor",
+  "arch": "x86_64",
+  "kernel": "7.0.0-1020-azure",
+  "runs": 9,
+  "warmups": 1,
+  "results": [
+    {
+      "size": 100,
+      "args": [
+        "execute",
+        "--file",
+        "workflow.json",
+        "--input",
+        "items.json",
+        "--json"
+      ],
+      "wall_ns": [
+        2088397,
+        2008015,
+        2006423,
+        2002006,
+        2012782,
+        1987354,
+        1996318,
+        1983939,
+        2020845
+      ]
+    },
+    {
+      "size": 1000,
+      "args": [
+        "execute",
+        "--file",
+        "workflow.json",
+        "--input",
+        "items.json",
+        "--json"
+      ],
+      "wall_ns": [
+        7423705,
+        7372548,
+        7620862,
+        7599520,
+        7592699,
+        7560170,
+        7837839,
+        7368482,
+        7358537
+      ]
+    },
+    {
+      "size": 10000,
+      "args": [
+        "execute",
+        "--file",
+        "workflow.json",
+        "--input",
+        "items.json",
+        "--json"
+      ],
+      "wall_ns": [
+        75565018,
+        73596052,
+        72663978,
+        71855150,
+        71984364,
+        75053458,
+        72973915,
+        73595962,
+        71565283
+      ]
+    }
+  ]
+}

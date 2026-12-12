@@ -28,3 +28,7 @@ jobs:
         run: cargo run --locked -p n8n_rs-parity -- verify --strict
       - name: Release build check
         run: cargo build --release --workspace
+      - name: Verify the README example
+        run: |
+          ./target/release/n8n-rs execute --file examples/orders.json --input examples/items.json --json > target/demo.json
+          jq -e --slurpfile fixture parity/fixtures/01_set_and_if_branching.json '.node_outputs.IsVIP == $fixture[0].expected.node_outputs.IsVIP and (.errors // []) == []' target/demo.json

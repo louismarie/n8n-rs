@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="304" viewBox="0 0 880 304" font-family="Arial, sans-serif">
+<title>Order routing workflow — median elapsed time in milliseconds</title>
+<rect width="880" height="304" rx="14" fill="#101c2c"/>
+<g fill="#f3f8ff" font-size="18">
+<text x="28" y="42" font-size="24" font-weight="bold">Order routing workflow</text>
+<text x="852" y="41" text-anchor="end" fill="#73e8cd">Median · ms</text>
+<path d="M28 64 H852 M28 244 H852" stroke="#344659"/>
+<text x="28" y="106">100 items</text>
+<rect x="208" y="89" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="89" width="13.473" height="22" fill="#63dac1"/>
+<text x="852" y="106" text-anchor="end" font-weight="bold">2.01 ms</text>
+<text x="28" y="161">1,000 items</text>
+<rect x="208" y="144" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="144" width="50.764" height="22" fill="#63dac1"/>
+<text x="852" y="161" text-anchor="end" font-weight="bold">7.56 ms</text>
+<text x="28" y="216">10,000 items</text>
+<rect x="208" y="199" width="490" height="22" rx="3" fill="#24374e"/>
+<rect x="208" y="199" width="490.000" height="22" fill="#63dac1"/>
+<text x="852" y="216" text-anchor="end" font-weight="bold">72.97 ms</text>
+<text x="28" y="281" font-size="16" fill="#b9c9de">AMD EPYC 9V74 80-Core Processor  ·  Linux  ·  release  ·  9 runs per size</text>
+</g></svg>

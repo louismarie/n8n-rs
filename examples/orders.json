@@ -1,0 +1,55 @@
+{
+  "name": "Order Router",
+  "active": true,
+  "nodes": [
+    {
+      "id": "1",
+      "name": "Start",
+      "type": "n8n-nodes-base.manualTrigger",
+      "parameters": {}
+    },
+    {
+      "id": "2",
+      "name": "Normalize",
+      "type": "n8n-nodes-base.set",
+      "parameters": {
+        "values": {
+          "tier": "={{ $json.amount >= 100 ? 'vip' : 'std' }}"
+        }
+      }
+    },
+    {
+      "id": "3",
+      "name": "IsVIP",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "field": "tier",
+        "equals": "vip"
+      }
+    }
+  ],
+  "connections": {
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize": {
+      "main": [
+        [
+          {
+            "node": "IsVIP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
